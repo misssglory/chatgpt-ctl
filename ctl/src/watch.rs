@@ -9,7 +9,7 @@ use ratatui::{
     Terminal,
 };
 use ratatui::backend::CrosstermBackend;
-use std::{io, time::Duration};
+use std::{io, io::Write, path::PathBuf, process::{Command, Stdio}, time::Duration};
 use uuid::Uuid;
 use tokio_postgres::Client;
 use crate::{fetch_messages, watcher_request};
@@ -201,7 +201,11 @@ fn build_items(messages: &[crate::MsgRow]) -> (Vec<Turn>, Vec<CodeItem>) {
         }
     }
     turns.reverse();
-    code.reverse();
+    // Explicit chronology, independent of the input row ordering. Later blocks within
+    // one message also come first; a fuzzy search never changes this ordering.
+    code.sort_by(|a, b| b.sequence.cmp(&a.sequence)
+        .then_with(|| b.number.cmp(&a.number))
+        .then_with(|| b.source_id.cmp(&a.source_id)));
     (turns, code)
 }
 
@@ -239,13 +243,13 @@ fn filtered_code(blocks: &[CodeItem], query: &str) -> Vec<usize> {
             (canonical_language(&c.language).to_ascii_lowercase() == expected).then_some(i)
         ).collect();
     }
-    let mut matches: Vec<(usize, i64)> = blocks.iter().enumerate().filter_map(|(i,c)| {
+    let matches: Vec<(usize, i64)> = blocks.iter().enumerate().filter_map(|(i,c)| {
         let a = fuzzy_positions(&c.question,query).map(|x| x.0);
         let b = fuzzy_positions(&c.body,query).map(|x| x.0);
         let d = fuzzy_positions(&c.language,query).map(|x| x.0);
         [a,b,d].into_iter().flatten().max().map(|s| (i,s))
     }).collect();
-    if !query.is_empty() { matches.sort_by(|a,b| b.1.cmp(&a.1).then(a.0.cmp(&b.0))); }
+    // Code tab is always chronological, including filtered/fuzzy results.
     matches.into_iter().map(|(i,_)| i).collect()
 }
 fn code_search_text<'a>(query: &'a str) -> &'a str {
@@ -426,7 +430,8 @@ fn draw_viewer(frame: &mut ratatui::Frame, m: &Model) {
     let mut paragraph = Paragraph::new(content).block(Block::default().borders(Borders::ALL).title(title));
     if m.word_wrap { paragraph = paragraph.wrap(Wrap { trim: false }); }
     frame.render_widget(paragraph.scroll((scroll.min(u16::MAX as usize) as u16,0)),parts[1]);
-    frame.render_widget(Paragraph::new(format!("↑↓/jk scroll   PgUp/PgDn page   Home/End   w wrap:{}   Esc/Enter back   b browser jump   {}",if m.word_wrap {"ON"} else {"OFF"},m.status))
+    let actions = if m.tab == Tab::Code { "c copy   e editor   " } else { "" };
+    frame.render_widget(Paragraph::new(format!("↑↓/jk scroll   PgUp/PgDn page   Home/End   {actions}w wrap:{}   Esc/Enter back   b browser jump   {}",if m.word_wrap {"ON"} else {"OFF"},m.status))
         .style(Style::default().fg(Color::Gray)),parts[2]);
 }
 
@@ -491,6 +496,75 @@ fn draw(frame: &mut ratatui::Frame, m: &Model) {
         .wrap(Wrap{trim:true}).style(Style::default().fg(Color::Gray)),parts[3]);
 }
 
+/// Copy the unmodified code block (no line numbers or ANSI colors). This
+/// works within Zellij because wl-copy talks directly to Wayland.
+fn copy_selected_code(m: &mut Model) {
+    let Some(body) = m.selected_code().map(|c| c.body.clone()) else { return; };
+    m.status = match (|| -> Result<()> {
+        let mut child = Command::new("wl-copy").arg("--type").arg("text/plain;charset=utf-8")
+            .stdin(Stdio::piped()).spawn().context("start wl-copy (install wl-clipboard)")?;
+        child.stdin.take().context("wl-copy stdin missing")?.write_all(body.as_bytes())?;
+        let result = child.wait().context("wait for wl-copy")?;
+        anyhow::ensure!(result.success(), "wl-copy exited with {result}");
+        Ok(())
+    })() {
+        Ok(()) => format!("copied {} bytes to Wayland clipboard", body.len()),
+        Err(err) => format!("copy failed: {err:#}"),
+    };
+}
+
+fn editor_filename(code: &CodeItem) -> PathBuf {
+    let extension = match canonical_language(&code.language).to_ascii_lowercase().as_str() {
+        "rust" => "rs", "bash" => "sh", "python" => "py", "javascript" => "js",
+        "typescript" => "ts", "yaml" => "yaml", "toml" => "toml", "json" => "json",
+        "html" => "html", "css" => "css", "sql" => "sql", "nix" => "nix",
+        "go" => "go", "c" => "c", "cpp" | "c++" => "cpp", "markdown" | "md" => "md",
+        "" => "txt", _ => "txt",
+    };
+    std::env::temp_dir().join("chatgpt-ctl-code")
+        .join(format!("{}-seq{}-block{}.{}", code.source_id, code.sequence, code.number + 1, extension))
+}
+
+/// Launch the user's editor outside the alternate screen. Always restore the
+/// terminal on return (also on editor failure) so Zellij can redraw the TUI.
+fn edit_selected_code(m: &mut Model, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
+    let Some(code) = m.selected_code().cloned() else { return; };
+    let path = editor_filename(&code);
+    let prepared = (|| -> Result<()> {
+        std::fs::create_dir_all(path.parent().context("missing temporary directory")?)?;
+        std::fs::write(&path, code.body.as_bytes()).context("write editor copy")?;
+        Ok(())
+    })();
+    if let Err(err) = prepared { m.status = format!("editor preparation failed: {err:#}"); return; }
+
+    let editor = std::env::var("EDITOR").ok().filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "vi".to_owned());
+    let open_result = (|| -> Result<()> {
+        crossterm::terminal::disable_raw_mode()?;
+        crossterm::execute!(terminal.backend_mut(), crossterm::event::DisableMouseCapture,
+            crossterm::terminal::LeaveAlternateScreen)?;
+        let run_result = (|| -> Result<()> {
+            // Same simple command-with-arguments convention as `ctl files --edit`.
+            let mut args = editor.split_whitespace();
+            let executable = args.next().context("EDITOR is empty")?;
+            let status = Command::new(executable).args(args).arg(&path).status()
+                .with_context(|| format!("launch editor {editor}"))?;
+            anyhow::ensure!(status.success(), "editor exited with {status}");
+            Ok(())
+        })();
+        let restore = crossterm::execute!(terminal.backend_mut(),
+            crossterm::terminal::EnterAlternateScreen, crossterm::event::EnableMouseCapture)
+            .and_then(|_| crossterm::terminal::enable_raw_mode());
+        restore.context("restore TUI after editor")?;
+        terminal.clear()?;
+        run_result
+    })();
+    m.status = match open_result {
+        Ok(()) => format!("opened code in {editor}: {}", path.display()),
+        Err(err) => format!("editor failed: {err:#} (file: {})", path.display()),
+    };
+}
+
 fn browser_jump(m: &mut Model, chat_id: Uuid) {
     if let Some(message_id)=m.selected() {
         let payload=serde_json::json!({"chat_id":chat_id.to_string(),"message_id":message_id.to_string()}).to_string();
@@ -551,6 +625,8 @@ pub(crate) async fn run(client: &Client, chat_id: Uuid, title: String) -> Result
                             .saturating_sub(m.viewer_page_height);
                     },
                     KeyCode::Char('w') => {m.word_wrap=!m.word_wrap;m.viewer_scroll=0;},
+                    KeyCode::Char('c') if m.tab == Tab::Code => copy_selected_code(&mut m),
+                    KeyCode::Char('e') if m.tab == Tab::Code => edit_selected_code(&mut m, &mut terminal),
                     KeyCode::Char('b') | KeyCode::Char('o') => browser_jump(&mut m,chat_id),
                     _ => {}
                 }
@@ -585,6 +661,24 @@ pub(crate) async fn run(client: &Client, chat_id: Uuid, title: String) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn code_remains_newest_first_even_after_fuzzy_filter() {
+        let make = |seq, number, body: &str| CodeItem { question: "request".into(),
+            body: body.into(), language: "rust".into(), source_id: Uuid::nil(),
+            sequence: seq, number };
+        let mut items = vec![make(4, 0, "needle"), make(9, 0, "needle"),
+            make(9, 1, "needle"), make(7, 0, "needle needle needle")];
+        items.sort_by(|a,b| b.sequence.cmp(&a.sequence).then_with(||b.number.cmp(&a.number)));
+        assert_eq!(items.iter().map(|x| (x.sequence, x.number)).collect::<Vec<_>>(),
+            vec![(9,1), (9,0), (7,0), (4,0)]);
+        assert_eq!(filtered_code(&items, "needle"), vec![0,1,2,3]);
+        assert_eq!(filtered_code(&items, "lang:rust"), vec![0,1,2,3]);
+        assert_eq!(filtered_code(&items, ""), vec![0,1,2,3]);
+    }
+    #[test] fn editor_path_uses_language_extension() {
+        let item=CodeItem {question:String::new(),body:String::new(),language:"rust".into(),
+            source_id:Uuid::nil(),sequence:3,number:1};
+        assert!(editor_filename(&item).to_string_lossy().ends_with("block2.rs"));
+    }
     #[test] fn exact_language_filter_only_matches_language() {
         let make = |lang: &str| CodeItem { question: "rust mentioned in question".into(),
             body: "bash appears as code text".into(),language:lang.into(),

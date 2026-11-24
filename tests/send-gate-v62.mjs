@@ -18,7 +18,8 @@ test('send waits for hook processing and retries before submission', () => {
   assert.match(src, /sendGate\.pendingZips\.keys\(\)/);
   assert.match(src, /sendGate\.checkedAssistants\.get\(chatId\) !== latest\.id/);
   assert.match(src, /hookCheckedAssistantByChat\.set\(chat\.id, latestAssistant\.id\)/);
-  assert.match(src, /if \(sendGate\.activeHooks\.has\(chatId\)\) throw new Error\(`hook already running/);
+  assert.match(src, /previous\.controller\.abort\(\)/);
+  assert.match(src, /await previous\.finished/);
 });
 
 test('CLI prints actionable waiting status, drafts and new-chat remain exempt', () => {

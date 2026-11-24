@@ -1,4 +1,25 @@
-## v0.1.62 — wait for previous answer and hook before ctl send
+## v0.1.70 — per-stage Nix control and pre-completion ZIP hook repair
+
+- Add explicit Nix-enabled/Nix-disabled overrides to each build or custom hook stage, with hook-wide `--nix-flake` retained as the default for unqualified stages. `hook show` prints stored JSON including stage overrides; hook execution logs the resolved value.
+- Repair an older automatic-hook regression: ZIP controls mounted while assistant generation was still in progress were marked handled before completion, preventing hooks from ever processing that artifact. In-flight assistant ZIPs now remain unhandled until completion.
+- Existing hook configurations retain their previous command wrapping; no DB migration.
+
+## v0.1.69 — restore automatic hooks with terminal-only stream-error recovery
+
+- A previously rendered `Error in message stream` panel must not quarantine the entire chat. Recovery only applies when the panel belongs to the current last mounted turn at the transcript bottom; historic/virtualized panels allow normal ZIP polling and hooks to continue.
+- The Retry click is scoped to the actionable alert and remains limited to three attempts per user message.
+- Added regression coverage for historic-error guard and automatic-hook continuation.
+
+### v0.1.68: stream-error retry and conversation title fix
+
+- Automatically retry the visible **Error in message stream** panel (maximum three attempts per user message, 30-second cooldown), with diagnostic logs. The watcher does not persist or trigger hooks while the error is present.
+- Correct conversation titles from the chat header instead of the global `[aria-current="page"]` Home button. Reject `Home` as a replacement title in database upserts, including sidebar and rescan paths. Existing corrupted `Home` titles are repaired when their conversation is scanned again.
+
+## v0.1.63 — prevent manual hook downgrade when Files in chat has a newer ZIP
+
+For `ctl hook run`, the watcher now compares the selected assistant-owned transcript ZIP to versioned ZIP filenames in **Files in chat**. A strictly newer version in the same filename family is downloaded from that panel and ZIP-verified, instead of building an older transcript ZIP. If that newer panel ZIP cannot be downloaded/verified, the hook fails rather than silently downgrading. Unrelated filename families or unversioned ZIPs cannot override the assistant-owned candidate. The regular `ctl files` behavior is unchanged.
+
+## v0.1.63 — wait for previous answer and hook before ctl send
 
 `ctl send` (including no-argument submission of the existing composer) now **waits** before uploading, replacing or sending anything when the target conversation has an unanswered user message, a streaming assistant response, an active hook, a pending ZIP retry, or an assistant response whose ZIP hook check has not finished. The watcher observes the same selected conversation through its existing browser pane and runs a three-sample idle barrier to avoid racing a newly completed response. Hook failures that have finished are considered *performed*, not successful; exhausted download retries do not silently block forever. The wait has a 9-minute timeout (the CLI request timeout is 10 minutes), failing without sending on timeout or navigation away from the selected chat.
 
@@ -550,14 +571,25 @@ chatgpt-ctl hook set "My project chat" --folder ~/src/my-project \
   --stage git-commit \
   --stage 'custom:echo Finished'
 
+# Override Nix per shell stage; unqualified stages inherit --nix-flake:
+chatgpt-ctl hook set "My project chat" --folder ~/src/my-project \
+  --nix-flake \
+  --stage build@nix \
+  --stage 'custom@no-nix:hydra-zellij reset' \
+  --stage 'custom@nix:cargo test --workspace' \
+  --stage git-add
+
 # Custom stages may also be used without a build stage:
 chatgpt-ctl hook set "My project chat" --folder ~/src/my-project \
   --stage 'custom:make lint' --stage git-add
 ```
 
 `build` runs `--build-command` (default `wcc build`) in `--child-folder`, and
-both `build` and `custom:COMMAND` run inside `nix develop` when `--nix-flake`
-is set. `git-add` stages only archive files that `git ls-files --cached
+`build` and `custom:COMMAND` inherit the hook-wide `--nix-flake` setting
+unless the individual stage explicitly overrides it via `build@nix`,
+`build@no-nix`, `custom@nix:COMMAND` or `custom@no-nix:COMMAND`.
+Stage settings are stored in the existing `stages` JSON (`nix_flake: true/false`);
+no schema migration is necessary. Git stages run normally without Nix. `git-add` stages only archive files that `git ls-files --cached
 --others --exclude-standard` considers tracked or non-ignored, respecting
 `.gitignore`, `.git/info/exclude`, and global excludes. Ignored files stay
 on disk but are not force-added. `git-commit` commits the staged index only
@@ -1169,3 +1201,47 @@ Recognizes the file preview right-hand `role="tabpanel"` (`data-tab-id="chatgpt-
 - Checks that the download belongs to the correct chat and the assistant has finished streaming, polling for up to 20 seconds by default. Selects the newest assistant-owned ZIP and refuses to downgrade on download failure.
 - Avoids the redundant 45-second full-history readiness wait when opening a new pane specifically for `hook run`.
 - General watcher readiness detects when the pane URL has changed and aborts stale-route waits instead of retrying the wrong chat for 45 seconds.
+
+
+### v0.1.64: hook downloads reuse `ctl files`
+
+Assistant ZIP hooks now first retrieve the newest message-owned archive through the same
+`downloadChatFile` path as `ctl files`. This supports file-preview tabs, native
+browser download recovery, and indexed controls. A prose download label such as
+`ChatGPT History Watcher v0.1.62 — complete project ZIP` can also be resolved
+to a uniquely matching Files-in-chat filename such as
+`chatgpt-history-watcher-v0.1.62.zip` after a failed indexed retrieval.
+Assistant ownership and newest-turn selection remain required, and ZIP signature
+verification happens before extraction; hooks never fall back to an older ZIP.
+
+
+### v0.1.65: chronological Code tab and clipboard/editor actions
+
+- `chatgpt-ctl watch`: the Code tab displays blocks by persisted message sequence descending, with later blocks within one message first. Filtering by text or language retains chronological order instead of fuzzy-score order.
+- In the code-block viewer (`2` → select a block → `Enter`), press `c` to copy the **complete raw code** (without line numbers/ANSI sequences) via `wl-copy`. This works inside Zellij with a Wayland clipboard (`wl-clipboard` required).
+- Press `e` to write the selected block to a temporary file with a language-appropriate extension and open it using `$EDITOR` (fallback `vi`). The TUI temporarily leaves its alternate screen while the editor runs and returns afterward. The temporary file is left in `/tmp/chatgpt-ctl-code/` for reuse.
+- The viewer footer shows the new shortcuts. Rebuild the Rust `chatgpt-ctl` binary after updating.
+
+
+### v0.1.66: late ZIP controls for UUID-keyed assistant turns
+
+The automatic hook now retains the latest newly completed assistant message ID
+while waiting for its ZIP download control to mount. On ChatGPT layouts with
+UUID-based turn keys (`<uuid>:2:assistant`) and no numeric `turn-N` key, a ZIP
+rendered several polls after message persistence is still eligible. Older ZIPs
+from history loading or watcher startup are **not** eligible. A newer completed
+assistant reply supersedes unresolved eligibility from an older reply. ZIP
+verification, retry backoff, and hook failure safeguards remain unchanged.
+
+If the watcher was opened **after** the answer and ZIP were already complete,
+its initial baseline deliberately ignores that existing artifact. Use
+`chatgpt-ctl hook run` to apply that existing ZIP explicitly.
+
+
+### v0.1.67: cancellable hooks and replace-on-run
+
+- `chatgpt-ctl hook abort [CHAT]` aborts an active automatic/manual hook and waits for its cleanup. Without CHAT it targets virtual focus. An idle hook reports no running hook.
+- `chatgpt-ctl hook run [CHAT]` cancels the previous hook for that chat by default, waits for completion, and starts a new download/build using the latest ZIP.
+- Build/custom commands run in isolated process sessions on Linux so abort signals the entire shell/Nix command group, not just the shell.
+- Aborted pipeline stages cannot proceed to the next stage or send normal build-failure diagnostics. Other chats' hooks are unaffected.
+- CLI rebuild and watcher restart required. Cancellation is cooperative for browser downloads and file extraction; archive merge is not transactional.

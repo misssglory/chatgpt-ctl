@@ -295,7 +295,9 @@ enum HookAction {
         #[arg(long, default_value = "wcc build")]
         build_command: String,
         /// Ordered pipeline stage (repeatable): build, git-add, git-commit, custom:COMMAND.
-        /// Default for new hooks: build, git-add. Omit git-commit to leave changes staged.
+        /// For shell stages override Nix individually with build@nix, build@no-nix,
+        /// custom@nix:COMMAND or custom@no-nix:COMMAND.
+        /// Unqualified stages inherit --nix-flake. Default: build, git-add.
         #[arg(long = "stage", value_name = "STAGE")]
         stages: Vec<String>,
         /// Run the build command inside `nix develop <build-dir>`
@@ -319,6 +321,12 @@ enum HookAction {
     /// Manually run a hook using the newest ZIP attachment in the selected or virtual-focus conversation
     #[command(alias = "trigger")]
     Run {
+        /// Optional UUID, title, or live pane index; defaults to virtual focus
+        #[arg(allow_hyphen_values = true)]
+        chat: Option<String>,
+    },
+    /// Abort a running hook for CHAT (defaults to virtual focus); wait for the build process to exit
+    Abort {
         /// Optional UUID, title, or live pane index; defaults to virtual focus
         #[arg(allow_hyphen_values = true)]
         chat: Option<String>,
@@ -808,6 +816,27 @@ async fn complete_chat_values(client: &Client, prefix: &str) -> Result<()> {
 }
 
 
+async fn abort_hook_request(chat: Option<String>, database_url: &str) -> Result<()> {
+    let requested_id = if let Some(spec) = chat {
+        let client = connect(database_url).await?;
+        Some(resolve_chat_id(&client, &spec).await?)
+    } else { None };
+    let body = match requested_id.as_ref() {
+        Some(id) => serde_json::json!({ "chat_id": id }).to_string(),
+        None => "{}".to_string(),
+    };
+    let response = watcher_request("POST", "/hook/abort", Some(&body))
+        .context("could not abort hook; is `bun run watch` running?")?;
+    let value: serde_json::Value = serde_json::from_str(&response)?;
+    let id = value.get("chat_id").and_then(|v| v.as_str()).unwrap_or("unknown");
+    if value.get("aborted").and_then(|v| v.as_bool()).unwrap_or(false) {
+        println!("hook aborted for {id}");
+    } else {
+        println!("no running hook for {id}");
+    }
+    Ok(())
+}
+
 async fn run_hook_request(chat: Option<String>, database_url: &str) -> Result<()> {
     // Only explicit selectors need a CLI-side database lookup. For the default
     // virtual-focus target, the watcher already owns the database connection.
@@ -857,12 +886,32 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
                 default_stages
             } else {
                 stages.iter().map(|raw| {
-                    match raw.as_str() {
-                        "build" | "git-add" | "git-commit" => Ok(serde_json::json!({"type":raw})),
-                        _ if raw.starts_with("custom:") && !raw[7..].trim().is_empty() =>
-                            Ok(serde_json::json!({"type":"custom","command":&raw[7..]})),
-                        _ => anyhow::bail!("invalid --stage '{}': expected build, git-add, git-commit, or custom:COMMAND", raw),
+                    let (spec, nix_setting): (&str, Option<bool>) =
+                        if let Some(command) = raw.strip_prefix("custom@nix:") {
+                            (command, Some(true))
+                        } else if let Some(command) = raw.strip_prefix("custom@no-nix:") {
+                            (command, Some(false))
+                        } else if raw == "build@nix" {
+                            ("build", Some(true))
+                        } else if raw == "build@no-nix" {
+                            ("build", Some(false))
+                        } else {
+                            (raw.as_str(), None)
+                        };
+                    let mut stage = match spec {
+                        _ if raw.starts_with("custom@nix:") || raw.starts_with("custom@no-nix:") => {
+                            if spec.trim().is_empty() { anyhow::bail!("empty command in --stage '{}'", raw); }
+                            serde_json::json!({"type":"custom","command":spec})
+                        },
+                        "build" | "git-add" | "git-commit" => serde_json::json!({"type":spec}),
+                        _ if spec.starts_with("custom:") && !spec[7..].trim().is_empty() =>
+                            serde_json::json!({"type":"custom","command":&spec[7..]}),
+                        _ => anyhow::bail!("invalid --stage '{}': expected build[@nix|@no-nix], git-add, git-commit, custom[:COMMAND] or custom@[nix|no-nix]:COMMAND", raw),
+                    };
+                    if let Some(use_nix) = nix_setting {
+                        stage["nix_flake"] = serde_json::json!(use_nix);
                     }
+                    Ok(stage)
                 }).collect::<Result<Vec<_>>>()?
             };
             let stages_json = serde_json::to_value(stages)?;
@@ -923,6 +972,15 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
             } else {
                 println!("hook completed for {id}");
             }
+        }
+        HookAction::Abort { chat } => {
+            // The dispatcher normally handles this without a database connection.
+            let body = match chat {
+                Some(spec) => serde_json::json!({"chat_id": resolve_chat_id(client, &spec).await?}).to_string(),
+                None => "{}".to_string(),
+            };
+            let response = watcher_request("POST", "/hook/abort", Some(&body))?;
+            println!("{response}");
         }
         HookAction::Enable { chat } => {
             let id = resolve_chat_id(client, &chat).await?;
@@ -1578,6 +1636,9 @@ async fn main() -> Result<()> {
         }
         Commands::Hook { action: HookAction::Run { chat } } => {
             run_hook_request(chat, &url).await?;
+        }
+        Commands::Hook { action: HookAction::Abort { chat } } => {
+            abort_hook_request(chat, &url).await?;
         }
         Commands::Hook { action: HookAction::Show { chat: None } } => {
             // Omitted CHAT means actual browser virtual focus, not the most

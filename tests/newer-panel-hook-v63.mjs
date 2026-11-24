@@ -1,0 +1,11 @@
+import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+const code = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+assert.match(code, /function newerSameProjectZip\(/);
+assert.match(code, /parsed\.family !== current\.family/);
+assert.match(code, /compare\(parsed\.version, current\.version\) <= 0/);
+assert.match(code, /const panelNames = await filePanelNames\(page\)/);
+assert.match(code, /const newerPanelZip = newerSameProjectZip\(panelNames, selected\.label\)/);
+assert.match(code, /downloadFromChatFilesPanel\(page, newerPanelZip, archiveDir, true\)/);
+assert.match(code, /refusing to build older/);
+console.log('newer Files-in-chat panel ZIP selection regression passed');

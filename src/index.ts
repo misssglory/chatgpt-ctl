@@ -19,9 +19,11 @@ import os from "node:os";
 import { createHash } from "node:crypto";
 import postgres from "postgres";
 import { zipTargetsAfterCursor, zipTargetIsAfterCursor } from "./zip-cursor.mjs";
+import { shouldMarkZipHandled } from "./historical-zip-eligibility.mjs";
 import { autoZipCandidates } from "./auto-zip-candidates.mjs";
 import { nextZipAutoRetry, pendingZipCandidates } from "./auto-zip-retry.mjs";
 import { freshZipCandidates } from "./fresh-zip-candidates.mjs";
+import { rememberCompletedAssistantZipMessages, eligibleLateZipMessageIds } from "./late-zip-eligibility.mjs";
 import { conversationLengthLimitPattern } from "./conversation-length-limit.mjs";
 import { snapshotBrowserDownloads, recoverBrowserDownload } from "./download-fallback.mjs";
 
@@ -237,18 +239,50 @@ async function isNixOS(): Promise<boolean> {
   }
 }
 
+type RunningHook = {
+  controller: AbortController;
+  finished: Promise<void>;
+  finish: () => void;
+};
+
+/** One hook per chat. A replacement never overlaps its predecessor. */
+function createHookExecution(chatId: string): RunningHook {
+  const controller = new AbortController();
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => { finish = resolve; });
+  return { controller, finished, finish };
+}
+
+function assertHookActive(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error("hook aborted by operator");
+}
+
+/** Stop the entire shell/nix build process group, not just its parent shell. */
+function stopHookProcess(proc: { pid: number; kill: (signal?: number | NodeJS.Signals) => void }): void {
+  if (process.platform === "linux") {
+    try { process.kill(-proc.pid, "SIGTERM"); return; } catch { /* process group already exited */ }
+  }
+  try { proc.kill("SIGTERM"); } catch { /* already exited */ }
+}
+
 async function commandOutput(
   cmd: string[],
   cwd?: string,
   stdinText?: string,
   timeoutMs?: number,
+  hookSignal?: AbortSignal,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn(cmd, {
+  assertHookActive(hookSignal);
+  const isolated = !!hookSignal && process.platform === "linux";
+  const proc = Bun.spawn(isolated ? ["setsid", ...cmd] : cmd, {
     cwd,
     stdin: stdinText === undefined ? "ignore" : "pipe",
     stdout: "pipe",
     stderr: "pipe",
   });
+  const onAbort = () => stopHookProcess(proc);
+  hookSignal?.addEventListener("abort", onAbort, { once: true });
+  if (hookSignal?.aborted) onAbort();
   // Drain output concurrently with writes to avoid pipe-buffer deadlocks when
   // check-ignore returns a large list while also consuming many input paths.
   const stdoutPromise = new Response(proc.stdout).text();
@@ -274,7 +308,9 @@ async function commandOutput(
     code = await proc.exited;
   } finally {
     if (timeout) clearTimeout(timeout);
+    hookSignal?.removeEventListener("abort", onAbort);
   }
+  assertHookActive(hookSignal);
   // Preserve NUL-delimited output exactly for --stdin protocols such as
   // `git check-ignore -z`; trimming can corrupt filenames that begin with space.
   return { code, stdout: stdinText === undefined ? stdout.trim() : stdout, stderr: stderr.trim() };
@@ -322,7 +358,7 @@ function openDb(cfg: Config): Sql {
   return postgres(url, { max: 4, idle_timeout: 20 });
 }
 
-type HookStage = { type: "build" | "git-add" | "git-commit" | "custom"; command?: string };
+type HookStage = { type: "build" | "git-add" | "git-commit" | "custom"; command?: string; nix_flake?: boolean };
 
 type ChatHook = {
   folder: string;
@@ -759,6 +795,53 @@ async function retryTimedOutDelivery(page: Page, chatId: string): Promise<boolea
   return false;
 }
 
+/**
+ * A historical failed turn may stay rendered while the user scrolls through a
+ * conversation. It must not block persistence and automatic ZIP hooks forever.
+ * Only the failure panel in the current terminal turn is actionable.
+ */
+async function terminalStreamErrorRetryButton(page: Page, chatId: string): Promise<import("playwright").Locator | null> {
+  if (normalizeUuid(page.url()) !== chatId) return null;
+  const alerts = page.locator('main:visible [role="alert"]:visible')
+    .filter({ hasText: "Error in message stream" });
+  for (let i = (await alerts.count()) - 1; i >= 0; i--) {
+    const alert = alerts.nth(i);
+    const terminal = await alert.evaluate((node) => {
+      if (!/Error in message stream/.test(node.textContent || "")) return false;
+      const thread = node.closest('[data-rail-chat-transcript="true"]');
+      if (!thread) return false;
+      const turn = node.closest('[data-virtualized-turn]');
+      if (!turn) return false;
+      const visibleTurns = Array.from(thread.querySelectorAll('[data-virtualized-turn]'))
+        .filter(el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
+      if (visibleTurns.length === 0 || visibleTurns[visibleTurns.length - 1] !== turn) return false;
+      const scroll = thread.closest('[data-mcp-app-scroll-host="true"]') as HTMLElement | null;
+      // When inspecting a historical page, the last *mounted* turn is not
+      // necessarily the last turn in the conversation (virtualized transcript).
+      if (scroll && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight > 250) return false;
+      return true;
+    }).catch(() => false);
+    if (!terminal) continue;
+    const retry = alert.getByRole("button", { name: "Retry", exact: true });
+    if (await retry.count() !== 1 || !(await retry.isVisible().catch(() => false)) ||
+        !(await retry.isEnabled().catch(() => false))) continue;
+    return retry;
+  }
+  return null;
+}
+
+async function hasStreamErrorRetry(page: Page, chatId: string): Promise<boolean> {
+  return (await terminalStreamErrorRetryButton(page, chatId)) !== null;
+}
+
+async function retryStreamError(page: Page, chatId: string): Promise<boolean> {
+  const retry = await terminalStreamErrorRetryButton(page, chatId);
+  if (!retry) return false;
+  await retry.click({ timeout: 3000 });
+  log.info(`[retry] clicked terminal message-stream Retry chat=${chatId}`);
+  return true;
+}
+
 async function hasTimedOutDelivery(page: Page, chatId: string): Promise<boolean> {
   if (normalizeUuid(page.url()) !== chatId) return false;
   return page.locator('main:visible [role="alert"]:visible')
@@ -796,10 +879,15 @@ function parseHookStages(raw: unknown, buildCommand: string | null): HookStage[]
   return decoded.map((step, index) => {
     if (!step || typeof step !== "object" ||
       !["build", "git-add", "git-commit", "custom"].includes(step.type) ||
-      (step.type === "custom" && (typeof step.command !== "string" || !step.command.trim()))) {
+      (step.type === "custom" && (typeof step.command !== "string" || !step.command.trim())) ||
+      (step.nix_flake !== undefined && (typeof step.nix_flake !== "boolean" || !["build", "custom"].includes(step.type)))) {
       throw new Error(`invalid hook stage at index ${index}`);
     }
-    return { type: step.type, ...(step.type === "custom" ? { command: step.command } : {}) } as HookStage;
+    return {
+      type: step.type,
+      ...(step.type === "custom" ? { command: step.command } : {}),
+      ...(step.nix_flake !== undefined ? { nix_flake: step.nix_flake } : {}),
+    } as HookStage;
   });
 }
 
@@ -862,7 +950,7 @@ async function upsertChat(sql: Sql, chat: ScrapedChat, browserName = "default"):
     INSERT INTO chats (id, title, url, updated_at, last_message_at)
     VALUES (${chatId}::uuid, ${chat.title}, ${chat.url}, NOW(), NOW())
     ON CONFLICT (id) DO UPDATE SET
-      title = COALESCE(NULLIF(EXCLUDED.title, ''), chats.title),
+      title = CASE WHEN EXCLUDED.title = '' OR lower(EXCLUDED.title) = 'home' THEN chats.title ELSE EXCLUDED.title END,
       url = COALESCE(EXCLUDED.url, chats.url),
       updated_at = NOW(),
       last_message_at = NOW()
@@ -877,7 +965,7 @@ async function upsertSidebarChats(sql: Sql, chats: SidebarChat[], browserName = 
       INSERT INTO chats (id, title, url, updated_at)
       VALUES (${chat.id}::uuid, ${chat.title}, ${chat.url}, NOW())
       ON CONFLICT (id) DO UPDATE SET
-        title = EXCLUDED.title,
+        title = CASE WHEN EXCLUDED.title = '' OR lower(EXCLUDED.title) = 'home' THEN chats.title ELSE EXCLUDED.title END,
         url = EXCLUDED.url,
         updated_at = CASE
           WHEN chats.title IS DISTINCT FROM EXCLUDED.title THEN NOW()
@@ -1189,15 +1277,18 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
     if (!chatId) return null;
 
     // --- title ---
-    let title = (document.title || "").replace(/\s*[|·]\s*ChatGPT.*$/i, "").trim();
-    // Sidebar active row often has the real title
-    const activeNav =
-      document.querySelector('[aria-current="page"]') ||
-      document.querySelector("a[href*='/c/" + chatId + "']");
-    if (activeNav?.textContent?.trim()) {
-      const t = activeNav.textContent.trim().split("\n")[0]!.trim();
-      if (t && t.length < 200) title = t;
-    }
+    // Do not use the first [aria-current="page"]: ChatGPT's *Home* navigation
+    // button carries this attribute, even when a conversation is open.
+    const headerTitle = document.querySelector('[data-app-shell-header-toolbar] .px-conversation-title-inline')?.textContent?.trim()
+      || document.querySelector('[data-app-shell-header-toolbar] [class*="conversation-title"]')?.textContent?.trim();
+    const matchingNav = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/c/"]'))
+      .find((link) => extractUuid(link.getAttribute("href")) === chatId);
+    const sidebarTitle = matchingNav?.querySelector('[data-thread-title]')?.textContent?.trim()
+      || matchingNav?.textContent?.trim();
+    const documentTitle = (document.title || "").replace(/\s*[|·]\s*ChatGPT.*$/i, "").trim();
+    const usableTitle = (value: string | undefined): value is string =>
+      Boolean(value && value.length <= 200 && !/^(home|chatgpt|codex)$/i.test(value));
+    const title = [headerTitle, sidebarTitle, documentTitle].find(usableTitle) || "";
 
     // --- streaming? ---
     const stopBtn =
@@ -2789,6 +2880,56 @@ function newestZipFirst(a: ZipTarget, b: ZipTarget): number {
   return (b.messageOrder ?? -1) - (a.messageOrder ?? -1) || b.index - a.index;
 }
 
+/** The hook shares the same indexed attachment retrieval pipeline as `ctl files`.
+ * Unlike a direct ZIP-control click, this handles file-preview tabs, delayed
+ * browser download events and filesystem recovery. Never accept a user file.
+ */
+async function downloadAssistantZipViaFiles(page: Page, chat: ScrapedChat, target: ZipTarget, directory: string): Promise<string | null> {
+  const indexed = (await findChatFiles(page, chat.messages)).filter(file =>
+    file.role === "assistant" && file.label === target.label &&
+    (target.messageId ? file.messageId === target.messageId : file.messageOrder === target.messageOrder));
+  if (indexed.length !== 1) {
+    log.debug(`[download] cannot uniquely index newest ZIP for shared files path chat=${chat.id} label='${target.label}' matches=${indexed.length}`);
+    return null;
+  }
+  // `ctl files` normally reaches the correct asset through the Files-in-chat
+  // menu or by navigating to its indexed, message-owned attachment control.
+  // Use the IDENTICAL function instead of maintaining a hook-only downloader.
+  let found: string | null = null;
+  try {
+    found = await downloadChatFile(page, chat.id, indexed[0]!.identity, directory);
+  } catch (error) {
+    log.warn(`[download] shared ctl-files retrieval failed chat=${chat.id} label='${target.label}': ${formatError(error)}`);
+  }
+  // The Files-in-chat pane can use an actual filename while the assistant's
+  // download link uses a prose label. Permit only a uniquely matching project
+  // AND version anchored by an assistant-owned transcript control.
+  if (!found) {
+    const names = await filePanelNames(page);
+    const identity = assistantReleaseIdentity(target.label);
+    const matching = identity ? names.filter(name => {
+      const parsed = releaseZipIdentity(name);
+      return parsed && parsed.family === identity.family &&
+        parsed.version.join('.') === identity.version.join('.');
+    }) : [];
+    if (matching.length === 1) {
+      log.info(`[download] using ctl-files panel for assistant-owned release chat=${chat.id} label='${target.label}' filename='${matching[0]}'`);
+      found = await downloadFromChatFilesPanel(page, matching[0]!, directory, true);
+    }
+  }
+  if (!found) return null;
+  const handle = await open(found, "r");
+  const magic = Buffer.alloc(4);
+  try { await handle.read(magic, 0, 4, 0); } finally { await handle.close(); }
+  if (!(magic[0] === 0x50 && magic[1] === 0x4b &&
+    ((magic[2] === 3 && magic[3] === 4) || (magic[2] === 5 && magic[3] === 6) || (magic[2] === 7 && magic[3] === 8)))) {
+    await rm(found, { force: true });
+    throw new Error(`shared ctl-files retrieval returned a non-ZIP for '${target.label}'`);
+  }
+  log.info(`[download] verified newest ZIP through shared ctl-files retrieval chat=${chat.id} label='${target.label}' path=${found}`);
+  return found;
+}
+
 /** Download the newest *verified* assistant ZIP and persist a per-chat cursor.
  * Older ZIPs are tried only if every more recent assistant-owned candidate
  * fails verification. A successful cursor is never moved backwards.
@@ -2821,7 +2962,8 @@ async function downloadLastZip(page: Page, directory: string, _expectedAssistant
   // An older verified archive is still the wrong artifact. Select one target,
   // and fail closed if it cannot be downloaded or verified.
   const target = candidates[0]!;
-  let archive = await downloadZipTarget(page, target, directory);
+  let archive = await downloadAssistantZipViaFiles(page, chat, target, directory);
+  if (!archive) archive = await downloadZipTarget(page, target, directory);
   if (!archive) {
     // The message's DIL link can open the file viewer instead of starting a
     // browser download. Use the working `ctl files` retrieval path, scoped to
@@ -2976,11 +3118,13 @@ async function runHookForZip(
   chatId: string,
   hook: ChatHook,
   archive: string,
-  configPath: string
+  configPath: string,
+  hookSignal?: AbortSignal,
 ) {
+  assertHookActive(hookSignal);
   const projectDir = resolveFromConfig(configPath, hook.folder);
   await mkdir(projectDir, { recursive: true });
-  const listing = await commandOutput(["unzip", "-Z1", archive]);
+  const listing = await commandOutput(["unzip", "-Z1", archive], undefined, undefined, undefined, hookSignal);
   if (listing.code !== 0) throw new Error(`cannot list ZIP entries: ${listing.stderr}`);
   const entries = listing.stdout.split("\n").map((x) => x.trim()).filter(Boolean);
   if (!entries.length) throw new Error("ZIP archive is empty");
@@ -3008,7 +3152,7 @@ async function runHookForZip(
   log.info(`[hook] extract START chat=${chatId} archive=${path.basename(archive)} destination=${projectDir} child_folder=${hook.child_folder || "."} zip_entries=${entries.length} flattened_root=${flattenRoot ? singleRoot : "none"}`);
   const staging = await mkdtemp(path.join(projectDir, ".chatgpt-ctl-hook-unzip-"));
   try {
-    const extract = await commandOutput(["unzip", "-o", "-q", archive, "-d", staging]);
+    const extract = await commandOutput(["unzip", "-o", "-q", archive, "-d", staging], undefined, undefined, undefined, hookSignal);
     if (extract.code !== 0) throw new Error(`ZIP extraction failed: ${extract.stderr}`);
     const extractedRoot = flattenRoot && singleRoot ? path.join(staging, singleRoot) : staging;
     const toHash = [
@@ -3023,7 +3167,9 @@ async function runHookForZip(
       const content = await readFile(source);
       expectedHashes.set(entry, createHash("sha256").update(content).digest("hex"));
     }
+    assertHookActive(hookSignal);
     await mergeDirectoryContents(extractedRoot, projectDir);
+    assertHookActive(hookSignal);
     // Verify the exact bytes of representative source files before build.
     // This detects an incorrect extraction root or merge silently writing
     // sources elsewhere, which can otherwise look like a stale build.
@@ -3066,6 +3212,7 @@ async function runHookForZip(
   const pathspecs = archiveFiles.map((file) => `:(literal)${file}`);
   let eligiblePaths: string[] | undefined;
   async function stageArchiveFiles(): Promise<string[]> {
+    assertHookActive(hookSignal);
     if (!pathspecs.length) return [];
     const ls = await commandOutput(
       ["git", "-C", projectDir, "ls-files", "--cached", "--others", "--exclude-standard", "--full-name", "-z", "--", ...pathspecs],
@@ -3091,6 +3238,7 @@ async function runHookForZip(
   const failureReportMaxChars = Math.max(1024, Math.min(24000, hookDefaults?.failure_report_max_chars ?? 6500));
   const stages = hook.stages;
   for (let index = 0; index < stages.length; index++) {
+    assertHookActive(hookSignal);
     const stage = stages[index]!;
     const label = `${index + 1}/${stages.length} ${stage.type}`;
     const started = performance.now();
@@ -3103,12 +3251,16 @@ async function runHookForZip(
         log.info(`[hook] stage SKIP chat=${chatId} stage=${label} (no command)`);
         continue;
       }
-      const command = hook.nix_flake
+      // Stage-local override takes precedence over the legacy hook-wide flag.
+      // Undefined preserves existing --nix-flake behavior for old pipelines.
+      const useNixFlake = stage.nix_flake ?? hook.nix_flake;
+      const command = useNixFlake
         ? ["nix", "develop", buildDir, "-c", "sh", "-lc", shellCommand]
         : ["sh", "-lc", shellCommand];
-      log.info(`[hook] command START chat=${chatId} stage=${label} command=${JSON.stringify(command)} archive=${path.basename(archive)}`);
-      const result = await commandOutput(command, buildDir);
+      log.info(`[hook] command START chat=${chatId} stage=${label} nix_flake=${useNixFlake} command=${JSON.stringify(command)} archive=${path.basename(archive)}`);
+      const result = await commandOutput(command, buildDir, undefined, undefined, hookSignal);
       log.info(`[hook] command FINISHED chat=${chatId} stage=${label} exit=${result.code} duration_ms=${Math.round(performance.now() - started)}${result.stderr ? ` stderr=${result.stderr.slice(-1000)}` : ""}`);
+      assertHookActive(hookSignal);
       if (result.code !== 0) {
         if (stage.type === "build") {
           // `wcc build -o` prints the same clean output that wcc copies to the
@@ -3161,6 +3313,7 @@ async function runHookForZip(
       if (commit.code !== 0) throw new Error(`git commit failed: ${commit.stderr || commit.stdout}`);
       log.info(`[hook] git commit created chat=${chatId}`);
     }
+    assertHookActive(hookSignal);
     log.info(`[hook] stage FINISHED chat=${chatId} stage=${label} duration_ms=${Math.round(performance.now() - started)}`);
   }
 }
@@ -3212,13 +3365,59 @@ async function waitForHookDownloadReady(page: Page, chatId: string, timeoutMs = 
   throw new Error(`chat=${chatId} assistant ZIP not ready within ${timeoutMs}ms: ${lastReason}`);
 }
 
+/** Compare the concrete versioned ZIP filenames exposed by Files in chat.
+ * The panel has no assistant ownership metadata, so a panel ZIP may override an
+ * assistant-owned transcript ZIP ONLY for the same release family and a strictly
+ * higher numeric version. This prevents an unrelated/user-uploaded ZIP from
+ * displacing the selected project archive. */
+function releaseZipIdentity(raw: string): { family: string; version: number[] } | null {
+  const name = path.basename(raw).trim().replace(/^Open\s+Download\s+/i, "").replace(/^Download\s+/i, "");
+  const match = name.match(/^(.*?)[-_]v?(\d+(?:\.\d+){1,})(?:[-_][^/]*)?\.zip$/i);
+  if (!match) return null;
+  return { family: match[1]!.toLowerCase().replace(/[_-]+/g, "-"),
+    version: match[2]!.split(".").map(Number) };
+}
+
+/** Extract release provenance from prose labels such as
+ * "ChatGPT History Watcher v0.1.62 — complete project ZIP". */
+function assistantReleaseIdentity(label: string): { family: string; version: number[] } | null {
+  const parsed = releaseZipIdentity(label);
+  if (parsed) return parsed;
+  const match = label.replace(/^Open\s+Download\s+/i, '').replace(/^Download\s+/i, '')
+    .match(/^(.+?)\s+v?(\d+(?:\.\d+){1,})(?=\s|$)/i);
+  if (!match) return null;
+  return { family: match[1]!.trim().toLowerCase().replace(/[\s_-]+/g, '-'),
+    version: match[2]!.split('.').map(Number) };
+}
+
+function newerSameProjectZip(panelNames: string[], assistantLabel: string): string | null {
+  const current = releaseZipIdentity(assistantLabel);
+  if (!current) return null;
+  const compare = (a: number[], b: number[]): number => {
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const delta = (a[i] ?? 0) - (b[i] ?? 0);
+      if (delta) return delta;
+    }
+    return 0;
+  };
+  let best: { name: string; version: number[] } | null = null;
+  for (const name of panelNames) {
+    const parsed = releaseZipIdentity(name);
+    if (!parsed || parsed.family !== current.family || compare(parsed.version, current.version) <= 0) continue;
+    if (!best || compare(parsed.version, best.version) > 0) best = { name, version: parsed.version };
+  }
+  return best?.name ?? null;
+}
+
 async function runHookWithLastZip(
   page: Page,
   chatId: string,
   hook: ChatHook,
   cfg: Config,
-  configPath: string
+  configPath: string,
+  hookSignal?: AbortSignal,
 ): Promise<string> {
+  assertHookActive(hookSignal);
   const targetUrl = new URL(`/c/${chatId}`, cfg.chatgpt.url).toString();
   if (normalizeUuid(page.url()) !== chatId) {
     await page.goto(targetUrl, {
@@ -3226,6 +3425,7 @@ async function runHookWithLastZip(
       timeout: cfg.browser?.navigation_timeout_ms ?? 45_000,
     });
   }
+  assertHookActive(hookSignal);
   const readyChat = await waitForHookDownloadReady(page, chatId,
     Math.min(20_000, cfg.browser?.navigation_timeout_ms ?? 45_000));
   const archiveDir = path.resolve(resolveFromConfig(configPath, hook.folder), ".chatgpt-ctl-downloads");
@@ -3233,12 +3433,25 @@ async function runHookWithLastZip(
   // the previous success cursor or the Files-in-chat menu's independent order.
   // The menu can contain older releases; never let it silently override a
   // newer assistant attachment. No fallback to historical ZIPs is permitted.
+  assertHookActive(hookSignal);
   const current = readyChat;
   const chatTargets = assistantZipTargets(await findZipTargets(page), current.messages).sort(newestZipFirst);
   let archive: string | null = null;
   if (chatTargets.length > 0) {
-    log.info(`[hook] newest assistant ZIP selected chat=${chatId} label='${chatTargets[0]!.label}' turn=${chatTargets[0]!.messageOrder} candidates=${chatTargets.length}`);
-    archive = await downloadLastZip(page, archiveDir);
+    const selected = chatTargets[0]!;
+    // The Files-in-chat panel is newest-first and can already contain a newer
+    // release that the virtualized transcript has not mounted. Do not mistake
+    // "newest visible transcript control" for "newest available ZIP".
+    const panelNames = await filePanelNames(page);
+    const newerPanelZip = newerSameProjectZip(panelNames, selected.label);
+    if (newerPanelZip) {
+      log.info(`[hook] newer Files-in-chat ZIP preferred chat=${chatId} transcript='${selected.label}' panel='${newerPanelZip}'`);
+      archive = await downloadFromChatFilesPanel(page, newerPanelZip, archiveDir, true);
+      if (!archive) throw new Error(`newer Files-in-chat ZIP '${newerPanelZip}' could not be verified; refusing to build older '${selected.label}'`);
+    } else {
+      log.info(`[hook] newest assistant ZIP selected chat=${chatId} label='${selected.label}' turn=${selected.messageOrder} candidates=${chatTargets.length}`);
+      archive = await downloadLastZip(page, archiveDir);
+    }
   } else {
     // With no visible assistant ZIP, the only safe recovery is a file indexed
     // with assistant ownership. A project menu file alone has no such proof.
@@ -3260,7 +3473,8 @@ async function runHookWithLastZip(
     log.info(`[hook] recovered newest assistant ZIP through indexed file chat=${chatId} label='${file.label}'`);
   }
   if (!archive) throw new Error(`chat=${chatId}: no ZIP available to run`);
-  await runHookForZip(page, chatId, hook, archive, configPath);
+  assertHookActive(hookSignal);
+  await runHookForZip(page, chatId, hook, archive, configPath, hookSignal);
   return archive;
 }
 
@@ -3576,7 +3790,7 @@ function startControlServer(
   configPath: string,
   sql: Sql,
   ensureRuntimeForChat: (chatId: string) => Promise<BrowserRuntime>,
-  sendGate: { activeHooks: Set<string>; pendingZips: Map<string, unknown>; checkedAssistants: Map<string, string> },
+  sendGate: { activeHooks: Set<string>; pendingZips: Map<string, unknown>; checkedAssistants: Map<string, string>; runningHooks: Map<string, RunningHook> },
 ) {
   const chooseDefaultRuntime = () => runtimes.find((runtime) => runtime.name === "default") ?? runtimes[0];
   const makePage = async (runtime: BrowserRuntime): Promise<Page> => {
@@ -3602,6 +3816,7 @@ function startControlServer(
       return "previous ZIP download/hook is awaiting retry";
     const chat = await scrapeCurrentChat(page).catch(() => null);
     if (!chat || chat.id !== chatId) return "previous conversation is still loading";
+    if (await hasStreamErrorRetry(page, chatId)) return "previous assistant answer failed: awaiting message-stream Retry";
     if (chat.isStreaming) return "previous assistant answer is still generating";
     const turns = chat.messages.filter(m => m.role === "assistant" || m.role === "user");
     const lastUserIndex = turns.findLastIndex(m => m.role === "user");
@@ -3707,7 +3922,7 @@ function startControlServer(
             // Persist the complete inventory BEFORE starting individual scans.
             for (const item of chats) {
               await sql`INSERT INTO chats(id,title,url) VALUES(${item.id}::uuid,${item.title},${new URL(`/g/${resolved.id}/c/${item.id}`,cfg.chatgpt.url).toString()})
-                ON CONFLICT(id) DO UPDATE SET title=CASE WHEN EXCLUDED.title<>'' THEN EXCLUDED.title ELSE chats.title END`;
+                ON CONFLICT(id) DO UPDATE SET title=CASE WHEN EXCLUDED.title<>'' AND lower(EXCLUDED.title)<>'home' THEN EXCLUDED.title ELSE chats.title END`;
               await recordChatBrowser(sql,item.id,runtime.name);
               await sql`INSERT INTO chatgpt_watcher_project_scans(browser_name,project_id,chat_id,project_order,updated_at)
                 VALUES(${runtime.name},${resolved.id},${item.id}::uuid,${item.order},NOW())
@@ -3938,6 +4153,23 @@ function startControlServer(
           if (sendExisting && (draft || body.new_chat || text.trim() || files.length)) return Response.json({ error: "send_existing must submit only the current composer" }, { status: 400 });
           if (draft && body.new_chat) return Response.json({ error: "--draft cannot be combined with --new-chat; open a blank chat first" }, { status: 400 });
           for (const file of files) await access(file, constants.R_OK);
+        if (url.pathname === "/hook/abort") {
+          const explicit = normalizeUuid(body.chat_id || "");
+          let chatId = explicit;
+          if (!chatId) {
+            try { chatId = normalizeUuid(getVirtualFocus(focus, runtimes).page.url()) || ""; }
+            catch { /* no virtual focus */ }
+          }
+          if (!chatId) return Response.json({ error: "no chat specified and no virtual-focus conversation" }, { status: 409 });
+          const running = sendGate.runningHooks.get(chatId);
+          if (!running) return Response.json({ ok: true, chat_id: chatId, aborted: false, status: "idle" });
+          log.warn(`[hook] abort requested chat=${chatId}`);
+          running.controller.abort();
+          // Wait for its cleanup to finish; never claim the hook has stopped prematurely.
+          await running.finished;
+          log.info(`[hook] aborted chat=${chatId}`);
+          return Response.json({ ok: true, chat_id: chatId, aborted: true, status: "stopped" });
+        }
         const requestedChatId = normalizeUuid(body.chat_id || "");
           let runtime: BrowserRuntime;
           let page: Page;
@@ -4096,11 +4328,25 @@ function startControlServer(
           }
           const hook = await loadChatHook(sql, chatId);
           if (!hook) return Response.json({ error: `no hook configured for ${chatId}` }, { status: 404 });
-          if (sendGate.activeHooks.has(chatId)) throw new Error(`hook already running chat=${chatId}`);
+          // Manual hook run replaces an ongoing automatic or manual hook.
+          const previous = sendGate.runningHooks.get(chatId);
+          if (previous) {
+            log.warn(`[hook] replacing running hook chat=${chatId}; cancelling previous execution`);
+            previous.controller.abort();
+            await previous.finished;
+          }
+          const execution = createHookExecution(chatId);
+          sendGate.runningHooks.set(chatId, execution);
           sendGate.activeHooks.add(chatId);
           let archive: string;
-          try { archive = await runHookWithLastZip(page, chatId, hook, cfg, configPath); }
-          finally { sendGate.activeHooks.delete(chatId); }
+          try { archive = await runHookWithLastZip(page, chatId, hook, cfg, configPath, execution.controller.signal); }
+          finally {
+            if (sendGate.runningHooks.get(chatId) === execution) {
+              sendGate.runningHooks.delete(chatId);
+              sendGate.activeHooks.delete(chatId);
+            }
+            execution.finish();
+          }
           setVirtualFocus(focus, runtime, page, "ctl");
           return Response.json({ ok: true, chat_id: chatId, browser_name: runtime.name, archive, url: page.url() });
         }
@@ -4387,9 +4633,13 @@ async function watch(cfg: Config, configPath: string) {
   const pendingHookMessages = new Map<string, Map<string, number>>();
   // Multiple open panes can show the same conversation. Never run its hook twice concurrently.
   const activeHookChats = new Set<string>();
+  const runningHooks = new Map<string, RunningHook>();
   const hookCheckedAssistantByChat = new Map<string, string>();
   const retryClickCooldowns = new Map<string, number>();
   const deliveryRetryState = new Map<string, { attempts: number; lastAttempt: number; absentPolls: number }>();
+  // Bound stream-error retries per originating user turn, not per DOM visibility:
+  // the error can disappear during regeneration then reappear on the same turn.
+  const streamErrorRetries = new Map<string, { userId: string; attempts: number; lastAttempt: number; limitLogged: boolean }>();
   const closedContexts = new WeakSet<BrowserContext>();
   const manualVerificationContexts = new WeakSet<BrowserContext>();
   const manualVerificationBrowsers = new Set<string>();
@@ -4575,7 +4825,7 @@ async function watch(cfg: Config, configPath: string) {
     await sessionPersistence.flush();
     log.info(`[watch] restored ${restoredCount} previously open chat pane(s)`);
     controlServer = startControlServer(runtimes, focus, cfg, configPath, sql, ensureRuntimeForChat,
-      { activeHooks: activeHookChats, pendingZips: pendingZipDownloads, checkedAssistants: hookCheckedAssistantByChat });
+      { activeHooks: activeHookChats, pendingZips: pendingZipDownloads, checkedAssistants: hookCheckedAssistantByChat, runningHooks });
     log.info(`[watch] synchronized ${initialTotal} sidebar chats across ${runtimes.length} browser profile(s)`);
     log.info(`[watch] poll=${pollMs}ms settle=${settleMs}ms multi-pane and multi-browser enabled`);
 
@@ -4656,6 +4906,37 @@ async function watch(cfg: Config, configPath: string) {
           try {
             const chat = await scrapeCurrentChat(page);
             if (!chat) return;
+            // Recover failed assistant generation before the full-history
+            // readiness gate and before marking its response as completed.
+            // No hook or next ctl send may proceed while the error is visible.
+            const lastUser = [...chat.messages].reverse().find(message => message.role === "user");
+            const lastUserId = lastUser?.id ?? "unknown";
+            const previousStreamState = streamErrorRetries.get(chat.id);
+            if (previousStreamState && previousStreamState.userId !== lastUserId) {
+              streamErrorRetries.delete(chat.id);
+            }
+            if (await hasStreamErrorRetry(page, chat.id)) {
+              const state = streamErrorRetries.get(chat.id) ??
+                { userId: lastUserId, attempts: 0, lastAttempt: 0, limitLogged: false };
+              const now = Date.now();
+              if (state.attempts < 3 && now - state.lastAttempt >= 30_000) {
+                state.attempts += 1;
+                state.lastAttempt = now;
+                log.warn(`[retry] message stream error detected chat=${chat.id} user=${lastUserId} attempt=${state.attempts}/3`);
+                try {
+                  if (!await retryStreamError(page, chat.id)) {
+                    log.warn(`[retry] message-stream Retry disappeared before clicking chat=${chat.id}`);
+                  }
+                } catch (error) {
+                  log.warn(`[retry] message-stream Retry failed chat=${chat.id}: ${formatError(error)}`);
+                }
+              } else if (state.attempts >= 3 && !state.limitLogged) {
+                state.limitLogged = true;
+                log.error(`[retry] message stream retry limit reached chat=${chat.id} user=${lastUserId} attempts=3`);
+              }
+              streamErrorRetries.set(chat.id, state);
+              return;
+            }
             const previousId = lastSeenChatByPage.get(page);
             if (chat.id !== previousId) {
               log.info(`[watch] pane chat=${chat.id} title="${chat.title}"`);
@@ -4746,6 +5027,20 @@ async function watch(cfg: Config, configPath: string) {
               return;
             }
             const newAssistantMessages = await persistChat(sql, chat, settleMs, prevIncomplete, runtime.name);
+            // Preserve eligibility for a completed assistant answer when ChatGPT
+            // mounts its ZIP control in a later poll. UUID-style turn keys have
+            // no numeric turnOrder, so freshness cannot be reconstructed from
+            // the attachment's DOM position alone.
+            if (hookWasInitialized && newAssistantMessages.size) {
+              const latest = latestAssistantFromMessages(chat.messages);
+              const updated = rememberCompletedAssistantZipMessages(
+                pendingHookMessages.get(chat.id), newAssistantMessages, latest?.id ?? null
+              );
+              if (updated.size) {
+                pendingHookMessages.set(chat.id, updated);
+                log.info(`[hook] pending assistant ZIP eligibility chat=${chat.id} message=${latest?.id ?? "unknown"} (awaiting late attachment)`);
+              }
+            }
             await indexChatFiles(sql, page, chat);
 
             // Delivery-timeout recovery is automatic, even when the optional
@@ -4824,7 +5119,8 @@ async function watch(cfg: Config, configPath: string) {
                 // is not a new assistant artifact. Compare stable turn numbers,
                 // not volatile DOM positions or database insertion timestamps.
                 const baselineTurn = baselineAssistantTurnByChat.get(chat.id) ?? null;
-                const fresh = freshZipCandidates(observed, baselineTurn, newAssistantMessages);
+                const retained = eligibleLateZipMessageIds(pendingHookMessages.get(chat.id) ?? new Map());
+                const fresh = freshZipCandidates(observed, baselineTurn, new Set([...newAssistantMessages, ...retained]));
                 const pendingIds = new Set<string>();
                 for (const key of pendingZipDownloads.keys()) {
                   if (key.startsWith(`${chat.id}:`)) pendingIds.add(key.slice(chat.id.length + 1));
@@ -4832,8 +5128,15 @@ async function watch(cfg: Config, configPath: string) {
                 // Retain file eligibility after the numeric assistant-turn baseline
                 // advances. Otherwise the first failed click permanently loses it.
                 const associated = pendingZipCandidates(observed, fresh, pendingIds);
+                // A ZIP may render before its assistant turn finishes. Marking it
+                // handled at this point permanently suppresses the hook once the
+                // assistant actually completes. Leave in-flight attachments
+                // untouched; freshness is decided on the completion poll.
+                const incompleteAssistantIds = new Set(chat.messages
+                  .filter(message => message.role === "assistant" && !message.completed)
+                  .map(message => message.id.toLowerCase()));
                 for (const historical of observed) {
-                  if (!associated.includes(historical)) {
+                  if (shouldMarkZipHandled(historical, associated, incompleteAssistantIds)) {
                     handledHookDownloads.add(`${chat.id}:${historical.identity}`);
                   }
                 }
@@ -4859,6 +5162,8 @@ async function watch(cfg: Config, configPath: string) {
                     handledHookDownloads.add(`${chat.id}:${older.identity}`);
                     pendingZipDownloads.delete(`${chat.id}:${older.identity}`);
                   }
+                  const execution = createHookExecution(chat.id);
+                  runningHooks.set(chat.id, execution);
                   activeHookChats.add(chat.id);
                   let downloaded = false;
                   try {
@@ -4867,11 +5172,13 @@ async function watch(cfg: Config, configPath: string) {
                     // probe or build a previous release on transient failure.
                     const archive = await downloadLastZip(page, archiveDir, undefined, true, new Set([newest.identity]));
                     if (!archive) throw new Error(`automatic ZIP not downloadable yet: ${newest.label}`);
+                    assertHookActive(execution.controller.signal);
                     downloaded = true;
                     pendingZipDownloads.delete(hookKey);
                     // Mark after verification, before running the hook. Build
                     // failures should not cause the same source to be reapplied.
                     handledHookDownloads.add(hookKey);
+                    if (newest.messageId) pendingHookMessages.get(chat.id)?.delete(newest.messageId);
                     const successful = (await loadSuccessfulZips(archiveDir))[chat.id];
                     if (successful?.targetIdentity) handledHookDownloads.add(`${chat.id}:${successful.targetIdentity}`);
                     log.info(`[hook] new ZIP in open pane chat=${chat.id} browser=${runtime.name} (virtual focus unchanged)`);
@@ -4879,8 +5186,17 @@ async function watch(cfg: Config, configPath: string) {
                       log.warn(`[hook] discarded auto ZIP after rescan began chat=${chat.id}; refusing historical build`);
                       return;
                     }
-                    await runHookForZip(page, chat.id, hook, archive, configPath);
+                    await runHookForZip(page, chat.id, hook, archive, configPath, execution.controller.signal);
                   } catch (hookError) {
+                    if (execution.controller.signal.aborted) {
+                      // Cancellation is not a transient download failure. Reset
+                      // retry eligibility so explicit hook run can start fresh.
+                      pendingZipDownloads.delete(hookKey);
+                      handledHookDownloads.add(hookKey);
+                      if (newest.messageId) pendingHookMessages.get(chat.id)?.delete(newest.messageId);
+                      log.warn(`[hook] auto hook aborted chat=${chat.id} file='${newest.label}'`);
+                      return;
+                    }
                     if (downloaded) {
                       // A verified archive reached extraction/build; never retry
                       // a failing build automatically.
@@ -4890,6 +5206,7 @@ async function watch(cfg: Config, configPath: string) {
                       if (next.exhausted) {
                         handledHookDownloads.add(hookKey);
                         pendingZipDownloads.delete(hookKey);
+                        if (newest.messageId) pendingHookMessages.get(chat.id)?.delete(newest.messageId);
                         log.error(`[hook] auto ZIP exhausted after ${next.attempts} attempts chat=${chat.id} file='${newest.label}': ${formatError(hookError)}`);
                       } else {
                         pendingZipDownloads.set(hookKey, next);
@@ -4897,7 +5214,11 @@ async function watch(cfg: Config, configPath: string) {
                       }
                     }
                   } finally {
-                    activeHookChats.delete(chat.id);
+                    if (runningHooks.get(chat.id) === execution) {
+                      runningHooks.delete(chat.id);
+                      activeHookChats.delete(chat.id);
+                    }
+                    execution.finish();
                   }
                 }
               }
