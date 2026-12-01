@@ -39,15 +39,27 @@ async function zipSignatureValid(p) {
 }
 export async function recoverBrowserDownload({ before, label, directory, dirs = browserDownloadDirectories(), sleep = ms => new Promise(r => setTimeout(r, ms)), attempts = 8 }) {
   const ext = expectedDownloadExtension(label);
-  const literalName = path.basename(label.trim());
-  const exact = literalName.toLowerCase().endsWith(ext || '\0') ? literalName.toLowerCase() : null;
+  // DIL renders a generated artifact with aria-label `Open filename.zip`,
+  // but Chromium stores `filename.zip`. Some older builds prepend `Open Download`.
+  const literalName = path.basename(label.trim().replace(/^Open\s+(?:Download\s+)?/i, '').trim());
+  const exact = ext && literalName.toLowerCase().endsWith(ext) ? literalName.toLowerCase() : null;
+  const exactStem = exact && exact.slice(0, -ext.length);
+  const matchingName = (name) => {
+    if (!exact) return true;
+    const lower = name.toLowerCase();
+    // Chromium inserts (N) before the extension when an identical filename
+    // already exists. This is still the same generated archive, but requires
+    // the fresh-file snapshot + signature checks below.
+    return lower === exact || (lower.startsWith(exactStem) &&
+      /^\s?\(\d+\)$/.test(lower.slice(exactStem.length, -ext.length)) && lower.endsWith(ext));
+  };
   for (let attempt = 0; attempt < attempts; attempt++) {
     const current = await snapshotBrowserDownloads(dirs);
     const matches = [];
     for (const [full, signature] of current) {
       if (before.has(full) || !signature || unfinished.test(full)) continue;
       if (ext && path.extname(full).toLowerCase() !== ext) continue;
-      if (exact && path.basename(full).toLowerCase() !== exact) continue;
+      if (!matchingName(path.basename(full))) continue;
       const info = await stat(full).catch(() => null);
       if (!info || !info.isFile() || info.size === 0) continue;
       matches.push({ full, signature });

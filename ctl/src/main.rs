@@ -6,6 +6,7 @@
 //!   - Interactive: `open` / `history` without an argument complete DB chat titles / UUIDs.
 
 mod watch;
+mod send_composer;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -58,7 +59,7 @@ enum Commands {
 
     /// Send to virtual focus, or select a chat with -c UUID/TITLE/OPEN_INDEX. Updates focus and activates its browser pane.
     Send {
-        /// Optional message text. With no text/files, submit the current composer as-is (including draft attachments)
+        /// Optional message text. Without arguments, launch the Ratatui message composer.
         text: Option<String>,
         /// UUID, title, or open-pane index (-c 0 = first, -c -1 = last, -c -2 = second-last)
         #[arg(short = 'c', long = "chat", value_name = "CHAT", conflicts_with = "new_chat", allow_hyphen_values = true)]
@@ -72,6 +73,12 @@ enum Commands {
         /// Attach files and fill the composer, but do not submit the message
         #[arg(long, alias = "no-send", conflicts_with = "new_chat")]
         draft: bool,
+        /// After sending, request a project ZIP if the assistant finishes without downloadable artifacts.
+        #[arg(long = "zip-followup", conflicts_with = "draft")]
+        zip_followup: bool,
+        /// Store per-chat ZIP follow-up retry count (default: 2, max: 20).
+        #[arg(long = "zip-retries", value_parser = clap::value_parser!(i32))]
+        zip_retries: Option<i32>,
     },
 
     /// Print the virtually focused chat UUID (use -v to include its title).
@@ -1607,6 +1614,15 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Version => {
             println!("{}", env!("CARGO_PKG_VERSION"));
+            // A watcher may be running a different release than the installed
+            // Rust CLI. Version remains usable when the watcher is offline.
+            if let Ok(response) = watcher_request("GET", "/status", None) {
+                if let Ok(status) = serde_json::from_str::<serde_json::Value>(&response) {
+                    if let Some(version) = status.get("watcher_version").and_then(|v| v.as_str()) {
+                        println!("watcher: {version}");
+                    }
+                }
+            }
         }
         Commands::Link { previous, next } => {
             let client = connect(&url).await?;
@@ -1852,15 +1868,23 @@ async fn main() -> Result<()> {
                     if open.contains(&chat_id) { "" } else { " [not open]" });
             } else { println!("{chat_id}"); }
         }
-        Commands::Send { text, chat, files, new_chat, draft } => {
-            let text = text.unwrap_or_default();
+        Commands::Send { text, chat, files, new_chat, draft, zip_followup, zip_retries } => {
+            let interactive = text.is_none() && chat.is_none() && files.is_empty() && !new_chat && !draft;
+            let composed = if interactive {
+                let client = connect(&url).await?;
+                match send_composer::compose(&client).await? { Some(draft) => Some(draft), None => { println!("send cancelled"); return Ok(()); } }
+            } else { None };
+            let zip_followup = zip_followup || composed.as_ref().is_some_and(|d| d.zip_followup);
+            let zip_retries = zip_retries.or_else(|| composed.as_ref().map(|d| d.zip_retries));
+            let text = composed.as_ref().map(|d| d.text.clone()).unwrap_or_else(|| text.unwrap_or_default());
             let send_existing = text.trim().is_empty() && files.is_empty() && !draft && !new_chat;
             if text.trim().is_empty() && files.is_empty() && !send_existing {
                 anyhow::bail!("send: provide message text or at least one --file attachment");
             }
-            let chat_id = match chat {
-                Some(spec) => Some(resolve_live_chat_selector(&url, &spec).await?),
-                None => None,
+            let chat_id = match (composed.as_ref(), chat) {
+                (Some(d), _) => Some(d.chat_id),
+                (_, Some(spec)) => Some(resolve_live_chat_selector(&url, &spec).await?),
+                _ => None,
             };
             let mut resolved_files = Vec::with_capacity(files.len());
             for file in files {
@@ -1876,6 +1900,8 @@ async fn main() -> Result<()> {
                 "files": resolved_files,
                 "draft": draft,
                 "send_existing": send_existing,
+                "zip_followup": zip_followup,
+                "zip_retries": zip_retries,
             }).to_string();
             // Explain why the CLI may remain blocked before posting the draft.
             // The server rechecks atomically at submission time; this is only
@@ -1899,6 +1925,9 @@ async fn main() -> Result<()> {
             let destination = value.get("chat_id").and_then(|v| v.as_str()).unwrap_or("focused chat");
             let browser_name = value.get("browser_name").and_then(|v| v.as_str()).unwrap_or("default");
             let url = value.get("url").and_then(|v| v.as_str()).unwrap_or("ChatGPT pane");
+            if zip_followup && !draft {
+                println!("ZIP follow-up monitoring enabled for {destination} (runs asynchronously in watcher)");
+            }
             if draft {
                 println!("draft prepared in {destination} [{browser_name}] ({url}); message was not sent");
             } else if new_chat {
@@ -2174,14 +2203,16 @@ mod cli_completion_tests {
     }
 
     #[test]
-    fn send_without_arguments_submits_existing_composer() {
+    fn send_without_arguments_opens_composer() {
         let cli = Cli::try_parse_from(["chatgpt-ctl", "send"]).expect("send should accept no args");
         match cli.command {
-            Commands::Send { text, chat, files, draft, new_chat } => {
+            Commands::Send { text, chat, files, draft, new_chat, zip_followup, zip_retries } => {
                 assert!(text.is_none());
                 assert!(chat.is_none());
                 assert!(files.is_empty());
                 assert!(!draft && !new_chat);
+                assert!(!zip_followup);
+                assert!(zip_retries.is_none());
             }
             other => panic!("expected send command, got {other:?}"),
         }

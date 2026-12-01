@@ -13,7 +13,7 @@ for (let n = 2; n <= ZIP_AUTO_MAX_ATTEMPTS; n++) retry = nextZipAutoRetry(retry,
 assert.equal(retry.exhausted, true);
 const source = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
 assert.ok(source.includes('pendingZipCandidates(observed, fresh, pendingIds)'));
-assert.ok(source.includes('new Set([newest.identity])'), 'auto selection stays scoped to newest');
+assert.ok(source.includes('sameResponseIdentities'), 'auto selection stays scoped to newest assistant response');
 assert.ok(source.includes('pendingZipDownloads.set(hookKey, next)'));
 assert.ok(!source.includes('handledHookDownloads.add(hookKey);\n                    try'), 'must not mark handled before download');
 console.log('Auto ZIP retry tests passed');

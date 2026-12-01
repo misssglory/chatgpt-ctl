@@ -1,4 +1,60 @@
-## v0.1.70 — per-stage Nix control and pre-completion ZIP hook repair
+## v0.1.77 — Bash/SQL code-block execution via wcc
+
+In the controlled ChatGPT browser, Bash and SQL fenced blocks now gain a `Run Bash` or
+`Run SQL` button adjacent to native `Enable word wrap` / `Copy code` controls.
+Clicking executes `wcc -t bash -o` or `wcc -t sql -o` with the raw code block
+piped to stdin. It runs in the configured chat hook's `folder/child_folder`
+and inherits the build stage's `nix_flake` override (falling back to the hook-wide
+`nix_flake` setting). The stdout/stderr and exit status are appended at the end
+of the **current unsent ChatGPT message draft**, using editor insertion so
+existing text isn't replaced. Native ChatGPT messages are not modified; the
+output remains a draft until the user sends it. The watcher logs command start,
+finish, cwd, Nix flag, exit status, and output size. Running commands is opt-in
+by button click; generated code is untrusted and may modify files/database.
+Maximum block size 200,000 chars; timeout 120 seconds; rendered output capped
+at 160,000 chars. Requires watcher restart, no Rust rebuild or DB migration.
+
+## v0.1.76 — interactive send composer and asynchronous ZIP follow-ups
+
+- `chatgpt-ctl send` (no arguments) opens a Ratatui composer. Top line displays the selected open chat, title, UUID and current send-readiness status. `Tab` opens chat selection, arrow keys choose a destination, `Enter` accepts the selection. `Ctrl+R` refreshes status.
+- Multiline editor: type/paste, Enter newline, Backspace delete, Ctrl+U clear, `Ctrl+Enter` or `F10` send, Esc cancel. `Ctrl+Up`/`Ctrl+Left` recall older user messages (most recent first); `Ctrl+Down`/`Ctrl+Right` move toward newer messages. These are stored messages from PostgreSQL, not the current terminal input buffer.
+- `Ctrl+Z` toggles ZIP follow-ups. `Ctrl++`/`Ctrl+-` change this chat's persisted retry budget (0–20, default 2).
+- Noninteractive: `chatgpt-ctl send --chat CHAT --zip-followup --zip-retries 2 'request'`.
+- A background watcher job monitors the specifically submitted user turn, waits for assistant completion and the existing hook/send gate, and sends `Provide next version ZIP project` only when no ZIP evidence appears. Maximum follow-ups is the per-chat PostgreSQL setting, default 2; 0 means no follow-ups. Job status is exposed in `/status` as `zip_followups` and watcher logs use `[send/zip-followup]`.
+- The CLI returns after the initial send; background jobs run only for the lifetime of the watcher process, require the same conversation pane to remain open, and stop on timeout, pane navigation or errors. The preexisting automatic ZIP hook handles downloads/builds when a ZIP is found; a chat hook must be configured and enabled to build.
+- Existing `chatgpt-ctl send 'message'`, `--draft`, attachments and `--new-chat` remain available. No database reset is needed; `chat_send_zip_settings` is created lazily.
+
+## v0.1.75 — same-message fallback for generated downloads
+
+- Restore generic assistant-generated `Open Download ...` controls as candidates, even without `ZIP` or `.zip` in their labels.
+- Try controls newest-first **within the most recent eligible assistant response**. If a link fails to download or does not contain valid ZIP bytes (e.g. release notes), try the preceding link from that response.
+- Never fall back to links from older assistant messages when all links in the newest response fail.
+- Automatic hook now passes all same-message candidate identities and marks them handled together after ZIP verification; the chosen verified ZIP label is saved as the cursor.
+- Keep `ctl files` listing all attachment types; no DB migration or Rust CLI change.
+
+## v0.1.74 — correct ZIP selection with multiple downloadable files in one response
+
+- Automatic and manual hooks now require ZIP evidence (`.zip` filename or `ZIP` in the link label) instead of assuming every generated `Open Download` link is an archive. `ctl files` still indexes non-ZIP downloads.
+- Fixes assistant responses containing `Download hydra-eth-bundle-0.2.5.41.zip` followed by `Download complete release notes`: the later release-notes control can no longer override the archive merely because it appears later in the same UUID-only assistant turn.
+- No change to downloaded ZIP signature verification, assistant ownership validation, or hook cursors. Previously exhausted attempts require explicit `chatgpt-ctl hook run` because the watcher does not replay historical completed messages automatically.
+
+## v0.1.73 — shared ZIP filename matching and watcher version visibility
+
+- Fix manual hooks failing to enter the `ctl files` retrieval path when the assistant ZIP control is labelled `Open example.zip` but the attachment index labels it `example.zip`. Compare normalized filenames while still requiring the same assistant message ID.
+- Preserve the Files-in-chat fallback when the indexed control cannot be resolved; normalize `Open ` in release-family identification as well.
+- Log the resolved assistant-owned indexed file when the shared retrieval path is used.
+- `chatgpt-ctl version` prints the CLI version and additionally `watcher: <version>` when a running watcher responds to `GET /status`. `--version` retains its standard Clap output.
+- The watcher status endpoint includes `watcher_version`.
+
+## v0.1.72 — recover native Chromium ZIP downloads for hooks
+
+- A generated DIL `Open filename.zip` control can start a successful browser download without a Playwright `download` event. The direct hook ZIP downloader now snapshots the browser download directory before clicking and recovers newly completed, stable ZIPs if the event never arrives.
+- The entire hook retrieval sequence also snapshots *before* its shared `ctl files` attempt. If that attempt initiates a native download but reports no event, recover the already downloaded archive without clicking the page again.
+- Strip DIL `Open` / `Open Download` display prefixes when matching the actual browser filename. Accept Chromium `(N)` duplicate suffixes for the exact same release name. Reject previous files, different versions, ambiguous new candidates, and non-ZIP signatures; never downgrade to an older assistant ZIP.
+- The continuation chat can use an internal `local-chatgpt:` transcript ID; v0.1.71's ownership fix remains intact. No database migration or Rust CLI rebuild required.
+- Added regression test `tests/native-hook-zip-v72.mjs` covering exact label matching, duplicate download suffix, no stale replay, version mismatch, and invalid ZIP payloads.
+
+## v0.1.71 — per-stage Nix control and pre-completion ZIP hook repair
 
 - Add explicit Nix-enabled/Nix-disabled overrides to each build or custom hook stage, with hook-wide `--nix-flake` retained as the default for unqualified stages. `hook show` prints stored JSON including stage overrides; hook execution logs the resolved value.
 - Repair an older automatic-hook regression: ZIP controls mounted while assistant generation was still in progress were marked handled before completion, preventing hooks from ever processing that artifact. In-flight assistant ZIPs now remain unhandled until completion.
@@ -1245,3 +1301,8 @@ its initial baseline deliberately ignores that existing artifact. Use
 - Build/custom commands run in isolated process sessions on Linux so abort signals the entire shell/Nix command group, not just the shell.
 - Aborted pipeline stages cannot proceed to the next stage or send normal build-failure diagnostics. Other chats' hooks are unaffected.
 - CLI rebuild and watcher restart required. Cancellation is cooperative for browser downloads and file extraction; archive merge is not transactional.
+
+
+### v0.1.71: local-chatgpt assistant ownership fix
+
+The message scraper now accepts assistant nodes tagged with the active visible transcript's `local-chatgpt:` selection UUID, even when the URL uses a different canonical chat UUID. It continues excluding unrelated conversation surfaces. This fixes manual-hook readiness timeouts where a complete assistant ZIP is visible but `scrapeCurrentChat()` drops all assistant messages. Readiness timeout errors now include scraped message counts, assistant counts and streaming status.

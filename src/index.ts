@@ -10,6 +10,7 @@
  */
 
 import { TOML } from "bun";
+import packageJson from "../package.json";
 import { chromium, type BrowserContext, type Download, type Page } from "playwright-core";
 import { Logger } from "tslog";
 import { access, constants, lstat, mkdir, mkdtemp, readdir, rename, rm, readFile, writeFile, open, stat } from "node:fs/promises";
@@ -26,6 +27,8 @@ import { freshZipCandidates } from "./fresh-zip-candidates.mjs";
 import { rememberCompletedAssistantZipMessages, eligibleLateZipMessageIds } from "./late-zip-eligibility.mjs";
 import { conversationLengthLimitPattern } from "./conversation-length-limit.mjs";
 import { snapshotBrowserDownloads, recoverBrowserDownload } from "./download-fallback.mjs";
+import { zipFollowupDecision } from "./zip-followup-policy.mjs";
+import { installCodeRunnerButtons } from "./browser-code-runner.mjs";
 
 const log = new Logger({
   type: "pretty",
@@ -1319,6 +1322,15 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
       main.querySelector("[data-chatgpt-search-message-ids]")
     );
     const messageRoot = visibleMain || document;
+    // ChatGPT's new conversation layout uses an internal local-chatgpt UUID
+    // inside assistant turns, even when the URL identifies the canonical chat.
+    // This alias is trustworthy ONLY if it matches the active transcript's
+    // selection target. A global UUID comparison drops all assistant turns.
+    const activeTranscript = Array.from(messageRoot.querySelectorAll(
+      '[data-rail-chat-transcript="true"][data-chatgpt-conversation-selection-target]'
+    )).find((el) => el.getClientRects().length > 0 &&
+      getComputedStyle(el).visibility !== "hidden");
+    const activeTranscriptAlias = activeTranscript?.getAttribute("data-chatgpt-conversation-selection-target") || "";
     const messageNodes = Array.from(
       messageRoot.querySelectorAll("[data-chatgpt-search-message-ids]")
     ).filter((node) => {
@@ -1330,8 +1342,14 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
       const oid = extractUuid(
         owner.getAttribute("data-chatgpt-selection-conversation-id")
       );
-      // If owner has a different conversation id, skip
-      return !oid || oid === chatId;
+      // Allow an internal local-chatgpt UUID only when it is *exactly*
+      // the active visible transcript's alias. Other conversation surfaces
+      // and arbitrary UUIDs remain excluded.
+      const ownerToken = owner.getAttribute("data-chatgpt-selection-conversation-id") || "";
+      return !oid || oid === chatId ||
+        (ownerToken.startsWith("local-chatgpt:") &&
+         ownerToken === activeTranscriptAlias &&
+         Boolean(activeTranscript?.contains(node)));
     });
 
     for (const node of messageNodes) {
@@ -1841,15 +1859,10 @@ async function findZipTargets(page: Page): Promise<ZipTarget[]> {
       // as "Open Download the repaired full project ZIP", with no filename.
       // Include those links; the browser Download event supplies the real name.
       const isDescriptiveZipLink = isLink && /\bzip\b/i.test(`${aria} ${title} ${text}`);
-      // Generated sandbox files expose a DIL pressable with aria-label
-      // "Open Download <display name>" and often omit both the .zip suffix
-      // and the word ZIP (e.g. "Download updated Watcher — v3").
-      // Only accept a download-like link, then verify ZIP magic after clicking.
-      const isGeneratedDownload = isLink && (/^Open\s+Download\b/i.test(aria) ||
-        (el.getAttribute("role") === "link" && /^Download\s+\S/i.test(text)));
-      // User uploads are rendered as resource cards; never treat them as hook archives.
-      // An assistant generated artifact must be a link, and must belong to a
-      // message with a verifiable assistant identity (checked by caller).
+      // Try all assistant-owned generated download controls. The newest link
+      // may be release notes rather than a ZIP; verify the bytes, then fall
+      // back to preceding links in the SAME assistant message.
+      const isGeneratedDownload = isLink && /^(?:Open\s+)?Download\b/i.test(`${aria} ${text}`.trim());
       if (!isLink || (!hasZipExtension && !isDescriptiveZipLink && !isGeneratedDownload)) return;
       if (!el.getClientRects().length || getComputedStyle(el).visibility === "hidden") return;
 
@@ -1933,6 +1946,7 @@ async function downloadZipTarget(page: Page, targetInfo: ZipTarget, directory: s
   }
   const currentTarget = currentMatches[0]!;
   const targetLocator = page.locator(currentTarget.selector).nth(currentTarget.index);
+  const downloadsBefore = await snapshotBrowserDownloads();
   let download: Download | null;
   try {
     download = await waitForDownload(() => targetLocator.click({ timeout: 5_000 }), page);
@@ -1941,7 +1955,14 @@ async function downloadZipTarget(page: Page, targetInfo: ZipTarget, directory: s
     return null;
   }
   if (!download) {
-    log.warn(`[download] no Playwright download event for '${targetInfo.label}'; skipping hook instead of clicking another page button`);
+    // Chromium can save the ZIP without surfacing a Playwright download event.
+    // Recover only a new, stable, signature-verified file matching this link.
+    const recovered = await recoverBrowserDownload({ before: downloadsBefore, label: targetInfo.label, directory });
+    if (recovered) {
+      log.info(`[download] recovered native ZIP without Playwright event label='${targetInfo.label}' path=${recovered}`);
+      return recovered;
+    }
+    log.warn(`[download] no Playwright download event or recoverable ZIP for '${targetInfo.label}'; refusing to click an unrelated page button`);
     return null;
   }
 
@@ -2854,10 +2875,6 @@ async function persistSuccessfulZip(directory: string, chatId: string, assistant
   }
 }
 
-function explicitZipCandidate(target: ZipTarget): boolean {
-  return /\.zip(?:$|[?#\s])/i.test(target.label) || /\bZIP\b/i.test(target.label);
-}
-
 /** Return only controls provably owned by an assistant message in this chat. */
 function assistantZipTargets(targets: ZipTarget[], messages: ScrapedMessage[]): ZipTarget[] {
   const assistants = messages.filter((message) => message.role === "assistant");
@@ -2880,26 +2897,37 @@ function newestZipFirst(a: ZipTarget, b: ZipTarget): number {
   return (b.messageOrder ?? -1) - (a.messageOrder ?? -1) || b.index - a.index;
 }
 
+/** Normalize the UI action prefix independently of ZIP identity. New ChatGPT
+ * builds label a generated download `Open filename.zip`, whereas `ctl files`
+ * indexes exactly `filename.zip`. Matching only this action prefix keeps the
+ * assistant UUID and release filename checks strict. */
+function assistantZipFileLabel(label: string): string {
+  return label.trim().replace(/^Open\s+(?:Download\s+)?/i, "")
+    .replace(/^Download\s+/i, "").trim();
+}
+
 /** The hook shares the same indexed attachment retrieval pipeline as `ctl files`.
  * Unlike a direct ZIP-control click, this handles file-preview tabs, delayed
  * browser download events and filesystem recovery. Never accept a user file.
  */
 async function downloadAssistantZipViaFiles(page: Page, chat: ScrapedChat, target: ZipTarget, directory: string): Promise<string | null> {
   const indexed = (await findChatFiles(page, chat.messages)).filter(file =>
-    file.role === "assistant" && file.label === target.label &&
+    file.role === "assistant" && assistantZipFileLabel(file.label) === assistantZipFileLabel(target.label) &&
     (target.messageId ? file.messageId === target.messageId : file.messageOrder === target.messageOrder));
   if (indexed.length !== 1) {
     log.debug(`[download] cannot uniquely index newest ZIP for shared files path chat=${chat.id} label='${target.label}' matches=${indexed.length}`);
-    return null;
   }
   // `ctl files` normally reaches the correct asset through the Files-in-chat
   // menu or by navigating to its indexed, message-owned attachment control.
   // Use the IDENTICAL function instead of maintaining a hook-only downloader.
   let found: string | null = null;
-  try {
-    found = await downloadChatFile(page, chat.id, indexed[0]!.identity, directory);
-  } catch (error) {
-    log.warn(`[download] shared ctl-files retrieval failed chat=${chat.id} label='${target.label}': ${formatError(error)}`);
+  if (indexed.length === 1) {
+    log.info(`[download] resolved assistant ZIP to ctl-files entry chat=${chat.id} ui_label='${target.label}' indexed_label='${indexed[0]!.label}' message=${indexed[0]!.messageId}`);
+    try {
+      found = await downloadChatFile(page, chat.id, indexed[0]!.identity, directory);
+    } catch (error) {
+      log.warn(`[download] shared ctl-files retrieval failed chat=${chat.id} label='${target.label}': ${formatError(error)}`);
+    }
   }
   // The Files-in-chat pane can use an actual filename while the assistant's
   // download link uses a prose label. Permit only a uniquely matching project
@@ -2958,38 +2986,70 @@ async function downloadLastZip(page: Page, directory: string, _expectedAssistant
     return null;
   }
 
-  // Hooks must NEVER downgrade to an older release if the newest control fails.
-  // An older verified archive is still the wrong artifact. Select one target,
-  // and fail closed if it cannot be downloaded or verified.
-  const target = candidates[0]!;
-  let archive = await downloadAssistantZipViaFiles(page, chat, target, directory);
-  if (!archive) archive = await downloadZipTarget(page, target, directory);
-  if (!archive) {
-    // The message's DIL link can open the file viewer instead of starting a
-    // browser download. Use the working `ctl files` retrieval path, scoped to
-    // this exact assistant message and label (never a same-name older card).
-    const matches = (await findChatFiles(page, chat.messages)).filter(file =>
-      file.role === "assistant" && file.label === target.label &&
-      (target.messageId ? file.messageId === target.messageId : file.messageOrder === target.messageOrder));
-    if (matches.length === 1) {
-      try {
-        const found = await retrieveFileFromControl(page, matches[0]!, directory);
-        const handle = await open(found, "r");
-        const magic = Buffer.alloc(4);
-        try { await handle.read(magic, 0, 4, 0); } finally { await handle.close(); }
-        if (magic[0] === 0x50 && magic[1] === 0x4b &&
-          ((magic[2] === 3 && magic[3] === 4) || (magic[2] === 5 && magic[3] === 6) || (magic[2] === 7 && magic[3] === 8))) {
-          archive = found;
-          log.info(`[download] recovered newest verified ZIP through file preview chat=${chatId} label='${target.label}'`);
-        } else {
-          await rm(found, { force: true });
-        }
-      } catch (error) {
-        log.warn(`[download] newest file viewer failed chat=${chatId} label='${target.label}': ${formatError(error)}`);
+  // Never fall back to an older ASSISTANT MESSAGE: only earlier download
+  // controls inside the newest eligible assistant message may be tried.
+  const first = candidates[0]!;
+  const sameMessage = (target: ZipTarget): boolean => first.messageId
+    ? target.messageId === first.messageId
+    : target.messageId === null && first.messageOrder !== null && target.messageOrder === first.messageOrder;
+  const inMessage = candidates.filter(sameMessage);
+  let target: ZipTarget = first;
+  let archive: string | null = null;
+  for (const [attemptIndex, option] of inMessage.entries()) {
+    target = option;
+    log.info(`[download] candidate ${attemptIndex + 1}/${inMessage.length} chat=${chatId} label='${target.label}' assistant=${target.messageId ?? `turn-${target.messageOrder}`}`);
+    try {
+      // Snapshot before ANY retrieval attempt. The shared `ctl files` path may
+      // already have triggered a successful native Chromium download by the time
+      // it returns without a Playwright event. Do not lose that file and then
+      // issue an unnecessary second click.
+      const nativeBefore = await snapshotBrowserDownloads();
+      archive = await downloadAssistantZipViaFiles(page, chat, target, directory);
+      if (!archive) {
+        archive = await recoverBrowserDownload({ before: nativeBefore, label: target.label, directory });
+        if (archive) log.info(`[download] recovered native browser ZIP after shared retrieval chat=${chatId} label='${target.label}' path=${archive}`);
       }
+      if (!archive) archive = await downloadZipTarget(page, target, directory);
+      if (!archive) {
+        archive = await recoverBrowserDownload({ before: nativeBefore, label: target.label, directory });
+        if (archive) log.info(`[download] recovered native browser ZIP after direct click chat=${chatId} label='${target.label}' path=${archive}`);
+      }
+      if (!archive) {
+        // The message's DIL link can open the file viewer instead of starting a
+        // browser download. Use the working `ctl files` retrieval path, scoped to
+        // this exact assistant message and label (never a same-name older card).
+        const matches = (await findChatFiles(page, chat.messages)).filter(file =>
+          file.role === "assistant" && assistantZipFileLabel(file.label) === assistantZipFileLabel(target.label) &&
+          (target.messageId ? file.messageId === target.messageId : file.messageOrder === target.messageOrder));
+        if (matches.length === 1) {
+          try {
+            const found = await retrieveFileFromControl(page, matches[0]!, directory);
+            const handle = await open(found, "r");
+            const magic = Buffer.alloc(4);
+            try { await handle.read(magic, 0, 4, 0); } finally { await handle.close(); }
+            if (magic[0] === 0x50 && magic[1] === 0x4b &&
+              ((magic[2] === 3 && magic[3] === 4) || (magic[2] === 5 && magic[3] === 6) || (magic[2] === 7 && magic[3] === 8))) {
+              archive = found;
+              log.info(`[download] recovered newest verified ZIP through file preview chat=${chatId} label='${target.label}'`);
+            } else {
+              await rm(found, { force: true });
+            }
+          } catch (error) {
+            log.warn(`[download] newest file viewer failed chat=${chatId} label='${target.label}': ${formatError(error)}`);
+          }
+        }
+      }
+      if (archive) {
+        log.info(`[download] selected verified ZIP chat=${chatId} label='${target.label}' candidate=${attemptIndex + 1}/${inMessage.length}`);
+        break;
+      }
+      log.warn(`[download] candidate not a verified ZIP chat=${chatId} label='${target.label}'; trying previous same-message link`);
+    } catch (error) {
+      log.warn(`[download] candidate failed chat=${chatId} label='${target.label}': ${formatError(error)}; trying previous same-message link`);
+      archive = null;
     }
   }
-  if (!archive) throw new Error(`newest assistant ZIP '${target.label}' (turn=${target.messageOrder}) could not be downloaded; refusing to build an older ZIP`);
+  if (!archive) throw new Error(`no verified ZIP found in latest assistant message chat=${chatId} candidate_labels=${inMessage.map(item => item.label).join(' | ')}`);
   {
     const assistant = chat.messages.find((message) => message.role === "assistant" &&
       (message.id.toLowerCase() === target.messageId ||
@@ -3331,12 +3391,14 @@ async function waitForHookDownloadReady(page: Page, chatId: string, timeoutMs = 
   let previousIdentity = "";
   let stable = 0;
   let lastReason = "conversation not hydrated";
+  let lastDiagnostics = "";
   while (Date.now() < deadline) {
     const routeId = normalizeUuid(page.url());
     if (routeId !== chatId) {
       lastReason = `wrong route (${routeId || "none"})`;
     } else {
       const chat = await scrapeCurrentChat(page).catch(() => null);
+      lastDiagnostics = `scraped=${chat?.messages.length ?? 0} assistants=${chat?.messages.filter(m => m.role === "assistant").length ?? 0} streaming=${chat?.isStreaming ?? "unknown"}`;
       if (chat?.id === chatId && !chat.isStreaming && chat.messages.some(m => m.role === "assistant" && m.completed)) {
         const zipTargets = assistantZipTargets(await findZipTargets(page), chat.messages).sort(newestZipFirst);
         const indexed = zipTargets.length ? [] : (await findChatFiles(page, chat.messages))
@@ -3362,7 +3424,7 @@ async function waitForHookDownloadReady(page: Page, chatId: string, timeoutMs = 
     }
     await page.waitForTimeout(450);
   }
-  throw new Error(`chat=${chatId} assistant ZIP not ready within ${timeoutMs}ms: ${lastReason}`);
+  throw new Error(`chat=${chatId} assistant ZIP not ready within ${timeoutMs}ms: ${lastReason} (${lastDiagnostics || "no snapshot"})`);
 }
 
 /** Compare the concrete versioned ZIP filenames exposed by Files in chat.
@@ -3371,7 +3433,7 @@ async function waitForHookDownloadReady(page: Page, chatId: string, timeoutMs = 
  * higher numeric version. This prevents an unrelated/user-uploaded ZIP from
  * displacing the selected project archive. */
 function releaseZipIdentity(raw: string): { family: string; version: number[] } | null {
-  const name = path.basename(raw).trim().replace(/^Open\s+Download\s+/i, "").replace(/^Download\s+/i, "");
+  const name = path.basename(assistantZipFileLabel(raw));
   const match = name.match(/^(.*?)[-_]v?(\d+(?:\.\d+){1,})(?:[-_][^/]*)?\.zip$/i);
   if (!match) return null;
   return { family: match[1]!.toLowerCase().replace(/[_-]+/g, "-"),
@@ -3383,7 +3445,7 @@ function releaseZipIdentity(raw: string): { family: string; version: number[] } 
 function assistantReleaseIdentity(label: string): { family: string; version: number[] } | null {
   const parsed = releaseZipIdentity(label);
   if (parsed) return parsed;
-  const match = label.replace(/^Open\s+Download\s+/i, '').replace(/^Download\s+/i, '')
+  const match = assistantZipFileLabel(label)
     .match(/^(.+?)\s+v?(\d+(?:\.\d+){1,})(?=\s|$)/i);
   if (!match) return null;
   return { family: match[1]!.trim().toLowerCase().replace(/[\s_-]+/g, '-'),
@@ -3559,7 +3621,7 @@ async function saveFocusedHtmlSnapshot(page: Page, browserName: string, director
   return destination;
 }
 
-async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus, cfg: Config) {
+async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus, cfg: Config, sql: Sql, configPath: string) {
   const snapshotShortcut = (cfg.snapshots?.hotkey ?? "Alt+Shift+H").trim();
   const snapshotDirectory = path.resolve(process.cwd(), cfg.snapshots?.directory || ".");
   // The shortcut is evaluated in the browser, not the Zellij/terminal key stream.
@@ -3595,6 +3657,49 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       }
     }
   });
+
+  // UI execution is explicitly triggered by clicking a Run button. Never
+  // execute assistant-supplied code merely because it was rendered or scraped.
+  await runtime.context.exposeBinding("__chatgptCtlRunCodeBlock", async (source, request: {
+    language: "bash" | "sql"; code: string; pageUrl: string;
+  }) => {
+    const page = source.page;
+    const chatId = normalizeUuid(page.url());
+    if (!chatId || page.isClosed() || !page.url().startsWith("https://chatgpt.com/") ||
+        request.pageUrl !== page.url()) throw new Error("Code execution requires an active ChatGPT conversation");
+    if (request.language !== "bash" && request.language !== "sql") throw new Error("Unsupported code language");
+    if (typeof request.code !== "string" || !request.code.trim() || request.code.length > 200_000)
+      throw new Error("Empty or excessively large code block");
+    const hook = await loadChatHook(sql, chatId);
+    if (!hook) throw new Error(`No chat hook configured for ${chatId}`);
+    const projectDir = path.resolve(resolveFromConfig(configPath, hook.folder));
+    const cwd = path.resolve(projectDir, hook.child_folder || ".");
+    const relative = path.relative(projectDir, cwd);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("Hook child_folder escapes project folder");
+    if (!(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error(`Hook working directory not found: ${cwd}`);
+    const buildStage = hook.stages.find(stage => stage.type === "build");
+    const useNixFlake = buildStage?.nix_flake ?? hook.nix_flake;
+    const command = ["wcc", "-t", request.language, "-o"];
+    const args = useNixFlake ? ["nix", "develop", cwd, "-c", ...command] : command;
+    log.info(`[code-runner] START chat=${chatId} lang=${request.language} cwd=${cwd} nix_flake=${useNixFlake} bytes=${Buffer.byteLength(request.code)}`);
+    // Give long-running SQL/shell code a bounded lifetime, including children.
+    const abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), 120_000);
+    let result: Awaited<ReturnType<typeof commandOutput>>;
+    try {
+      result = await commandOutput(args, cwd, request.code, undefined, abort.signal);
+    } catch (error) {
+      if (abort.signal.aborted) throw new Error("Code execution timed out after 120 seconds");
+      throw error;
+    } finally { clearTimeout(timeout); }
+    const output = [result.stdout, result.stderr].filter(Boolean).join("\n");
+    log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${result.code} output_bytes=${Buffer.byteLength(output)}`);
+    return {
+      exit_code: result.code, cwd, nix_flake: useNixFlake,
+      output: output.length > 160_000 ? output.slice(0, 160_000) + "\n[output truncated at 160000 chars]" : output,
+    };
+  });
+  await runtime.context.addInitScript(installCodeRunnerButtons);
 
   const installListeners = (shortcut: { enabled: boolean; key: string; ctrl: boolean; alt: boolean; shift: boolean; meta: boolean }) => {
     const notify = () => {
@@ -3635,6 +3740,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
 
   const attachPage = (page: Page) => {
     void page.evaluate(installListeners, shortcutOptions).catch(() => undefined);
+    void page.evaluate(installCodeRunnerButtons).catch(() => undefined);
     const markWhenActuallyFocused = async () => {
       const focused = await page.evaluate(() =>
         document.visibilityState === "visible" && document.hasFocus()
@@ -3855,6 +3961,98 @@ function startControlServer(
     }
     throw new Error(`send: timed out awaiting previous answer and hook chat=${chatId} reason='${lastReason}' (draft not sent)`);
   };
+  // ZIP-follow-up requests are fire-and-forget after the original /send has
+  // succeeded. They use the same pane/gate as regular ctl sends, never a new
+  // browser context. Configuration persists per chat, including the default 2.
+  const zipFollowupJobs = new Map<string, { startedAt: number; remaining: number; status: string }>();
+  const ensureZipFollowupTable = async () => {
+    await sql`CREATE TABLE IF NOT EXISTS chat_send_zip_settings (
+      chat_id uuid PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+      retries integer NOT NULL DEFAULT 2 CHECK(retries BETWEEN 0 AND 20),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    )`;
+  };
+  const launchZipFollowup = (page: Page, chatId: string, initialUserId: string, attempts: number) => {
+    if (zipFollowupJobs.has(chatId)) {
+      log.warn(`[send/zip-followup] already monitoring chat=${chatId}; skipping duplicate job`);
+      return;
+    }
+    const state = { startedAt: Date.now(), remaining: attempts, status: "awaiting assistant" };
+    zipFollowupJobs.set(chatId, state);
+    void (async () => {
+      let userId = initialUserId;
+      try {
+        for (let attempt = 0; attempt <= attempts; attempt++) {
+          const deadline = Date.now() + 15 * 60_000;
+          let assistantId = "";
+          let settled = 0;
+          while (Date.now() < deadline) {
+            if (page.isClosed() || normalizeUuid(page.url()) !== chatId)
+              throw new Error("destination pane closed or navigated to another chat");
+            const chat = await scrapeCurrentChat(page).catch(() => null);
+            if (!chat || chat.id !== chatId) { await page.waitForTimeout(1400); continue; }
+            const lastUser = chat.messages.findLastIndex(m => m.id === userId && m.role === "user");
+            if (lastUser < 0) { await page.waitForTimeout(1400); continue; }
+            const reply = chat.messages.slice(lastUser + 1).filter(m => m.role === "assistant" && m.completed).at(-1);
+            if (!reply || chat.isStreaming) { settled = 0; await page.waitForTimeout(1400); continue; }
+            if (reply.id === assistantId) settled++; else { assistantId=reply.id; settled=1; }
+            if (settled < 10) { await page.waitForTimeout(1400); continue; }
+            // Wait for the ordinary automatic hook to finish evaluating this
+            // answer, including pending late attachment/download retries.
+            const gate = await sendGateReason(page);
+            if (gate) { state.status=gate; await page.waitForTimeout(1600); continue; }
+            const target = (await findZipTargets(page)).filter(t => t.messageId === reply.id.toLowerCase());
+            const hook = await loadChatHook(sql, chatId);
+            const archiveDir = hook?.enabled
+              ? path.resolve(resolveFromConfig(configPath, hook.folder), ".chatgpt-ctl-downloads") : null;
+            const downloaded = archiveDir ? (await loadSuccessfulZips(archiveDir))[chatId] : null;
+            // With a configured hook, require a successfully verified download
+            // belonging to THIS assistant response, not merely prose that
+            // mentions an old ZIP or a link whose browser download failed.
+            const hasZipEvidence = hook?.enabled
+              ? Boolean(downloaded && (
+                  downloaded.assistantId === reply.id.toLowerCase() ||
+                  downloaded.targetIdentity.startsWith(`${reply.id.toLowerCase()}|`)))
+              : target.some(t => /\.zip(?:$|[?#\s])|\bZIP\b/i.test(t.label));
+            const decision = zipFollowupDecision({attempt,retries:attempts,verifiedZip:hasZipEvidence,gateReason:null});
+            if (decision === "done") {
+              state.status="ZIP response received";
+              log.info(`[send/zip-followup] ZIP present chat=${chatId} assistant=${reply.id} candidate_links=${target.length}; automatic hook owns download/build`);
+              return;
+            }
+            if (decision === "exhausted") {
+              state.status="exhausted";
+              log.warn(`[send/zip-followup] no ZIP after ${attempts} follow-ups chat=${chatId}; stopping`);
+              return;
+            }
+            state.remaining = attempts - attempt - 1;
+            state.status="sending request";
+            log.info(`[send/zip-followup] no ZIP chat=${chatId} assistant=${reply.id}; sending follow-up ${attempt+1}/${attempts}`);
+            await sendInPage(page, "Provide next version ZIP project", chatId);
+            // Wait for the new user message to mount. Never reuse the previous
+            // user ID, which could cause duplicate requests after a long reply.
+            const sentDeadline=Date.now()+25_000;
+            let newUser="";
+            while (Date.now()<sentDeadline) {
+              const snapshot=await scrapeCurrentChat(page).catch(()=>null);
+              const newest=snapshot?.messages.filter(m=>m.role==="user").at(-1);
+              if (newest && newest.id !== userId && newest.content.includes("Provide next version ZIP project")) {newUser=newest.id; break;}
+              await page.waitForTimeout(700);
+            }
+            if (!newUser) throw new Error("follow-up message was submitted but new user turn ID is unavailable");
+            userId = newUser;
+            state.status="awaiting follow-up reply";
+            break;
+          }
+          if (Date.now() >= deadline) throw new Error("timed out waiting for completed assistant response and hook check");
+        }
+      } catch (error) {
+        log.error(`[send/zip-followup] stopped chat=${chatId}: ${formatError(error)}`);
+      } finally {
+        zipFollowupJobs.delete(chatId);
+      }
+    })();
+  };
   const server = Bun.serve({
     hostname: CONTROL_HOST,
     port: CONTROL_PORT,
@@ -3865,6 +4063,8 @@ function startControlServer(
         let active: { runtime: BrowserRuntime; page: Page } | undefined;
         try { active = getVirtualFocus(focus, runtimes); } catch { /* no live page */ }
         return Response.json({
+          watcher_version: packageJson.version,
+          zip_followups: Array.from(zipFollowupJobs, ([chat_id, job]) => ({chat_id,...job})),
           chat_id: active ? normalizeUuid(active.page.url()) : null,
           browser_name: active?.runtime.name ?? null,
           chat_ids: opened.map((item) => item.chatId),
@@ -3885,7 +4085,7 @@ function startControlServer(
       try {
         const body = await request.json().catch(() => ({})) as {
           chat_id?: string; message_id?: string; chat?: string; directory?: string; extract_to?: string; identity?: string;
-          text?: string; files?: string[]; new_chat?: boolean; draft?: boolean; browser_name?: string; project?: string; project_id?: string; project_order?: number;
+          text?: string; files?: string[]; new_chat?: boolean; draft?: boolean; zip_followup?: boolean; zip_retries?: number; browser_name?: string; project?: string; project_id?: string; project_order?: number;
         };
         if (url.pathname === "/project/default") {
           const browserName = body.browser_name || focus.runtime?.name || chooseDefaultRuntime()?.name;
@@ -4149,6 +4349,10 @@ function startControlServer(
           const files = Array.isArray(body.files) ? body.files.map((file) => path.resolve(file)) : [];
           const draft = Boolean(body.draft);
           const sendExisting = Boolean(body.send_existing);
+          const zipFollowup = Boolean(body.zip_followup);
+          if (zipFollowup && draft) return Response.json({ error: "ZIP follow-up cannot be used with draft" }, { status: 400 });
+          if (body.zip_retries !== undefined && (!Number.isInteger(body.zip_retries) || body.zip_retries < 0 || body.zip_retries > 20))
+            return Response.json({error: "zip_retries must be an integer from 0 to 20"},{status:400});
           if (!text.trim() && files.length === 0 && !sendExisting) return Response.json({ error: "text or at least one file is required" }, { status: 400 });
           if (sendExisting && (draft || body.new_chat || text.trim() || files.length)) return Response.json({ error: "send_existing must submit only the current composer" }, { status: 400 });
           if (draft && body.new_chat) return Response.json({ error: "--draft cannot be combined with --new-chat; open a blank chat first" }, { status: 400 });
@@ -4215,6 +4419,8 @@ function startControlServer(
             // attachments survive unchanged during the previous hook.
             await waitForSendGate(page, requestedChatId || normalizeUuid(page.url()));
           }
+          if (zipFollowup && !body.new_chat && zipFollowupJobs.has(normalizeUuid(page.url()) || ""))
+            return Response.json({error: "ZIP follow-up already running for this chat"},{status:409});
           if (sendExisting) {
             const activeComposer = page.locator('#prompt-textarea:visible, [data-composer-markdown][contenteditable="true"]:visible, [contenteditable="true"][role="textbox"]:visible, textarea:visible').last();
             await activeComposer.waitFor({ state: "visible", timeout: 20_000 });
@@ -4223,6 +4429,8 @@ function startControlServer(
             if (!await send.count() || !await send.isEnabled()) throw new Error("send: current composer has no enabled Send button or is still uploading");
             log.info(`[send] submitting existing composer chat=${requestedChatId || normalizeUuid(page.url()) || 'focused'}`);
           }
+          const preSendUserId = zipFollowup
+            ? (await scrapeCurrentChat(page).catch(() => null))?.messages.filter(m=>m.role==="user").at(-1)?.id : undefined;
           await sendInPage(page, text, undefined, files, !draft);
           if (body.new_chat) {
             await page.waitForFunction(() =>
@@ -4245,7 +4453,34 @@ function startControlServer(
               for (const message of firstSnapshot.messages) await upsertMessage(sql, acquiredChatId, message);
             }
           }
-          return Response.json({ ok: true, chat_id: acquiredChatId, browser_name: runtime.name, url: page.url(), new_chat: Boolean(body.new_chat), draft, submitted: !draft });
+          if (zipFollowup && !draft && acquiredChatId) {
+            await ensureZipFollowupTable();
+            if (body.new_chat) {
+              await sql`INSERT INTO chats (id,title,url) VALUES (${acquiredChatId}::uuid,${"New chat"},${page.url()}) ON CONFLICT (id) DO NOTHING`;
+            }
+            if (body.zip_retries !== undefined) {
+              await sql`INSERT INTO chat_send_zip_settings(chat_id,retries) VALUES(${acquiredChatId}::uuid,${body.zip_retries})
+                ON CONFLICT(chat_id) DO UPDATE SET retries=EXCLUDED.retries,updated_at=now()`;
+            }
+            const saved=await sql`SELECT retries FROM chat_send_zip_settings WHERE chat_id=${acquiredChatId}::uuid`;
+            const limit=Number(saved[0]?.retries ?? 2);
+            void (async () => {
+              try {
+                let userId: string | undefined;
+                const findDeadline=Date.now()+25_000;
+                while (Date.now()<findDeadline && !userId) {
+                  const snapshot=await scrapeCurrentChat(page).catch(()=>null);
+                  const newest=snapshot?.messages.filter(m=>m.role==="user").at(-1);
+                  if (newest && newest.id !== preSendUserId &&
+                      (sendExisting || !text.trim() || newest.content.includes(text.trim()))) userId=newest.id;
+                  else await page.waitForTimeout(600);
+                }
+                if (userId) launchZipFollowup(page,acquiredChatId,userId,limit);
+                else log.error(`[send/zip-followup] could not confirm new user turn chat=${acquiredChatId}; no monitoring started`);
+              } catch(error) {log.error(`[send/zip-followup] startup failed chat=${acquiredChatId}: ${formatError(error)}`);}
+            })();
+          }
+          return Response.json({ ok: true, chat_id: acquiredChatId, browser_name: runtime.name, url: page.url(), new_chat: Boolean(body.new_chat), draft, submitted: !draft, zip_followup: zipFollowup });
         }
 
           if (url.pathname === "/files/download") {
@@ -4693,7 +4928,7 @@ async function watch(cfg: Config, configPath: string) {
       runtime.context = replacement;
       runtime.activePage = undefined;
       attachBrowserClose(runtime);
-      await installFocusTracking(runtime, focus, cfg);
+      await installFocusTracking(runtime, focus, cfg, sql, configPath);
       const tabs = replacement.pages().filter((page) => !page.isClosed());
       const desired = originalUrls.length ? originalUrls : [targetUrl];
       // Rebuild each previous tab in order without creating duplicate blank tabs.
@@ -4745,7 +4980,7 @@ async function watch(cfg: Config, configPath: string) {
       attachBrowserClose(runtime);
       try {
         runtime.activePage = await getPage(context);
-        await installFocusTracking(runtime, focus, cfg);
+        await installFocusTracking(runtime, focus, cfg, sql, configPath);
         attachNetworkDebug(runtime.activePage, cfg);
         await setBrowserStartupEnabled(sql, profile.name, true);
         sessionPersistence.schedule("ctl-browser-reopened");
@@ -4788,7 +5023,7 @@ async function watch(cfg: Config, configPath: string) {
     // tabs continue to update virtual focus across all browser profiles.
     for (const runtime of runtimes) {
       runtime.activePage = await getPage(runtime.context);
-      await installFocusTracking(runtime, focus, cfg);
+      await installFocusTracking(runtime, focus, cfg, sql, configPath);
       attachNetworkDebug(runtime.activePage, cfg);
     }
 
@@ -5158,7 +5393,14 @@ async function watch(cfg: Config, configPath: string) {
                   const hookKey = `${chat.id}:${newest.identity}`;
                   const retry = pendingZipDownloads.get(hookKey);
                   if (retry && Date.now() < retry.nextAt) return;
+                  const sameResponse = associated.filter(candidate => newest.messageId
+                    ? candidate.messageId === newest.messageId
+                    : candidate.messageId === null && newest.messageOrder !== null && candidate.messageOrder === newest.messageOrder);
+                  const sameResponseIdentities = new Set(sameResponse.map(candidate => candidate.identity));
+                  // Do not discard companion links until an archive is verified.
+                  // Older assistant messages stay excluded from this attempt.
                   for (const older of unseen.slice(1)) {
+                    if (sameResponseIdentities.has(older.identity)) continue;
                     handledHookDownloads.add(`${chat.id}:${older.identity}`);
                     pendingZipDownloads.delete(`${chat.id}:${older.identity}`);
                   }
@@ -5168,16 +5410,19 @@ async function watch(cfg: Config, configPath: string) {
                   let downloaded = false;
                   try {
                     log.info(`[hook] auto ZIP attempt chat=${chat.id} attempt=${(retry?.attempts ?? 0) + 1} label='${newest.label}' cursor='${savedCursor?.label ?? "none"}'`);
-                    // Auto downloads are restricted to THIS new artifact. Never
-                    // probe or build a previous release on transient failure.
-                    const archive = await downloadLastZip(page, archiveDir, undefined, true, new Set([newest.identity]));
+                    // Try newest-first links from this newly completed assistant
+                    // message, never from an older response.
+                    const archive = await downloadLastZip(page, archiveDir, undefined, true, sameResponseIdentities);
                     if (!archive) throw new Error(`automatic ZIP not downloadable yet: ${newest.label}`);
                     assertHookActive(execution.controller.signal);
                     downloaded = true;
                     pendingZipDownloads.delete(hookKey);
                     // Mark after verification, before running the hook. Build
                     // failures should not cause the same source to be reapplied.
-                    handledHookDownloads.add(hookKey);
+                    for (const identity of sameResponseIdentities) {
+                      handledHookDownloads.add(`${chat.id}:${identity}`);
+                      pendingZipDownloads.delete(`${chat.id}:${identity}`);
+                    }
                     if (newest.messageId) pendingHookMessages.get(chat.id)?.delete(newest.messageId);
                     const successful = (await loadSuccessfulZips(archiveDir))[chat.id];
                     if (successful?.targetIdentity) handledHookDownloads.add(`${chat.id}:${successful.targetIdentity}`);
@@ -5204,8 +5449,10 @@ async function watch(cfg: Config, configPath: string) {
                     } else {
                       const next = nextZipAutoRetry(retry, Date.now());
                       if (next.exhausted) {
-                        handledHookDownloads.add(hookKey);
-                        pendingZipDownloads.delete(hookKey);
+                        for (const identity of sameResponseIdentities) {
+                          handledHookDownloads.add(`${chat.id}:${identity}`);
+                          pendingZipDownloads.delete(`${chat.id}:${identity}`);
+                        }
                         if (newest.messageId) pendingHookMessages.get(chat.id)?.delete(newest.messageId);
                         log.error(`[hook] auto ZIP exhausted after ${next.attempts} attempts chat=${chat.id} file='${newest.label}': ${formatError(hookError)}`);
                       } else {
