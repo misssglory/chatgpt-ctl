@@ -67,6 +67,9 @@ enum Commands {
         /// Create a separate blank chat, send the first message, and return its new conversation UUID
         #[arg(long = "new-chat", alias = "new", conflicts_with = "chat")]
         new_chat: bool,
+        /// Start a new chat continuing CHAT, copy its hook and attach a fresh wcz project ZIP in the first message.
+        #[arg(long = "continue-from", value_name = "CHAT", num_args = 0..=1, default_missing_value = "current", allow_hyphen_values = true, conflicts_with = "chat")]
+        continue_from: Option<String>,
         /// File to upload; repeat for multiple attachments
         #[arg(short = 'f', long = "file", value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
         files: Vec<PathBuf>,
@@ -79,6 +82,9 @@ enum Commands {
         /// Store per-chat ZIP follow-up retry count (default: 2, max: 20).
         #[arg(long = "zip-retries", value_parser = clap::value_parser!(i32))]
         zip_retries: Option<i32>,
+        /// Gate a send on the prior response: none (default), wait-for-answer, or wait-for-hook (includes build-log replies).
+        #[arg(long = "wait", value_parser = ["none", "wait-for-answer", "wait-for-hook"], default_value = "none")]
+        wait: String,
     },
 
     /// Print the virtually focused chat UUID (use -v to include its title).
@@ -1019,6 +1025,7 @@ struct MsgRow {
     sequence: i32,
     completed: bool,
     completed_at: Option<DateTime<Utc>>,
+    created_at: Option<DateTime<Utc>>,
 }
 
 async fn fetch_messages(
@@ -1032,7 +1039,7 @@ async fn fetch_messages(
             client
                 .query(
                     r#"
-                    SELECT id, role, content, sequence, completed, completed_at
+                    SELECT id, role, content, sequence, completed, completed_at, created_at
                     FROM messages
                     WHERE chat_id = $1 AND completed = true
                     ORDER BY sequence ASC, completed_at ASC NULLS LAST
@@ -1045,7 +1052,7 @@ async fn fetch_messages(
             client
                 .query(
                     r#"
-                    SELECT id, role, content, sequence, completed, completed_at
+                    SELECT id, role, content, sequence, completed, completed_at, created_at
                     FROM messages
                     WHERE chat_id = $1 AND completed = true
                     ORDER BY sequence ASC, completed_at ASC NULLS LAST
@@ -1058,7 +1065,7 @@ async fn fetch_messages(
         client
             .query(
                 r#"
-                SELECT id, role, content, sequence, completed, completed_at
+                SELECT id, role, content, sequence, completed, completed_at, created_at
                 FROM messages
                 WHERE chat_id = $1
                 ORDER BY sequence ASC
@@ -1071,7 +1078,7 @@ async fn fetch_messages(
         client
             .query(
                 r#"
-                SELECT id, role, content, sequence, completed, completed_at
+                SELECT id, role, content, sequence, completed, completed_at, created_at
                 FROM messages
                 WHERE chat_id = $1
                 ORDER BY sequence ASC
@@ -1090,6 +1097,7 @@ async fn fetch_messages(
             sequence: r.get(3),
             completed: r.get(4),
             completed_at: r.get(5),
+            created_at: r.get(6),
         })
         .collect())
 }
@@ -1106,6 +1114,7 @@ fn print_messages(msgs: &[MsgRow], json: bool) {
                     "sequence": m.sequence,
                     "completed": m.completed,
                     "completed_at": m.completed_at,
+                    "created_at": m.created_at,
                 })
             })
             .collect();
@@ -1587,7 +1596,7 @@ fn watcher_request(method: &str, path: &str, body: Option<&str>) -> Result<Strin
     let address = std::env::var("CHATGPT_CTL_ADDR").unwrap_or_else(|_| "127.0.0.1:17381".into());
     let mut stream = TcpStream::connect(&address)
         .with_context(|| format!("connect to watcher control server at {address}; start `bun run watch`"))?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(600)))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(70 * 60)))?;
     let payload = body.unwrap_or("");
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -1868,8 +1877,8 @@ async fn main() -> Result<()> {
                     if open.contains(&chat_id) { "" } else { " [not open]" });
             } else { println!("{chat_id}"); }
         }
-        Commands::Send { text, chat, files, new_chat, draft, zip_followup, zip_retries } => {
-            let interactive = text.is_none() && chat.is_none() && files.is_empty() && !new_chat && !draft;
+        Commands::Send { text, chat, files, new_chat, continue_from, draft, zip_followup, zip_retries, wait } => {
+            let interactive = text.is_none() && chat.is_none() && files.is_empty() && !new_chat && continue_from.is_none() && !draft;
             let composed = if interactive {
                 let client = connect(&url).await?;
                 match send_composer::compose(&client).await? { Some(draft) => Some(draft), None => { println!("send cancelled"); return Ok(()); } }
@@ -1877,8 +1886,14 @@ async fn main() -> Result<()> {
             let zip_followup = zip_followup || composed.as_ref().is_some_and(|d| d.zip_followup);
             let zip_retries = zip_retries.or_else(|| composed.as_ref().map(|d| d.zip_retries));
             let text = composed.as_ref().map(|d| d.text.clone()).unwrap_or_else(|| text.unwrap_or_default());
+            let new_chat = new_chat || continue_from.is_some();
+            if continue_from.is_some() && draft { anyhow::bail!("--continue-from cannot be combined with --draft"); }
+            let continue_from = match continue_from {
+                Some(spec) => Some(resolve_live_chat_selector(&url, &spec).await?),
+                None => None,
+            };
             let send_existing = text.trim().is_empty() && files.is_empty() && !draft && !new_chat;
-            if text.trim().is_empty() && files.is_empty() && !send_existing {
+            if text.trim().is_empty() && files.is_empty() && !send_existing && continue_from.is_none() {
                 anyhow::bail!("send: provide message text or at least one --file attachment");
             }
             let chat_id = match (composed.as_ref(), chat) {
@@ -1896,26 +1911,29 @@ async fn main() -> Result<()> {
             let body = serde_json::json!({
                 "chat_id": chat_id,
                 "new_chat": new_chat,
+                "continue_from": continue_from,
                 "text": text,
                 "files": resolved_files,
                 "draft": draft,
                 "send_existing": send_existing,
                 "zip_followup": zip_followup,
                 "zip_retries": zip_retries,
+                "wait": wait,
             }).to_string();
             // Explain why the CLI may remain blocked before posting the draft.
             // The server rechecks atomically at submission time; this is only
             // an informative, best-effort preflight status.
-            if !draft && !new_chat {
+            if !draft && !new_chat && wait != "none" {
                 let route = match &chat_id {
                     Some(id) => format!("/send/readiness?chat_id={id}"),
                     None => "/send/readiness".to_string(),
                 };
+                let route = format!("{route}{}wait={}", if route.contains('?') { "&" } else { "?" }, wait);
                 if let Ok(status) = watcher_request("GET", &route, None) {
                     if let Ok(state) = serde_json::from_str::<serde_json::Value>(&status) {
                         if state.get("ready").and_then(|v| v.as_bool()) == Some(false) {
                             let reason = state.get("reason").and_then(|v| v.as_str()).unwrap_or("previous answer or hook pending");
-                            eprintln!("[send] Awaiting previous answer and hook: {reason}. New message will be sent automatically when ready.");
+                            eprintln!("[send] Gate {wait}: {reason}. Message will be sent when ready.");
                         }
                     }
                 }
@@ -2041,7 +2059,7 @@ async fn main() -> Result<()> {
             let row = client
                 .query_opt(
                     r#"
-                    SELECT id, role, content, sequence, completed, completed_at
+                    SELECT id, role, content, sequence, completed, completed_at, created_at
                     FROM messages WHERE id = $1
                     "#,
                     &[&uid],
@@ -2055,6 +2073,7 @@ async fn main() -> Result<()> {
                 sequence: row.get(3),
                 completed: row.get(4),
                 completed_at: row.get(5),
+                created_at: row.get(6),
             };
             print_messages(&[msg], json);
         }
@@ -2206,16 +2225,34 @@ mod cli_completion_tests {
     fn send_without_arguments_opens_composer() {
         let cli = Cli::try_parse_from(["chatgpt-ctl", "send"]).expect("send should accept no args");
         match cli.command {
-            Commands::Send { text, chat, files, draft, new_chat, zip_followup, zip_retries } => {
+            Commands::Send { text, chat, files, draft, new_chat, zip_followup, zip_retries, continue_from, wait } => {
                 assert!(text.is_none());
                 assert!(chat.is_none());
                 assert!(files.is_empty());
-                assert!(!draft && !new_chat);
+                assert!(!draft && !new_chat && continue_from.is_none());
                 assert!(!zip_followup);
                 assert!(zip_retries.is_none());
+                assert_eq!(wait, "none");
             }
             other => panic!("expected send command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn send_continue_from_accepts_missing_current_and_relative_indices() {
+        let cli = Cli::try_parse_from(["chatgpt-ctl", "send", "--continue-from"] ).unwrap();
+        match cli.command { Commands::Send { continue_from, .. } => assert_eq!(continue_from.as_deref(), Some("current")), other => panic!("{other:?}") }
+        let cli = Cli::try_parse_from(["chatgpt-ctl", "send", "--continue-from", "-1"]).unwrap();
+        match cli.command { Commands::Send { continue_from, .. } => assert_eq!(continue_from.as_deref(), Some("-1")), other => panic!("{other:?}") }
+    }
+
+    #[test]
+    fn send_wait_modes_are_explicit_and_default_none() {
+        for mode in ["none", "wait-for-answer", "wait-for-hook"] {
+            let cli = Cli::try_parse_from(["chatgpt-ctl", "send", "--wait", mode, "message"]).unwrap();
+            match cli.command { Commands::Send { wait, .. } => assert_eq!(wait, mode), other => panic!("{other:?}") }
+        }
+        assert!(Cli::try_parse_from(["chatgpt-ctl", "send", "--wait", "invalid", "message"]).is_err());
     }
 
     #[test]

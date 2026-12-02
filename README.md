@@ -1,3 +1,38 @@
+## v0.1.81 — controlled browser chat appearance
+
+`config.toml` now has an `[appearance]` section for chat transcript background,
+user-question bubble background, question border color/width and font family.
+The included example enables black `#000000` for chat and questions, muted
+reddish `#923943` bubble borders and the locally installed
+`JetBrainsMono Nerd Font`. Set `enabled=false` to restore native ChatGPT styling.
+Changes require watcher restart, not a CLI rebuild or database migration.
+The overrides apply to the controlled ChatGPT browser only, and the font will
+fall back to monospace if the requested local font is unavailable. Check the
+actual family name using `fc-list : family | grep -i jetbrains`.
+
+## v0.1.80 — optional continuation source and explicit send gating
+
+- `chatgpt-ctl send --continue-from` resolves the currently focused chat; `--continue-from -1` (and other positive/negative open-pane indices) selects a chat relative to open panes. `--continue-from=current` allows an explicit message argument, e.g. `send --continue-from=current "Implement the next feature"`.
+- `chatgpt-ctl send --wait none|wait-for-answer|wait-for-hook` defaults to **none** (immediate posting). `wait-for-answer` waits for the latest user request to have a completed assistant reply, while `wait-for-hook` additionally waits for ZIP hook evaluation and any active/pending hook. Both inspect the **latest user message**, including build logs posted by hooks, and require a completed reply to it. The wait timeout is 65 minutes per send.
+- `/send/readiness?wait=...` exposes the same gate; CLI HTTP read timeout extended beyond the wait budget.
+- Automatic ZIP follow-up keeps the full hook/answer gate independent of the per-send `--wait` default.
+
+## v0.1.79 — first-message ZIP continuation and send --continue-from
+
+- When an enabled hook chat reaches its history limit, run `wcz .` and verify the resulting project archive **before** creating the successor chat. Attach the ZIP to the successor's **very first user message**, not to a later draft. The first message includes a link to the previous conversation and asks to continue development from the attached snapshot.
+- Copy the original chat's hook settings (folder, child folder, Nix, stage overrides, enabled state) only after ChatGPT creates and exposes the new conversation UUID. Persist `chatgpt_watcher_chat_links` with `draft_ready=true` to indicate the first-turn ZIP is attached and already sent; there is no second draft.
+- New manual `chatgpt-ctl send --continue-from CHAT [--new-chat] "request"`. The flag implies `--new-chat`; it resolves an existing hooked chat, creates a new project ZIP with `wcz .`, uploads it into the first sent message, and copies the source chat's hook configuration and link. Without text, a default continuation message is provided. `--chat` and `--draft` cannot be combined with `--continue-from`.
+- If ZIP creation fails or the archive is invalid, do not send a new chat message. Archive generation still depends on the system `wcz` shell command and its existing `~/zips/<project-folder>.zip` output convention.
+- For a pre-existing, unfinished rollover record created by older releases, the watcher does not create another successor automatically; handle or clear the existing record deliberately to avoid duplicate chats.
+
+## v0.1.78 — message timestamps and extended answer waits
+
+- `ctl watch` displays stored question first-seen time and assistant first-seen/completion timestamps (UTC) in viewer headers and question list previews, when available. `ctl messages --json` includes `created_at`.
+- `send` recognizes both legacy `[data-message-author-role]` and current `[data-conversation-role]` / `data-chatgpt-search-message-ids` markup when acknowledging a submitted user message.
+- After an emptied composer, avoid a duplicate click. If the user turn is still not visible at 60 seconds, log an **unconfirmed** submission and return `submission_status: "unconfirmed"`; do not claim confirmation.
+- The asynchronous ZIP follow-up response/hook gate allows 65 minutes per answer (previously 15 minutes). Prior-answer send gate allows 65 minutes; new user-turn discovery allows 2 minutes.
+- Message timestamps reflect **when the watcher first saw the message**, not server-side ChatGPT message creation time; historical data cannot be reconstructed if never observed.
+
 ## v0.1.77 — Bash/SQL code-block execution via wcc
 
 In the controlled ChatGPT browser, Bash and SQL fenced blocks now gain a `Run Bash` or

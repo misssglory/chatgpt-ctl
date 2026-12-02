@@ -11,6 +11,7 @@ use ratatui::{
 use ratatui::backend::CrosstermBackend;
 use std::{io, io::Write, path::PathBuf, process::{Command, Stdio}, time::Duration};
 use uuid::Uuid;
+use chrono::{DateTime, Utc};
 use tokio_postgres::Client;
 use crate::{fetch_messages, watcher_request};
 
@@ -21,6 +22,9 @@ struct Turn {
     answer_id: Option<Uuid>,
     question_id: Uuid,
     sequence: i32,
+    question_at: Option<DateTime<Utc>>,
+    answer_at: Option<DateTime<Utc>>,
+    answer_completed_at: Option<DateTime<Utc>>,
 }
 #[derive(Clone)]
 struct CodeItem {
@@ -185,7 +189,8 @@ fn build_items(messages: &[crate::MsgRow]) -> (Vec<Turn>, Vec<CodeItem>) {
         if msg.role == "user" {
             current_question = msg.content.clone();
             turns.push(Turn { question: msg.content.clone(), answers: String::new(), answer_id: None,
-                question_id: msg.id, sequence: msg.sequence });
+                question_id: msg.id, sequence: msg.sequence,
+                question_at: msg.created_at.clone(), answer_at: None, answer_completed_at: None });
             current_index = Some(turns.len() - 1);
         } else if msg.role == "assistant" {
             if let Some(i) = current_index {
@@ -193,6 +198,8 @@ fn build_items(messages: &[crate::MsgRow]) -> (Vec<Turn>, Vec<CodeItem>) {
                 if !turn.answers.is_empty() { turn.answers.push_str("\n\n"); }
                 turn.answers.push_str(&msg.content);
                 if turn.answer_id.is_none() { turn.answer_id = Some(msg.id); }
+                if turn.answer_at.is_none() { turn.answer_at = msg.created_at.clone(); }
+                if let Some(done) = msg.completed_at.clone() { turn.answer_completed_at = Some(done); }
             }
         }
         for (number, (language, body)) in extract_code(&msg.content).into_iter().enumerate() {
@@ -384,13 +391,18 @@ fn assistant_answer_lines(answer: &str, query: &str) -> Vec<Line<'static>> {
     output
 }
 
+fn time_label(time: Option<DateTime<Utc>>) -> String {
+    time.map(|value|value.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 fn viewer_lines(m: &Model) -> Vec<Line<'static>> {
     let mut lines=Vec::new();
     if let Some(t)=m.selected_turn() {
-        lines.push(Line::styled(format!("USER · sequence {} · {}",t.sequence,t.question_id),Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
+        lines.push(Line::styled(format!("USER · seq {} · {} · q time {}",t.sequence,t.question_id,time_label(t.question_at.clone())),Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
         lines.extend(t.question.lines().map(|line|emphasis(line,&m.query,usize::MAX / 2)));
         lines.push(Line::raw(""));
-        lines.push(Line::styled(format!("ASSISTANT · {}",t.answer_id.map(|v|v.to_string()).unwrap_or_else(||"no answer indexed".into())),Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)));
+        lines.push(Line::styled(format!("ASSISTANT · {} · answer time {} · completed {}",t.answer_id.map(|v|v.to_string()).unwrap_or_else(||"no answer indexed".into()),time_label(t.answer_at.clone()),time_label(t.answer_completed_at.clone())),Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)));
         lines.extend(assistant_answer_lines(&t.answers,&m.query));
     } else if let Some(c)=m.selected_code() {
         lines.push(Line::styled(format!("{} · block {} · sequence {} · {}",c.language,c.number+1,c.sequence,c.source_id),Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
@@ -463,7 +475,7 @@ fn draw(frame: &mut ratatui::Frame, m: &Model) {
     let items: Vec<ListItem<'static>> = match m.tab {
         Tab::Questions => filtered_questions(&m.questions,&m.query).into_iter().map(|i| {
             let t = &m.questions[i];
-            let mut lines = vec![Line::styled(format!("seq {}  Q {}", t.sequence, t.question_id),Style::default().fg(Color::Blue)),
+            let mut lines = vec![Line::styled(format!("seq {}  Q {} · q {} · answer {}", t.sequence, t.question_id,time_label(t.question_at.clone()),time_label(t.answer_completed_at.clone().or(t.answer_at.clone()))),Style::default().fg(Color::Blue)),
                 emphasis(&t.question,&m.query,display_width)];
             if !m.query.is_empty() && fuzzy_positions(&t.answers,&m.query).is_some() {
                 lines.push(Line::styled("↳ matching assistant answer:",Style::default().fg(Color::Green)));

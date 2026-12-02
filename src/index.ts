@@ -29,6 +29,7 @@ import { conversationLengthLimitPattern } from "./conversation-length-limit.mjs"
 import { snapshotBrowserDownloads, recoverBrowserDownload } from "./download-fallback.mjs";
 import { zipFollowupDecision } from "./zip-followup-policy.mjs";
 import { installCodeRunnerButtons } from "./browser-code-runner.mjs";
+import { normalizedChatTheme, chatThemeCss, installChatTheme } from "./browser-theme.mjs";
 
 const log = new Logger({
   type: "pretty",
@@ -74,6 +75,7 @@ interface Config {
     name?: string;
   };
   debug?: { network?: boolean };
+  appearance?: { enabled?: boolean; background?: string; question_background?: string; question_border?: string; question_border_width?: number; font_family?: string };
   downloads?: { directory?: string };
   snapshots?: { hotkey?: string; directory?: string };
   hooks?: { default_build_command?: string; failure_report_max_chars?: number };
@@ -221,6 +223,7 @@ async function loadConfig(configPath: string): Promise<Config> {
       "Set CHATGPT_DATABASE_URL or config.toml [database] url / host+name"
     );
   }
+  normalizedChatTheme(cfg.appearance); // Fail fast on invalid colors/font before launching Chromium.
   return cfg;
 }
 
@@ -3069,7 +3072,7 @@ async function downloadLastZip(page: Page, directory: string, _expectedAssistant
   }
 }
 
-async function sendInPage(page: Page, text: string, chatId?: string, files: string[] = [], submit = true) {
+async function sendInPage(page: Page, text: string, chatId?: string, files: string[] = [], submit = true): Promise<"confirmed" | "unconfirmed" | "draft"> {
   // This function operates on the watcher's existing page. Do not launch a
   // second browser context: `chatgpt-ctl send` must target the visible chat.
   if (chatId && normalizeUuid(page.url()) !== chatId) {
@@ -3106,7 +3109,7 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
     // Drafts do not need a Send button: ChatGPT may hide it while the file is
     // being processed or while the composer contains only an attachment.
     log.info(`[send] draft prepared text_chars=${text.length} files=${files.length} url=${page.url()}`);
-    return;
+    return "draft";
   }
   const readySendButton = await chooseSendButton();
   await readySendButton.waitFor({ state: "visible", timeout: 8000 });
@@ -3120,11 +3123,28 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
   // not every message and code block in a potentially massive conversation.
   // Full scrapeCurrentChat() on every 400ms poll freezes long chat panes.
   const expected = text.replace(/\s+/g, " ").trim().slice(0, 110);
+  // ChatGPT's new thread UI uses [data-conversation-role="user"] and
+  // [data-chatgpt-search-message-ids], not the legacy author-role attribute.
+  // Read only user turns; don't infer an acknowledgement from a cleared editor.
   const userMessageSnapshot = async () => page.evaluate(() => {
-    const nodes = document.querySelectorAll('[data-message-author-role="user"]');
-    const last = nodes[nodes.length - 1];
-    return { count: nodes.length, id: last?.getAttribute("data-message-id") || "",
-      text: (last?.textContent || "").replace(/\s+/g, " ").trim().slice(0, 150) };
+    const nodes = Array.from(document.querySelectorAll(
+      '[data-conversation-role="user"], [data-message-author-role="user"]'
+    ));
+    const turns = nodes.map(node => {
+      const container = node.closest('[data-turn-key], [data-message-id], [data-virtualized-turn]')
+        || node.parentElement?.closest('[data-turn-key], [data-message-id], [data-virtualized-turn]')
+        || node.parentElement;
+      const message = container?.querySelector('[data-chatgpt-search-message-ids], [data-message-id]');
+      const id = message?.getAttribute('data-chatgpt-search-message-ids')
+        || message?.getAttribute('data-message-id')
+        || container?.getAttribute('data-turn-key') || '';
+      const text = (container?.querySelector('[data-user-message-bubble]')?.textContent
+        || container?.textContent || node.textContent || '').replace(/\s+/g,' ').trim().slice(0,250);
+      return {id,text};
+    });
+    const last = turns.at(-1);
+    return {count:turns.length,id:last?.id||'',text:last?.text||'',
+      ids:turns.slice(-12).map(t=>t.id).filter(Boolean)};
   });
   const initial = await userMessageSnapshot();
   const composerText = async () => composer.evaluate(element =>
@@ -3132,9 +3152,10 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
   ).catch(() => "");
   const observed = async () => {
     const last = await userMessageSnapshot().catch(() => null);
-    return Boolean(last && (last.count > initial.count ||
-      (last.id && last.id !== initial.id)) &&
-      (!expected || last.text.startsWith(expected)));
+    if (!last) return false;
+    const changed = last.count > initial.count || Boolean(last.id &&
+      last.id !== initial.id && !initial.ids.includes(last.id));
+    return changed && (!expected || last.text.includes(expected));
   };
 
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -3147,12 +3168,12 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
       clickError = error;
       log.warn(`[send] submit click attempt=${attempt} failed: ${formatError(error)}`);
     }
-    const deadline = Date.now() + 12_000;
+    const deadline = Date.now() + 60_000;
     let emptied = false;
     while (Date.now() < deadline) {
       if (await observed()) {
         log.info(`[send] confirmed submitted attempt=${attempt} text_chars=${text.length} files=${files.length} url=${page.url()}`);
-        return;
+        return "confirmed";
       }
       const draft = await composerText();
       if (!draft.trim()) emptied = true;
@@ -3161,11 +3182,16 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
     // Empty composer without a new message is *ambiguous*: ChatGPT may still
     // be committing it. Do not risk sending an identical diagnostic twice.
     if (emptied || !(await composerText()).trim()) {
-      throw new Error(`send: composer cleared but no matching user message was observed after attempt ${attempt}; submission uncertain (no automatic retry)`);
+      // The browser may have committed the message while the virtualized turn
+      // is still mounting. Return an explicit unconfirmed acknowledgement and
+      // let the normal watcher polling persist the eventual user turn; NEVER
+      // click Send again after the editor clears.
+      log.warn(`[send] composer cleared after attempt=${attempt} but user turn not mounted within 60s; treating as possibly submitted (unconfirmed; no retry) url=${page.url()}`);
+      return "unconfirmed";
     }
     if (await observed()) {
       log.info(`[send] confirmed submitted after delayed render attempt=${attempt}`);
-      return;
+      return "confirmed";
     }
     if (clickError && attempt === 3) throw clickError;
     log.warn(`[send] no user message after attempt=${attempt}; draft remains in composer; retrying`);
@@ -3700,6 +3726,8 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     };
   });
   await runtime.context.addInitScript(installCodeRunnerButtons);
+  const appearanceCss = chatThemeCss(cfg.appearance);
+  if (appearanceCss) await runtime.context.addInitScript(installChatTheme, appearanceCss);
 
   const installListeners = (shortcut: { enabled: boolean; key: string; ctrl: boolean; alt: boolean; shift: boolean; meta: boolean }) => {
     const notify = () => {
@@ -3741,6 +3769,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   const attachPage = (page: Page) => {
     void page.evaluate(installListeners, shortcutOptions).catch(() => undefined);
     void page.evaluate(installCodeRunnerButtons).catch(() => undefined);
+    if (appearanceCss) void page.evaluate(installChatTheme, appearanceCss).catch(() => undefined);
     const markWhenActuallyFocused = async () => {
       const focused = await page.evaluate(() =>
         document.visibilityState === "visible" && document.hasFocus()
@@ -3914,12 +3943,23 @@ function startControlServer(
   // associated with that response. Read the currently selected chat, not a
   // stale globally focused page. The watcher marks each settled assistant turn
   // after its ZIP detection/build path is evaluated.
-  const sendGateReason = async (page: Page): Promise<string | null> => {
+  type SendWaitMode = "none" | "wait-for-answer" | "wait-for-hook";
+  const parseSendWaitMode = (raw: unknown): SendWaitMode | null =>
+    raw === undefined || raw === null ? "none" :
+    raw === "none" || raw === "wait-for-answer" || raw === "wait-for-hook" ? raw : null;
+
+  // Inspect the last user turn, not the last assistant turn. Hooks can send
+  // a build log as a NEW user message, which must also receive a complete
+  // assistant reply before the gate opens.
+  const sendGateReason = async (page: Page, mode: SendWaitMode = "wait-for-hook"): Promise<string | null> => {
+    if (mode === "none") return null;
     const chatId = normalizeUuid(page.url());
-    if (!chatId) return null; // newly created chat has no predecessor
-    if (sendGate.activeHooks.has(chatId)) return "previous hook is running";
-    if (Array.from(sendGate.pendingZips.keys()).some(key => key.startsWith(`${chatId}:`)))
-      return "previous ZIP download/hook is awaiting retry";
+    if (!chatId) return null;
+    if (mode === "wait-for-hook") {
+      if (sendGate.activeHooks.has(chatId)) return "previous hook is running";
+      if (Array.from(sendGate.pendingZips.keys()).some(key => key.startsWith(`${chatId}:`)))
+        return "previous ZIP download/hook is awaiting retry";
+    }
     const chat = await scrapeCurrentChat(page).catch(() => null);
     if (!chat || chat.id !== chatId) return "previous conversation is still loading";
     if (await hasStreamErrorRetry(page, chatId)) return "previous assistant answer failed: awaiting message-stream Retry";
@@ -3927,39 +3967,42 @@ function startControlServer(
     const turns = chat.messages.filter(m => m.role === "assistant" || m.role === "user");
     const lastUserIndex = turns.findLastIndex(m => m.role === "user");
     if (lastUserIndex < 0) return null;
-    const latest = turns.slice(lastUserIndex + 1).find(m => m.role === "assistant" && m.completed);
-    if (!latest) return "awaiting previous assistant answer";
-    const hook = await loadChatHook(sql, chatId);
-    if (hook?.enabled && sendGate.checkedAssistants.get(chatId) !== latest.id)
-      return "awaiting previous answer's ZIP hook check";
-    // Even after the previous poll succeeded, a ZIP may appear with a short
-    // rendering delay. Require two consistent idle samples in waitForSendGate.
+    // Any later completed assistant response is sufficient in answer-only
+    // mode; hook mode additionally requires hook evaluation for THAT response.
+    const latest = turns.slice(lastUserIndex + 1).filter(m => m.role === "assistant").at(-1);
+    if (!latest || !latest.completed) return "awaiting previous assistant answer (including any build-log reply)";
+    if (mode === "wait-for-hook") {
+      const hook = await loadChatHook(sql, chatId);
+      if (hook?.enabled && sendGate.checkedAssistants.get(chatId) !== latest.id)
+        return "awaiting previous answer's ZIP hook check";
+    }
     return null;
   };
-  const waitForSendGate = async (page: Page, chatId: string, timeoutMs = 540_000) => {
+  const waitForSendGate = async (page: Page, chatId: string, mode: SendWaitMode, timeoutMs = 65 * 60_000) => {
+    if (mode === "none") return;
     const deadline = Date.now() + timeoutMs;
     let stable = 0;
     let lastReason = "";
     while (Date.now() < deadline) {
       if (chatId && normalizeUuid(page.url()) !== chatId)
         throw new Error(`send: target chat changed while waiting (${page.url()})`);
-      const reason = await sendGateReason(page);
+      const reason = await sendGateReason(page, mode);
       if (!reason) {
         stable++;
         if (stable >= 3) {
-          if (lastReason) log.info(`[send] previous answer and hook completed chat=${chatId}`);
+          if (lastReason) log.info(`[send] gate=${mode} completed chat=${chatId}`);
           return;
         }
       } else {
         stable = 0;
         if (reason !== lastReason) {
-          log.info(`[send] awaiting previous answer chat=${chatId} reason='${reason}'`);
+          log.info(`[send] gate=${mode} chat=${chatId} reason='${reason}'`);
           lastReason = reason;
         }
       }
       await page.waitForTimeout(950);
     }
-    throw new Error(`send: timed out awaiting previous answer and hook chat=${chatId} reason='${lastReason}' (draft not sent)`);
+    throw new Error(`send: timed out gate=${mode} chat=${chatId} reason='${lastReason}' (draft not sent)`);
   };
   // ZIP-follow-up requests are fire-and-forget after the original /send has
   // succeeded. They use the same pane/gate as regular ctl sends, never a new
@@ -3983,7 +4026,7 @@ function startControlServer(
       let userId = initialUserId;
       try {
         for (let attempt = 0; attempt <= attempts; attempt++) {
-          const deadline = Date.now() + 15 * 60_000;
+          const deadline = Date.now() + 65 * 60_000;
           let assistantId = "";
           let settled = 0;
           while (Date.now() < deadline) {
@@ -4031,7 +4074,7 @@ function startControlServer(
             await sendInPage(page, "Provide next version ZIP project", chatId);
             // Wait for the new user message to mount. Never reuse the previous
             // user ID, which could cause duplicate requests after a long reply.
-            const sentDeadline=Date.now()+25_000;
+            const sentDeadline=Date.now()+120_000;
             let newUser="";
             while (Date.now()<sentDeadline) {
               const snapshot=await scrapeCurrentChat(page).catch(()=>null);
@@ -4078,14 +4121,16 @@ function startControlServer(
             ? openConversationPages(runtimes).find(p => p.chatId === requested)?.page
             : (() => { try { return getVirtualFocus(focus, runtimes).page; } catch { return undefined; } })();
           if (!selected) return Response.json({ ready: false, reason: "chat pane is not open" });
-          const reason = await sendGateReason(selected);
-          return Response.json({ ready: !reason, reason, chat_id: normalizeUuid(selected.url()) });
+          const mode = parseSendWaitMode(url.searchParams.get("wait") ?? "wait-for-hook");
+          if (!mode) return Response.json({error: "wait must be none, wait-for-answer or wait-for-hook"}, {status:400});
+          const reason = await sendGateReason(selected, mode);
+          return Response.json({ ready: !reason, reason, wait: mode, chat_id: normalizeUuid(selected.url()) });
         }
       if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
       try {
         const body = await request.json().catch(() => ({})) as {
           chat_id?: string; message_id?: string; chat?: string; directory?: string; extract_to?: string; identity?: string;
-          text?: string; files?: string[]; new_chat?: boolean; draft?: boolean; zip_followup?: boolean; zip_retries?: number; browser_name?: string; project?: string; project_id?: string; project_order?: number;
+          text?: string; files?: string[]; new_chat?: boolean; continue_from?: string; draft?: boolean; zip_followup?: boolean; zip_retries?: number; wait?: string; browser_name?: string; project?: string; project_id?: string; project_order?: number;
         };
         if (url.pathname === "/project/default") {
           const browserName = body.browser_name || focus.runtime?.name || chooseDefaultRuntime()?.name;
@@ -4345,8 +4390,20 @@ function startControlServer(
           return Response.json({ ok: true, browser_name: runtime.name, url: finalUrl });
         }
         if (url.pathname === "/send") {
-          const text = body.text || "";
+          const sendWait = parseSendWaitMode(body.wait);
+          if (!sendWait) return Response.json({error: "wait must be none, wait-for-answer or wait-for-hook"}, {status:400});
+          const text = body.text || (body.continue_from ? `Continue development using the attached current project ZIP from the previous chat.` : "");
           const files = Array.isArray(body.files) ? body.files.map((file) => path.resolve(file)) : [];
+          const continueFrom = body.continue_from ? normalizeUuid(body.continue_from) : null;
+          if (body.continue_from && !continueFrom) return Response.json({error: "continue_from must be a chat UUID"},{status:400});
+          if (continueFrom && (!body.new_chat || body.draft))
+            return Response.json({error: "--continue-from requires a submitted new chat"},{status:400});
+          if (continueFrom) {
+            const previousHook = await loadChatHook(sql, continueFrom);
+            if (!previousHook) return Response.json({error:`chat=${continueFrom} has no hook configuration to transfer`},{status:404});
+            // Construct and validate BEFORE opening/sending to the new chat.
+            files.push(await createContinuationArchive(configPath, previousHook));
+          }
           const draft = Boolean(body.draft);
           const sendExisting = Boolean(body.send_existing);
           const zipFollowup = Boolean(body.zip_followup);
@@ -4390,17 +4447,20 @@ function startControlServer(
             }
             await recordChatBrowser(sql, requestedChatId, runtime.name);
           } else {
-            const virtual = getVirtualFocus(focus, runtimes);
-            runtime = virtual.runtime;
+            const virtual = continueFrom ? null : getVirtualFocus(focus, runtimes);
+            runtime = continueFrom ? await ensureRuntimeForChat(continueFrom) : virtual!.runtime;
             if (body.new_chat) {
               page = await makePage(runtime);
-              await page.goto(await newChatTarget(runtime), {
+              const sourceProject = continueFrom ? (await sql`SELECT project_id FROM chatgpt_watcher_project_scans
+                WHERE chat_id=${continueFrom}::uuid AND browser_name=${runtime.name}
+                ORDER BY updated_at DESC LIMIT 1`)[0]?.project_id : null;
+              await page.goto(sourceProject ? new URL(`/g/${sourceProject}/project`,cfg.chatgpt.url).toString() : await newChatTarget(runtime), {
                 waitUntil: "domcontentloaded", timeout: cfg.browser?.navigation_timeout_ms ?? 45_000,
               });
               await page.locator('#prompt-textarea, [data-composer-markdown][contenteditable="true"], [contenteditable="true"][role="textbox"], textarea').first()
                 .waitFor({ state: "visible", timeout: 30_000 });
             } else {
-              page = virtual.page;
+              page = virtual!.page;
               if (page.isClosed()) {
                 page = await makePage(runtime);
                 await ensureCurrentChatGPTPage(page, cfg);
@@ -4414,10 +4474,10 @@ function startControlServer(
           void page.bringToFront().catch((error) => {
             log.warn(`[ctl] asynchronous send pane activation failed chat=${requestedChatId || normalizeUuid(page.url()) || "new"}: ${String(error)}`);
           });
-          if (!draft && !body.new_chat) {
+          if (!draft && !body.new_chat && sendWait !== "none") {
             // Wait BEFORE filling or clicking the composer. Existing drafts and
             // attachments survive unchanged during the previous hook.
-            await waitForSendGate(page, requestedChatId || normalizeUuid(page.url()));
+            await waitForSendGate(page, requestedChatId || normalizeUuid(page.url()) || "", sendWait);
           }
           if (zipFollowup && !body.new_chat && zipFollowupJobs.has(normalizeUuid(page.url()) || ""))
             return Response.json({error: "ZIP follow-up already running for this chat"},{status:409});
@@ -4431,7 +4491,7 @@ function startControlServer(
           }
           const preSendUserId = zipFollowup
             ? (await scrapeCurrentChat(page).catch(() => null))?.messages.filter(m=>m.role==="user").at(-1)?.id : undefined;
-          await sendInPage(page, text, undefined, files, !draft);
+          const submission = await sendInPage(page, text, undefined, files, !draft);
           if (body.new_chat) {
             await page.waitForFunction(() =>
               /\/c\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(location.pathname),
@@ -4443,6 +4503,14 @@ function startControlServer(
           const acquiredChatId = normalizeUuid(page.url());
           if (body.new_chat && !acquiredChatId) {
             return Response.json({ error: "message was sent but ChatGPT did not expose a conversation UUID yet", url: page.url() }, { status: 504 });
+          }
+          if (acquiredChatId && continueFrom) {
+            await sql`INSERT INTO chats(id,title,url) VALUES(${acquiredChatId}::uuid,${`Continuation of ${continueFrom}`},${page.url()}) ON CONFLICT(id) DO NOTHING`;
+            await transferContinuationHook(sql, continueFrom, acquiredChatId);
+            await sql`INSERT INTO chatgpt_watcher_chat_links(previous_chat_id,next_chat_id,draft_ready,archive_created,archive_path)
+              VALUES(${continueFrom}::uuid,${acquiredChatId}::uuid,true,true,${files.at(-1)!})
+              ON CONFLICT(previous_chat_id) DO NOTHING`;
+            log.info(`[send] continuation first message ZIP attached previous=${continueFrom} next=${acquiredChatId}`);
           }
           if (acquiredChatId && (body.new_chat || requestedChatId)) {
             await recordChatBrowser(sql, acquiredChatId, runtime.name);
@@ -4467,7 +4535,7 @@ function startControlServer(
             void (async () => {
               try {
                 let userId: string | undefined;
-                const findDeadline=Date.now()+25_000;
+                const findDeadline=Date.now()+120_000;
                 while (Date.now()<findDeadline && !userId) {
                   const snapshot=await scrapeCurrentChat(page).catch(()=>null);
                   const newest=snapshot?.messages.filter(m=>m.role==="user").at(-1);
@@ -4480,7 +4548,7 @@ function startControlServer(
               } catch(error) {log.error(`[send/zip-followup] startup failed chat=${acquiredChatId}: ${formatError(error)}`);}
             })();
           }
-          return Response.json({ ok: true, chat_id: acquiredChatId, browser_name: runtime.name, url: page.url(), new_chat: Boolean(body.new_chat), draft, submitted: !draft, zip_followup: zipFollowup });
+          return Response.json({ ok: true, chat_id: acquiredChatId, browser_name: runtime.name, url: page.url(), new_chat: Boolean(body.new_chat), draft, submitted: !draft, submission_confirmed: submission === "confirmed", submission_status: submission, zip_followup: zipFollowup });
         }
 
           if (url.pathname === "/files/download") {
@@ -4642,6 +4710,42 @@ function startControlServer(
   return server;
 }
 
+/** Produce a freshly validated project snapshot before creating a continuation chat. */
+async function createContinuationArchive(configPath: string, hook: ChatHook): Promise<string> {
+  const folder = path.resolve(resolveFromConfig(configPath, hook.folder));
+  const archive = path.join(os.homedir(), "zips", `${path.basename(folder)}.zip`);
+  const started = Date.now();
+  log.info(`[rollover] archive START cwd=${folder} command='wcz .'`);
+  const userShell = process.env.SHELL && existsSync(process.env.SHELL) ? process.env.SHELL : "sh";
+  const shellFlag = /(?:^|\/)(?:zsh|bash|fish)$/.test(userShell) ? "-ic" : "-lc";
+  const proc = Bun.spawn([userShell, shellFlag, "wcz ."], {cwd: folder, stdout: "pipe", stderr: "pipe"});
+  const [exit, stdout, stderr] = await Promise.all([
+    proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+  ]);
+  if (exit !== 0) throw new Error(`wcz . exited ${exit}: ${(stderr || stdout).slice(-1200)}`);
+  const info = await stat(archive);
+  if (!info.isFile() || info.size < 4 || info.mtimeMs < started - 2500)
+    throw new Error(`wcz . did not refresh expected archive ${archive}`);
+  const f = await open(archive, "r");
+  try {
+    const bytes = Buffer.alloc(4);
+    await f.read(bytes, 0, 4, 0);
+    if (bytes[0] !== 0x50 || bytes[1] !== 0x4b || ![3, 5, 7].includes(bytes[2]))
+      throw new Error(`archive is not a ZIP: ${archive}`);
+  } finally { await f.close(); }
+  const zipCheck = await commandOutput(["unzip", "-tqq", archive]);
+  if (zipCheck.code !== 0) throw new Error(`archive failed integrity check: ${zipCheck.stderr || zipCheck.stdout}`);
+  log.info(`[rollover] archive VERIFIED file=${archive} bytes=${info.size}`);
+  return archive;
+}
+
+async function transferContinuationHook(sql: Sql, previousId: string, nextId: string): Promise<void> {
+  await sql`INSERT INTO chat_hooks (chat_id, folder, child_folder, nix_flake, clipboard_command, build_command, stages, enabled)
+    SELECT ${nextId}::uuid, folder, child_folder, nix_flake, clipboard_command, build_command, stages, enabled
+    FROM chat_hooks WHERE chat_id=${previousId}::uuid
+    ON CONFLICT (chat_id) DO NOTHING`;
+}
+
 async function ensureChatLinkSchema(sql: Sql): Promise<void> {
   await sql.unsafe(`CREATE TABLE IF NOT EXISTS chatgpt_watcher_chat_links (
     previous_chat_id uuid PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
@@ -4738,124 +4842,57 @@ async function watch(cfg: Config, configPath: string) {
     activeRollovers.add(old.id);
     let successor: Page | undefined;
     try {
-      const existing = await sql`SELECT next_chat_id::text AS next_id, draft_ready, archive_path, archive_created
+      const existing = await sql`SELECT next_chat_id::text AS next_id, draft_ready, archive_path
         FROM chatgpt_watcher_chat_links WHERE previous_chat_id=${old.id}::uuid`;
       if (existing.length && existing[0]!.draft_ready) return;
-      const base = path.basename(path.resolve(resolveFromConfig(configPath, hook.folder)));
-      const expectedZip = path.join(os.homedir(), "zips", `${base}.zip`);
-      let nextId: string | null = existing.length ? String(existing[0]!.next_id) : null;
-      let archive = existing.length ? String(existing[0]!.archive_path || expectedZip) : expectedZip;
-      let archiveCreated = Boolean(existing[0]?.archive_created);
-      if (!nextId) {
-        // Create the actual successor first, then run wcz asynchronously.
-        // ChatGPT cannot provide a UUID for a blank chat before its first send.
-        const projectRows = await sql`SELECT project_id FROM chatgpt_watcher_project_scans
-          WHERE chat_id=${old.id}::uuid AND browser_name=${runtime.name}
-          ORDER BY updated_at DESC LIMIT 1`;
-        const project = projectRows[0]?.project_id || await projectForBrowser(sql, runtime.name);
-        const target = new URL(project ? `/g/${project}/project` : "/", cfg.chatgpt.url).toString();
-        successor = await runtime.context.newPage();
-        configurePage(successor, cfg);
-        attachNetworkDebug(successor, cfg);
-        await successor.goto(target, {waitUntil:"domcontentloaded", timeout:cfg.browser?.navigation_timeout_ms ?? 45000});
-        await successor.locator('#prompt-textarea:visible, [data-composer-markdown][contenteditable="true"]:visible, [contenteditable="true"][role="textbox"]:visible, textarea:visible').last()
-          .waitFor({state:"visible",timeout:30000});
-        // A blank ChatGPT tab has NO conversation ID. Create a real first turn,
-        // then capture its stable UUID before copying hooks or linking.
-        try {
-          await sendInPage(successor,
-            `Continuing the previous conversation: ${new URL(`/c/${old.id}`, cfg.chatgpt.url)}. The original chat reached its length limit. An updated project ZIP will be attached as a draft for the next request.`,
-            undefined, [], true);
-        } catch (error) {
-          // ChatGPT can update the route before our lightweight acknowledgement
-          // sees the new user bubble. An actual new UUID is stronger evidence
-          // than a timeout; recover it instead of creating another chat.
-          await successor.waitForFunction(() => /\/c\/[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(location.pathname),
-            null, {timeout:7000}).catch(() => undefined);
-          if (!normalizeUuid(successor.url()) || normalizeUuid(successor.url()) === old.id) throw error;
-          log.warn(`[rollover] initial send acknowledgement uncertain but new URL exists: ${successor.url()}`);
-        }
-        await successor.waitForFunction(() => /\/c\/[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(location.pathname), null, {timeout:45000});
-        nextId = normalizeUuid(successor.url());
-        if (!nextId || nextId === old.id) throw new Error('successor chat has no distinct UUID after initial message');
-        // Do not scrape the entire just-created conversation while it is
-        // streaming. Persist the known UUID immediately to avoid orphaning it.
-        await upsertChat(sql, {id:nextId, title:`Continuation of ${old.title}`,
-          url:successor.url(), messages:[], isStreaming:false}, runtime.name);
-        await sql.begin(async tx => {
-          await tx`INSERT INTO chatgpt_watcher_chat_links (previous_chat_id,next_chat_id,draft_ready,archive_path)
-            VALUES (${old.id}::uuid,${nextId!}::uuid,false,${archive})`;
-          await tx`INSERT INTO chat_hooks (chat_id, folder, child_folder, nix_flake, clipboard_command, build_command, stages, enabled)
-            SELECT ${nextId!}::uuid, folder, child_folder, nix_flake, clipboard_command, build_command, stages, enabled
-            FROM chat_hooks WHERE chat_id=${old.id}::uuid ON CONFLICT (chat_id) DO NOTHING`;
-        });
-        await recordChatBrowser(sql, nextId, runtime.name);
-        log.info(`[rollover] linked previous=${old.id} next=${nextId} archive=${archive}`);
-      } else {
-        successor = openConversationPages([runtime]).find(p => p.chatId===nextId)?.page;
-        if (!successor) {
-          successor = await runtime.context.newPage();
-          configurePage(successor, cfg);
-          attachNetworkDebug(successor, cfg);
-          await successor.goto(new URL(`/c/${nextId}`, cfg.chatgpt.url).toString(), {waitUntil:"domcontentloaded"});
-        }
+      // A new successor must receive the ZIP in its FIRST user message. Never
+      // manufacture a separate setup turn and attach to a second draft.
+      if (existing.length) {
+        log.warn(`[rollover] previous=${old.id} already has an unfinished successor=${existing[0]!.next_id}; refusing to create duplicate`);
+        return;
       }
-      if (!successor) throw new Error('successor browser pane unavailable');
+      const archive = await createContinuationArchive(configPath, hook);
+      const projectRows = await sql`SELECT project_id FROM chatgpt_watcher_project_scans
+        WHERE chat_id=${old.id}::uuid AND browser_name=${runtime.name}
+        ORDER BY updated_at DESC LIMIT 1`;
+      const project = projectRows[0]?.project_id || await projectForBrowser(sql, runtime.name);
+      const target = new URL(project ? `/g/${project}/project` : "/", cfg.chatgpt.url).toString();
+      successor = await runtime.context.newPage();
+      configurePage(successor, cfg);
+      attachNetworkDebug(successor, cfg);
+      await successor.goto(target, {waitUntil:"domcontentloaded", timeout:cfg.browser?.navigation_timeout_ms ?? 45000});
+      await successor.locator('#prompt-textarea:visible, [data-composer-markdown][contenteditable="true"]:visible, [contenteditable="true"][role="textbox"]:visible, textarea:visible').last()
+        .waitFor({state:"visible",timeout:30000});
+      const opening = `Continuing the previous conversation: ${new URL(`/c/${old.id}`, cfg.chatgpt.url)}. ` +
+        `The previous chat reached its length limit. The current project snapshot is attached. ` +
+        `Continue development using the attached ZIP as the project baseline.`;
+      try {
+        await sendInPage(successor, opening, undefined, [archive], true);
+      } catch (error) {
+        await successor.waitForFunction(() => /\/c\/[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(location.pathname),
+          null, {timeout:7000}).catch(() => undefined);
+        if (!normalizeUuid(successor.url()) || normalizeUuid(successor.url()) === old.id) throw error;
+        log.warn(`[rollover] first message acknowledgement uncertain but new URL exists: ${successor.url()}`);
+      }
+      await successor.waitForFunction(() => /\/c\/[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(location.pathname), null, {timeout:45000});
+      const nextId = normalizeUuid(successor.url());
+      if (!nextId || nextId === old.id) throw new Error('successor chat has no distinct UUID after first message');
+      await upsertChat(sql, {id:nextId, title:`Continuation of ${old.title}`,
+        url:successor.url(), messages:[], isStreaming:false}, runtime.name);
+      await sql.begin(async tx => {
+        await tx`INSERT INTO chatgpt_watcher_chat_links (previous_chat_id,next_chat_id,draft_ready,archive_created,archive_path)
+          VALUES (${old.id}::uuid,${nextId}::uuid,true,true,${archive})`;
+        await transferContinuationHook(tx as Sql, old.id, nextId);
+      });
+      await recordChatBrowser(sql, nextId, runtime.name);
       setVirtualFocus(focus, runtime, successor, "ctl");
       void successor.bringToFront().catch(() => {});
-      if (!archiveCreated) {
-        const started = Date.now();
-        log.info(`[rollover] archiving previous=${old.id} successor=${nextId} cwd=${hook.folder} command='wcz .'`);
-        // `wcz` may be a zsh/bash function from the user's interactive config,
-        // not an executable on PATH. Use their shell when available.
-        const userShell = process.env.SHELL && existsSync(process.env.SHELL) ? process.env.SHELL : "sh";
-        const shellFlag = /(?:^|\/)(?:zsh|bash|fish)$/.test(userShell) ? "-ic" : "-lc";
-        const proc = Bun.spawn([userShell, shellFlag, "wcz ."], {
-          cwd: resolveFromConfig(configPath, hook.folder), stdout: "pipe", stderr: "pipe",
-        });
-        const [exit, stdout, stderr] = await Promise.all([
-          proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
-        ]);
-        if (exit !== 0) throw new Error(`wcz . exited ${exit}: ${(stderr || stdout).slice(-1200)}`);
-        const info = await stat(expectedZip);
-        if (!info.isFile() || info.size < 4 || info.mtimeMs < started - 2500)
-          throw new Error(`wcz . did not refresh expected archive ${expectedZip}`);
-        archive = expectedZip;
-      }
-      await access(archive, constants.R_OK);
-      const f = await open(archive, "r");
-      try {
-        const bytes = Buffer.alloc(4);
-        await f.read(bytes, 0, 4, 0);
-        if (bytes[0] !== 0x50 || bytes[1] !== 0x4b || ![3, 5, 7].includes(bytes[2]))
-          throw new Error(`archive is not a ZIP: ${archive}`);
-      } finally { await f.close(); }
-      const zipCheck = await commandOutput(["unzip", "-tqq", archive]);
-      if (zipCheck.code !== 0) throw new Error(`archive failed integrity check: ${zipCheck.stderr || zipCheck.stdout}`);
-      if (!archiveCreated) {
-        await sql`UPDATE chatgpt_watcher_chat_links SET archive_created=true,archive_path=${archive},last_error=NULL
-          WHERE previous_chat_id=${old.id}::uuid`;
-      }
-      await successor.locator('button[data-testid="stop-button"]:visible, button[aria-label="Stop generating" i]:visible').first()
-        .waitFor({state:"hidden",timeout:90000}).catch(() => undefined);
-      // This is the same operation as `ctl send --draft -f ~/zips/<folder>.zip`.
-      // Do not submit the ZIP and do not trigger the successor hook.
-      const alreadyDrafted = await successor.evaluate((name) => {
-        const composer = document.querySelector('form:has(#prompt-textarea), form:has([data-composer-markdown])');
-        if (!composer) return false;
-        return Array.from(composer.querySelectorAll('[data-testid*="attachment"], [data-testid*="file"], [title]'))
-          .some(el => (el.getAttribute('title') || el.getAttribute('aria-label') || el.textContent || '').includes(name));
-      }, path.basename(archive));
-      if (!alreadyDrafted) await sendInPage(successor, "", undefined, [archive], false);
-      await sql`UPDATE chatgpt_watcher_chat_links SET draft_ready=true,last_error=NULL
-        WHERE previous_chat_id=${old.id}::uuid`;
-      log.info(`[rollover] COMPLETE previous=${old.id} next=${nextId} draft=${archive}`);
+      log.info(`[rollover] COMPLETE previous=${old.id} next=${nextId} first_message_zip=${archive}`);
     } catch (err) {
       rolloverRetryAt.set(old.id, Date.now()+60_000);
       await sql`UPDATE chatgpt_watcher_chat_links SET last_error=${String(err).slice(0,2000)}
         WHERE previous_chat_id=${old.id}::uuid`.catch(()=>{});
       log.error(`[rollover] chat=${old.id} failed (retry in 60s): ${formatError(err)}`);
-      // Don't close a successor with an unsent draft; it may be recoverable.
     } finally { activeRollovers.delete(old.id); }
   };
   const handledHookDownloads = new Set<string>();

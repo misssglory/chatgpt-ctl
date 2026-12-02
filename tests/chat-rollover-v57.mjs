@@ -15,21 +15,24 @@ test('known conversation-length prompts recognized without treating normal chat 
     'What is the maximum file size?']) assert.doesNotMatch(text,limit);
   assert.match(code,/closest\('\[data-message-author-role\]/);
 });
-test('successor starts first, then archive is refreshed and checked',()=>{
-  const i=code.indexOf('const proc = Bun.spawn([userShell, shellFlag, "wcz ."]');
-  const j=code.indexOf('successor = await runtime.context.newPage()');
-  const linked=code.indexOf('INSERT INTO chatgpt_watcher_chat_links',j);
-  assert.ok(i>j&&j>0&&linked>j&&linked<i);
+test('archive is verified before the first successor message is created',()=>{
+  const archive=code.indexOf('async function createContinuationArchive');
+  const spawn=code.indexOf('const proc = Bun.spawn([userShell, shellFlag, "wcz ."]',archive);
+  const section=code.slice(code.indexOf('const rolloverChats = async'),code.indexOf('const handledHookDownloads'));
+  assert.ok(archive>0&&spawn>archive);
+  assert.ok(section.indexOf('await createContinuationArchive(configPath, hook)')<section.indexOf('successor = await runtime.context.newPage()'));
   assert.match(code,/info\.mtimeMs < started/);
   assert.match(code,/archive is not a ZIP/);
   assert.match(code,/unzip", "-tqq"/);
 });
-test('first send creates actual chat id; rollover link and copied hook precede draft',()=>{
+test('successor receives ZIP in first sent message and hook is copied after UUID',()=>{
   const section=code.slice(code.indexOf('const rolloverChats = async'),code.indexOf('const handledHookDownloads'));
-  assert.ok(section.indexOf('await sendInPage(successor,')<section.indexOf('nextId = normalizeUuid'));
-  assert.ok(section.indexOf('INSERT INTO chatgpt_watcher_chat_links')<section.indexOf('await sendInPage(successor, "", undefined, [archive], false)'));
-  assert.match(section,/INSERT INTO chat_hooks/);
-  assert.match(section,/if \(!alreadyDrafted\)/);
+  const first=section.indexOf('await sendInPage(successor, opening, undefined, [archive], true)');
+  const uuid=section.indexOf('const nextId = normalizeUuid(successor.url())');
+  const link=section.indexOf('INSERT INTO chatgpt_watcher_chat_links');
+  const transfer=section.indexOf('await transferContinuationHook');
+  assert.ok(first>0&&uuid>first&&link>uuid&&transfer>uuid);
+  assert.doesNotMatch(section,/sendInPage\(successor, "", undefined, \[archive\], false\)/);
 });
 test('manual links have ordered CLI syntax and cycle protection',()=>{
   assert.match(ctl,/Commands::Link \{ previous, next \}/);

@@ -6,7 +6,7 @@ const send = src.slice(src.indexOf('async function sendInPage('), src.indexOf('a
 test('hook diagnostic only logs submission after observing new matching user message', () => {
   assert.match(send, /const userMessageSnapshot = async/);
   assert.doesNotMatch(send, /await scrapeCurrentChat\(page\)/);
-  assert.match(send, /startsWith\(expected\)/);
+  assert.match(send, /includes\(expected\)/);
   assert.match(send, /if \(await observed\(\)\)/);
   assert.match(send, /\[send\] confirmed submitted/);
   assert.doesNotMatch(send, /await page\.waitForTimeout\(700\);\s*log\.info\(`\[send\] submitted/);
@@ -14,6 +14,6 @@ test('hook diagnostic only logs submission after observing new matching user mes
 test('retries only when composer retains a draft, avoiding duplicate delivery', () => {
   assert.match(send, /for \(let attempt = 1; attempt <= 3; attempt\+\+\)/);
   assert.match(send, /if \(emptied \|\| !\(await composerText\(\)\)\.trim\(\)\)/);
-  assert.match(send, /submission uncertain \(no automatic retry\)/);
+  assert.match(send, /treating as possibly submitted \(unconfirmed; no retry\)/);
   assert.match(send, /filter\(\{ visible: true \}\)/);
 });
