@@ -1,3 +1,10 @@
+## v0.1.82 — code-block execution status and language colors
+
+- Bash code-block language headers are green (`#56d48b`); SQL headers are purple (`#b78cff`).
+- Replace verbose Run Bash / Run SQL buttons with compact play `▶` controls and a spinning indicator during execution.
+- While running, show local start time and updating elapsed duration. After completion, show local completion time, elapsed duration and colored `[exit_code]` (green for zero, red for nonzero); unexpected transport/editor failures display `[ERR]`.
+- Preserve the existing `wcc -t bash|sql -o` hook-folder/Nix execution and append-to-composer behavior.
+
 ## v0.1.81 — controlled browser chat appearance
 
 `config.toml` now has an `[appearance]` section for chat transcript background,
