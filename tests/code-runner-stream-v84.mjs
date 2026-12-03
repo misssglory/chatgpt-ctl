@@ -8,7 +8,7 @@ test('wcc streams stdout and stderr separately, with bounded capture and hook cw
   assert.match(backend, /const stdout = drain\(proc.stdout, "stdout"\)/);
   assert.match(backend, /const stderr = drain\(proc.stderr, "stderr"\)/);
   assert.match(backend, /FORCE_COLOR: "1", CLICOLOR_FORCE: "1"/);
-  assert.match(backend, /maxCapture = 160_000/);
+  assert.match(backend, /displayLimit = 160_000/);
   assert.match(backend, /const useNixFlake = buildStage\?\.nix_flake \?\? hook.nix_flake/);
   assert.match(backend, /runId: string/);
 });
@@ -21,5 +21,5 @@ test('live browser panel interprets ANSI without HTML injection and preserves co
   assert.match(ui, /__chatgptCtlCodeRunnerChunk/);
   assert.match(ui, /activeRuns.set\(runId, live\)/);
   assert.match(ui, /activeRuns.delete\(runId\)/);
-  assert.match(ui, /appendToComposer\(output\)/);
+  assert.match(ui, /appendToComposer\(result.text\)/);
 });

@@ -3126,6 +3126,15 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
     await page.waitForTimeout(1000);
   }
   if (text.trim()) await composer.fill(text);
+  if (submit) {
+    // Flush selected browser-code-runner outputs before any ctl-driven send.
+    // This also covers --send-existing, and works whether output becomes text
+    // or a file attachment. The browser's own submit handler uses this bridge.
+    await page.evaluate(async () => {
+      const flush = (window as any).__chatgptCtlFlushPendingCodeOutputs;
+      if (typeof flush === "function") await flush();
+    });
+  }
   const sendButtonSelector = 'button[data-testid="send-button"], button[aria-label="Send message" i], button[aria-label="Send" i], button[data-composer-navigation-target="send"]';
   // Never click a Send control belonging to an unrelated mounted composer.
   // ChatGPT may render multiple visible editor surfaces (side panels included).
@@ -3717,6 +3726,61 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     }
   });
 
+  type CodeStreamRecord = { path: string; bytes: number; captured: number; truncated: boolean };
+  const completedCodeRuns = new Map<string, {
+    page: Page; chatId: string; language: "bash" | "sql"; cwd: string;
+    exitCode: number; stdout: CodeStreamRecord; stderr: CodeStreamRecord;
+  }>();
+  // Browser and ctl sends share one pre-send bridge. The caller supplies only
+  // run IDs and checkbox choices; local paths are never accepted from the UI.
+  await runtime.context.exposeBinding("__chatgptCtlPrepareCodeOutputs", async (source, request: {
+    pageUrl: string; selection: { runId: string; stdout: boolean; stderr: boolean }[];
+  }) => {
+    const page = source.page;
+    if (page.isClosed() || request.pageUrl !== page.url()) throw new Error("Code output destination changed");
+    const chatId = normalizeUuid(page.url());
+    if (!chatId || !Array.isArray(request.selection) || request.selection.length > 30)
+      throw new Error("Invalid code-output selection");
+    const attachments: string[] = [];
+    const inline: string[] = [];
+    const selectedIds = new Set<string>();
+    for (const selection of request.selection) {
+      if (!/^[a-zA-Z0-9_-]{1,100}$/.test(selection.runId)) throw new Error("Invalid run ID");
+      const run = completedCodeRuns.get(selection.runId);
+      if (!run || run.page !== page || run.chatId !== chatId) throw new Error(`Unknown code output ${selection.runId}`);
+      selectedIds.add(selection.runId);
+      for (const stream of ["stdout", "stderr"] as const) {
+        if (selection[stream] !== true) continue;
+        const record = run[stream];
+        if (record.bytes === 0) continue;
+        const header = `${run.language.toUpperCase()} ${stream} (exit ${run.exitCode}, cwd ${run.cwd})`;
+        if (record.bytes <= 12_000) {
+          const body = (await readFile(record.path, "utf8")).replace(/\x1b\[[0-9;]*m/g, "");
+          inline.push(`${header}:\n${body}`);
+        } else {
+          attachments.push(record.path);
+          inline.push(`${header}: attached ${path.basename(record.path)} (${record.bytes} bytes${record.truncated ? ", truncated" : ""})`);
+        }
+      }
+    }
+    if (attachments.length) {
+      const input = page.locator('input[type="file"][aria-label="Attach files" i], input[type="file"]:not([capture]):not([accept*="image" i]):not([accept*="video" i])').first();
+      if (!await input.count()) throw new Error("ChatGPT file upload input unavailable");
+      await input.setInputFiles(attachments);
+      // Do not submit while ChatGPT is still recognizing newly attached files.
+      // The upload chip must be mounted for every selected output file.
+      const filenames = attachments.map(file => path.basename(file));
+      await page.waitForFunction((names: string[]) => names.every(name =>
+        document.body?.textContent?.includes(name)), filenames, { timeout: 45_000 });
+      await page.waitForTimeout(1000);
+    }
+    // Remove only after successful upload. If the editor insertion subsequently
+    // fails, uploaded files remain available in the draft; the user sees the error.
+    for (const id of selectedIds) completedCodeRuns.delete(id);
+    log.info(`[code-runner] prepared chat=${chatId} streams=${request.selection.length} attachments=${attachments.length} inline_chars=${inline.join("\n").length}`);
+    return { text: inline.join("\n\n"), attachments: attachments.map(file => path.basename(file)) };
+  });
+
   // UI execution is explicitly triggered by clicking a Run button. Never
   // execute assistant-supplied code merely because it was rendered or scraped.
   await runtime.context.exposeBinding("__chatgptCtlRunCodeBlock", async (source, request: {
@@ -3761,28 +3825,42 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         if (typeof callback === "function") callback(id, stream, chunk);
       }, { id: request.runId, stream, chunk }).catch(() => undefined);
     };
-    const maxCapture = 160_000;
-    const drain = async (reader: ReadableStream<Uint8Array> | null, stream: "stdout" | "stderr") => {
-      if (!reader) return "";
-      const decoder = new TextDecoder();
-      let captured = "";
-      let length = 0;
+    const spoolDir = await mkdtemp(path.join(os.tmpdir(), "chatgpt-ctl-wcc-"));
+    const displayLimit = 160_000;
+    const diskLimit = 64 * 1024 * 1024;
+    const drain = async (reader: ReadableStream<Uint8Array> | null, stream: "stdout" | "stderr"): Promise<CodeStreamRecord> => {
+      const destination = path.join(spoolDir, `${request.language}-${request.runId}-${stream}.txt`);
+      const handle = await open(destination, "w", 0o600);
+      let bytes = 0;
+      let captured = 0;
       let truncated = false;
-      const record = async (text: string) => {
-        if (!text) return;
-        const remaining = Math.max(0, maxCapture - length);
-        const part = text.slice(0, remaining);
-        if (part) { captured += part; length += part.length; await emit(stream, part); }
-        if (part.length < text.length && !truncated) {
+      const decoder = new TextDecoder();
+      const record = async (data: Uint8Array) => {
+        if (!data.length) return;
+        const allowed = Math.max(0, diskLimit - bytes);
+        if (allowed > 0) {
+          const portion = data.subarray(0, allowed);
+          await handle.write(portion);
+          bytes += portion.byteLength;
+          const remaining = Math.max(0, displayLimit - captured);
+          if (remaining > 0) {
+            const displayed = decoder.decode(portion.subarray(0, remaining), { stream: true });
+            captured += portion.subarray(0, remaining).byteLength;
+            if (displayed) await emit(stream, displayed);
+          }
+        }
+        if (data.length > allowed && !truncated) {
           truncated = true;
-          const notice = `\n[${stream} truncated at ${maxCapture} chars]\n`;
-          captured += notice;
-          await emit(stream, notice);
+          await handle.write(Buffer.from(`\n[${stream} truncated at ${diskLimit} bytes]\n`));
+          await emit(stream, `\n[${stream} truncated at ${diskLimit} bytes]\n`);
         }
       };
-      for await (const bytes of reader) await record(decoder.decode(bytes, { stream: true }));
-      await record(decoder.decode());
-      return captured;
+      try {
+        if (reader) for await (const chunk of reader) await record(chunk);
+        const tail = decoder.decode();
+        if (tail) await emit(stream, tail);
+      } finally { await handle.close(); }
+      return { path: destination, bytes, captured, truncated };
     };
     try {
       // Begin reading both pipes before awaiting stdin to prevent deadlocks.
@@ -3796,9 +3874,9 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       const [out, err] = await Promise.all([stdout, stderr, write]).then(values => [values[0], values[1]]);
       const code = await proc.exited;
       if (abort.signal.aborted) throw new Error("Code execution timed out after 120 seconds");
-      const output = [out, err].filter(Boolean).join("\n");
-      log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${code} output_bytes=${Buffer.byteLength(output)}`);
-      return { exit_code: code, cwd, nix_flake: useNixFlake, output };
+      completedCodeRuns.set(request.runId, { page, chatId, language: request.language, cwd, exitCode: code, stdout: out, stderr: err });
+      log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${code} stdout_bytes=${out.bytes} stderr_bytes=${err.bytes}`);
+      return { exit_code: code, cwd, nix_flake: useNixFlake, streams: {stdout: {bytes:out.bytes,truncated:out.truncated},stderr:{bytes:err.bytes,truncated:err.truncated}} };
     } finally {
       clearTimeout(timeout);
       abort.signal.removeEventListener("abort", stop);

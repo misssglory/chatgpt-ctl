@@ -59,14 +59,75 @@ export function installCodeRunnerButtons() {
       .chatgpt-ctl-stream { margin:8px 0 12px;border:1px solid #444;border-radius:8px;background:#0c0c0c;color:#ddd;overflow:hidden; }
       .chatgpt-ctl-stream summary { cursor:pointer;padding:7px 10px;font:12px monospace;color:#aaa;user-select:none; }
       .chatgpt-ctl-stream pre { margin:0;padding:10px;overflow:auto;max-height:350px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.45 monospace; }
-      .chatgpt-ctl-stream .stream-stderr { border-top:1px solid #383838;color:#ff9b9b; }
-      .chatgpt-ctl-stream .stream-tag { display:block;padding:4px 10px;background:#191919;font:11px monospace;color:#999; }
-      .chatgpt-ctl-stream .stream-stderr-tag { color:#ff9b9b; }
+      .chatgpt-ctl-stream .stream-stderr { color:#ff9b9b; }
+      .chatgpt-ctl-stream .stream-tabs { display:flex;gap:4px;padding:5px 8px;background:#191919; }
+      .chatgpt-ctl-stream .stream-tab { background:transparent;border:1px solid #444;border-radius:5px;padding:4px 8px;color:#aaa;cursor:pointer;font:11px monospace; }
+      .chatgpt-ctl-stream .stream-tab[aria-selected="true"] { border-color:#84bfff;color:#fff;background:#303044; }
+      .chatgpt-ctl-stream .stream-tab[data-stream="stderr"] { color:#ff9b9b; }
+      .chatgpt-ctl-stream .stream-include { display:flex;gap:5px;align-items:center;padding:4px 8px;font:11px monospace;color:#aaa;white-space:nowrap; }
+      .chatgpt-ctl-stream pre[hidden] { display:none; }
+      .chatgpt-ctl-stream .stream-tab-count { opacity:.8; }
 
     `;
     (document.head || document.documentElement).appendChild(style);
   };
   const activeRuns = new Map();
+  // Selected completed streams are queued until the next real submission,
+  // including sends initiated by chatgpt-ctl. Nothing changes the draft at run end.
+  const pendingRuns = new Map();
+  const words = (value) => (value.match(/\S+/g) || []).length;
+  const lines = (value) => value ? value.split(/\r\n|\n|\r/).length : 0;
+  const counters = (value) => `${lines(value)} L ${words(value)} W`;
+  const pendingSelection = () => [...pendingRuns.entries()].map(([runId, item]) => ({
+    runId, stdout: item.stdout.checked, stderr: item.stderr.checked,
+  })).filter(item => item.stdout || item.stderr);
+  let flushing = null;
+  const flushPending = async () => {
+    if (flushing) return flushing;
+    if (!pendingSelection().length) return;
+    flushing = (async () => {
+      const prepare = w.__chatgptCtlPrepareCodeOutputs;
+      if (typeof prepare !== 'function') throw new Error('Watcher code-output attachment bridge unavailable');
+      const selection = pendingSelection();
+      const result = await prepare({ pageUrl: location.href, selection });
+      if (result?.text) appendToComposer(result.text);
+      for (const item of selection) pendingRuns.delete(item.runId);
+    })();
+    try { await flushing; } finally { flushing = null; }
+  };
+  w.__chatgptCtlFlushPendingCodeOutputs = flushPending;
+  const sendSelector = 'button[data-testid="send-button"], button[aria-label="Send message" i], button[aria-label="Send" i], button[data-composer-navigation-target="send"]';
+  let replaying = false;
+  // Capture the browser's own submit, but not the replayed click. Stop on
+  // attachment/insert failure rather than silently dropping selected results.
+  document.addEventListener('click', async (event) => {
+    const button = event.target?.closest?.(sendSelector);
+    if (!button || replaying || !pendingSelection().length) return;
+    event.preventDefault(); event.stopImmediatePropagation();
+    try {
+      await flushPending();
+      replaying = true;
+      button.click();
+    } catch (error) {
+      console.error('[chatgpt-ctl code-runner] cannot attach selected output:', error);
+      window.alert(`Code output could not be attached: ${String(error)}`);
+    } finally { replaying = false; }
+  }, true);
+  document.addEventListener('keydown', async (event) => {
+    if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing || replaying || !pendingSelection().length) return;
+    if (!event.target?.closest?.('[contenteditable="true"],textarea')) return;
+    event.preventDefault(); event.stopImmediatePropagation();
+    try {
+      await flushPending();
+      replaying = true;
+      const button = document.querySelector(sendSelector);
+      if (!button) throw new Error('Send button unavailable');
+      button.click();
+    } catch (error) {
+      console.error('[chatgpt-ctl code-runner] cannot attach selected output:', error);
+      window.alert(`Code output could not be attached: ${String(error)}`);
+    } finally { replaying = false; }
+  }, true);
   // ANSI SGR interpreter; styles are represented by DOM spans, never innerHTML.
   // The pending escape buffer permits sequences split across process chunks.
   const ansiColors = ['#1b1b1b','#cc5555','#56d48b','#d5ba62','#6c9fff','#b78cff','#69ccd3','#dadada'];
@@ -131,7 +192,11 @@ export function installCodeRunnerButtons() {
   w.__chatgptCtlCodeRunnerChunk = (id, stream, chunk) => {
     const run = activeRuns.get(id);
     if (!run || (stream !== 'stdout' && stream !== 'stderr')) return;
-    appendAnsi(run[stream], String(chunk));
+    const state = run[stream];
+    const text = String(chunk);
+    state.raw += text;
+    state.count.textContent = counters(state.raw.replace(/\x1b\[[0-9;]*m/g, ''));
+    appendAnsi(state, text);
   };
   const makeStreamPanel = (root) => {
     const old = root.nextElementSibling;
@@ -142,17 +207,44 @@ export function installCodeRunnerButtons() {
     const summary = document.createElement('summary');
     summary.textContent = 'Live output · running';
     panel.appendChild(summary);
+    const tabs = document.createElement('div');
+    tabs.className = 'stream-tabs';
+    panel.appendChild(tabs);
     const states = {};
+    const selectTab = (name) => {
+      for (const stream of ['stdout', 'stderr']) {
+        states[stream].pre.hidden = stream !== name;
+        states[stream].tab.setAttribute('aria-selected', String(stream === name));
+      }
+    };
     for (const stream of ['stdout', 'stderr']) {
-      const tag = document.createElement('span');
-      tag.className = 'stream-tag' + (stream === 'stderr' ? ' stream-stderr-tag' : '');
-      tag.textContent = stream;
-      panel.appendChild(tag);
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.className = 'stream-tab';
+      tab.dataset.stream = stream;
+      tab.setAttribute('role', 'tab');
+      const title = document.createElement('span');
+      title.textContent = stream + ' ';
+      const count = document.createElement('span');
+      count.className = 'stream-tab-count';
+      count.textContent = '0 L 0 W';
+      tab.append(title, count);
+      tabs.appendChild(tab);
+      const include = document.createElement('label');
+      include.className = 'stream-include';
+      const checked = document.createElement('input');
+      checked.type = 'checkbox'; checked.checked = true;
+      checked.setAttribute('aria-label', `Include ${stream} in next message`);
+      include.append(checked, document.createTextNode('include'));
+      tabs.appendChild(include);
       const pre = document.createElement('pre');
+      pre.setAttribute('role', 'tabpanel');
       if (stream === 'stderr') pre.className = 'stream-stderr';
       panel.appendChild(pre);
-      states[stream] = { pre, pending: '', fg: null, bg: null, bold: false };
+      states[stream] = { pre, tab, count, checked, raw: '', pending: '', fg: null, bg: null, bold: false };
+      tab.addEventListener('click', () => selectTab(stream));
     }
+    selectTab('stdout');
     root.insertAdjacentElement('afterend', panel);
     return { panel, summary, ...states };
   };
@@ -208,15 +300,16 @@ export function installCodeRunnerButtons() {
           const exec = w.__chatgptCtlRunCodeBlock;
           if (typeof exec !== 'function') throw new Error('Watcher code runner unavailable');
           const result = await exec({ language: lang, code: source, pageUrl: location.href, runId });
-          if (!result || typeof result.output !== 'string') throw new Error('Invalid runner result');
+          if (!result || !result.streams) throw new Error('Invalid runner result');
           exit = Number(result.exit_code);
-          const output = `${lang.toUpperCase()} result (exit ${result.exit_code}, cwd ${result.cwd}, nix ${result.nix_flake}):\n${(result.output || '(no output)').replace(/\x1b\[[0-9;]*m/g, '')}`;
-          appendToComposer(output);
-          btn.title = 'Execution output appended to the current draft';
+          pendingRuns.set(runId, { stdout: live.stdout.checked, stderr: live.stderr.checked });
+          // Store live checkbox elements, not their current values: a user can
+          // opt in/out at any time before the next submission.
+          btn.title = 'Select stdout/stderr; selected output is included with the next message';
         } catch (error) {
           failed = true;
           btn.title = String(error);
-          try { appendToComposer(`${lang.toUpperCase()} execution failed: ${String(error)}`); } catch { /* preserve draft */ }
+          live.summary.title = String(error);
         } finally {
           activeRuns.delete(runId);
           live.summary.textContent = `Live output · ${failed ? 'error' : 'finished'}`;

@@ -1,4 +1,13 @@
-## v0.1.84 — live Bash/SQL streaming output
+## v0.1.85 — stdout/stderr tabs and deferred output inclusion
+
+- Bash and SQL live panels now use separate stdout/stderr tabs, with live line and word counters (`42 L 420 W`) in each tab title and independent **include** checkboxes.
+- Running a code block **no longer inserts the combined wcc report immediately**. Completed output is queued for the next message; checkbox choices remain editable until sending.
+- Before browser Send (button or Enter) or `chatgpt-ctl send`, selected streams are inserted at the end of the draft, preserving existing text; streams over 12 KB are attached as individual `.txt` files instead.
+- Backend spools each stream independently to restricted temporary files (up to 64 MiB/stream), while limiting live browser display to 160 KB/stream. `wcc -o --stream`, chat-hook cwd and Nix are preserved.
+- Selected outputs are consumed once; unselected streams are omitted. Send is blocked if preparing a selected output fails. Browser console reports details.
+- Stream capture is retained in the running watcher until selected; restarting the watcher clears unsubmitted run IDs. Automated browser/CLI send paths use the same pre-send preparation bridge.
+
+## v0.1.85 — live Bash/SQL streaming output
 
 - Bash and SQL code-block run buttons now invoke `wcc -t bash|sql -o --stream`, preserving the existing chat-hook cwd and Nix flake execution environment.
 - stdout and stderr stream independently to an automatically opened, collapsible **Live output** panel below the originating code block. Each has a separate scrollable pane and safe ANSI SGR coloring (basic, 256-color, truecolor) without inserting terminal output as HTML.
