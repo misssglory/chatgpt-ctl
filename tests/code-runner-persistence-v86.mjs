@@ -21,6 +21,6 @@ test('browser restores pending stream tabs and persists checkbox changes', () =>
   assert.match(browser, /const restorePending = async/);
   assert.match(browser, /__chatgptCtlListCodeOutputs/);
   assert.match(browser, /pendingRuns\.set\(run\.runId/);
-  assert.match(browser, /saveSelection\(run\.runId, stream/);
+  assert.match(browser, /bindShare\(run\.runId, stream/);
   assert.match(browser, /void restorePending\(\)/);
 });

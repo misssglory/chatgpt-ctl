@@ -7,8 +7,10 @@ test('stdout and stderr tabs count lines/words with independent include selectio
   assert.match(ui, /stream-tabs/);
   assert.match(ui, /42 L 420 W|\$\{lines\(value\)\} L/);
   assert.match(ui, /role', 'tab'/);
-  assert.match(ui, /type = 'checkbox'/);
-  assert.match(ui, /stdout: item.stdout.checked, stderr: item.stderr.checked/);
+  assert.match(ui, /className = 'stream-share'/);
+  assert.match(ui, /shareSvg\.setAttribute\('viewBox'/);
+  assert.match(ui, /aria-pressed/);
+  assert.match(ui, /stdout: shareSelected\(item.stdout\), stderr: shareSelected\(item.stderr\)/);
 });
 test('browser Send and Enter flush selected outputs once before submission', () => {
   assert.match(ui, /__chatgptCtlFlushPendingCodeOutputs/);

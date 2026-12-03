@@ -1,3 +1,10 @@
+## v0.1.87 — selectable stdout/stderr share buttons
+
+- Replace the `include` checkboxes in Bash/SQL stream panels with accessible share-icon toggles. Selected streams display a green icon, border and background; deselected streams are gray. Click or keyboard-activate to toggle each stream independently.
+- Fix a bug where pending runs stored boolean snapshots but the pre-send handler attempted to read `.checked` on those booleans. Pending runs now store live button references and read `aria-pressed` at send time, allowing browser and `ctl send` to attach the intended streams.
+- Persist each toggle to the watcher spool, restore green/gray state after restart, serialize rapid toggle writes, and wait for pending writes before send preparation.
+- No Rust rebuild or database migration is required; restart the watcher to reinject updated browser controls.
+
 ## v0.1.86 — restart-persistent code outputs
 
 - Save completed Bash/SQL stream files and run metadata under `.chatgpt-ctl-code-outputs/` alongside the watcher configuration, rather than in temporary system storage.

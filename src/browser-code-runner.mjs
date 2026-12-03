@@ -52,6 +52,7 @@ export function installCodeRunnerButtons() {
     style.id = cssId;
     style.textContent = `
       @keyframes chatgpt-ctl-run-spin { to { transform: rotate(360deg); } }
+      @keyframes chatgpt-ctl-share-selected { 0% { transform:scale(.88); } 70% { transform:scale(1.09); } 100% { transform:scale(1); } }
       [data-chatgpt-ctl-run] { display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;padding:2px 5px;border:1px solid currentColor;border-radius:6px;cursor:pointer;font:inherit;line-height:1; }
       [data-chatgpt-ctl-run]:disabled { opacity:.7;cursor:progress; }
       .chatgpt-ctl-run-spinner { width:13px;height:13px;display:inline-block;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:chatgpt-ctl-run-spin .7s linear infinite; }
@@ -64,7 +65,15 @@ export function installCodeRunnerButtons() {
       .chatgpt-ctl-stream .stream-tab { background:transparent;border:1px solid #444;border-radius:5px;padding:4px 8px;color:#aaa;cursor:pointer;font:11px monospace; }
       .chatgpt-ctl-stream .stream-tab[aria-selected="true"] { border-color:#84bfff;color:#fff;background:#303044; }
       .chatgpt-ctl-stream .stream-tab[data-stream="stderr"] { color:#ff9b9b; }
-      .chatgpt-ctl-stream .stream-include { display:flex;gap:5px;align-items:center;padding:4px 8px;font:11px monospace;color:#aaa;white-space:nowrap; }
+      .chatgpt-ctl-stream .stream-share { display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:26px;padding:4px 6px;border:1px solid #444;border-radius:6px;background:#1a1a1a;color:#858585;cursor:pointer;transition:background-color .15s,color .15s,border-color .15s,box-shadow .15s; }
+      .chatgpt-ctl-stream .stream-share svg { width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round; }
+      .chatgpt-ctl-stream .stream-share[aria-pressed="true"] { color:#56d48b;background:#173527;border-color:#56d48b;box-shadow:0 0 0 1px #56d48b33; }
+      .chatgpt-ctl-stream .stream-share.share-flash { animation:chatgpt-ctl-share-selected .22s ease-out; }
+      @media (prefers-reduced-motion:reduce) { .chatgpt-ctl-stream .stream-share.share-flash { animation:none; } }
+      .chatgpt-ctl-stream .stream-share:hover { border-color:#84bfff; }
+      .chatgpt-ctl-stream .stream-share[aria-pressed="true"]:hover { border-color:#8ef0b0; }
+      .chatgpt-ctl-stream .stream-share:focus-visible { outline:2px solid #84bfff;outline-offset:2px; }
+      .chatgpt-ctl-stream .stream-share:disabled { opacity:.5;cursor:progress; }
       .chatgpt-ctl-stream pre[hidden] { display:none; }
       .chatgpt-ctl-stream .stream-tab-count { opacity:.8; }
 
@@ -76,18 +85,47 @@ export function installCodeRunnerButtons() {
   // including sends initiated by chatgpt-ctl. Nothing changes the draft at run end.
   const pendingRuns = new Map();
   const persistedRuns = new Set();
+  const selectionSaves = new Map();
   let restoring = false;
-  const saveSelection = (runId, stream, checked) => {
-    const save = w.__chatgptCtlSetCodeOutputSelection;
-    if (typeof save === 'function') Promise.resolve(save(runId, stream, checked)).catch(error => {
+  const shareSelected = (button) => button.getAttribute('aria-pressed') === 'true';
+  const setShareSelected = (button, selected, stream) => {
+    button.setAttribute('aria-pressed', String(selected));
+    button.title = `${selected ? 'Sharing' : 'Not sharing'} ${stream} with the next message`;
+    button.setAttribute('aria-label', `${selected ? 'Share' : 'Do not share'} ${stream} with next message`);
+  };
+  // Serialize writes per run to prevent quick toggles from persisting out of order.
+  const saveSelection = (runId, stream, selected, button) => {
+    const previous = selectionSaves.get(runId) || Promise.resolve();
+    const next = previous.catch(() => {}).then(async () => {
+      const save = w.__chatgptCtlSetCodeOutputSelection;
+      if (typeof save !== 'function') throw new Error('Watcher selection persistence unavailable');
+      await save(runId, stream, selected);
+    }).catch(error => {
       console.error('[chatgpt-ctl code-runner] cannot persist selection:', error);
+      // Do not falsely show the desired selection as persisted.
+      if (shareSelected(button) === selected) setShareSelected(button, !selected, stream);
+      throw error;
+    });
+    selectionSaves.set(runId, next);
+    void next.catch(() => {});
+  };
+  const bindShare = (runId, stream, button) => {
+    button.addEventListener('click', event => {
+      event.preventDefault();
+      event.stopPropagation();
+      const selected = !shareSelected(button);
+      setShareSelected(button, selected, stream);
+      button.classList.remove('share-flash');
+      void button.offsetWidth; // restart brief selection feedback on repeated toggles
+      button.classList.add('share-flash');
+      saveSelection(runId, stream, selected, button);
     });
   };
   const words = (value) => (value.match(/\S+/g) || []).length;
   const lines = (value) => value ? value.split(/\r\n|\n|\r/).length : 0;
   const counters = (value) => `${lines(value)} L ${words(value)} W`;
   const pendingSelection = () => [...pendingRuns.entries()].map(([runId, item]) => ({
-    runId, stdout: item.stdout.checked, stderr: item.stderr.checked,
+    runId, stdout: shareSelected(item.stdout), stderr: shareSelected(item.stderr),
   })).filter(item => item.stdout || item.stderr);
   let flushing = null;
   const flushPending = async () => {
@@ -96,10 +134,13 @@ export function installCodeRunnerButtons() {
     flushing = (async () => {
       const prepare = w.__chatgptCtlPrepareCodeOutputs;
       if (typeof prepare !== 'function') throw new Error('Watcher code-output attachment bridge unavailable');
+      // Finish any queued database writes before consuming the selected values.
+      await Promise.all([...selectionSaves.values()].map(save => save.catch(error => { throw error; })));
       const selection = pendingSelection();
+      if (!selection.length) return;
       const result = await prepare({ pageUrl: location.href, selection });
       if (result?.text) appendToComposer(result.text);
-      for (const item of selection) pendingRuns.delete(item.runId);
+      for (const item of selection) { pendingRuns.delete(item.runId); selectionSaves.delete(item.runId); }
     })();
     try { await flushing; } finally { flushing = null; }
   };
@@ -238,18 +279,25 @@ export function installCodeRunnerButtons() {
       count.textContent = '0 L 0 W';
       tab.append(title, count);
       tabs.appendChild(tab);
-      const include = document.createElement('label');
-      include.className = 'stream-include';
-      const checked = document.createElement('input');
-      checked.type = 'checkbox'; checked.checked = true;
-      checked.setAttribute('aria-label', `Include ${stream} in next message`);
-      include.append(checked, document.createTextNode('include'));
-      tabs.appendChild(include);
+      const share = document.createElement('button');
+      share.type = 'button';
+      share.className = 'stream-share';
+      share.dataset.stream = stream;
+      // The share icon also provides an accessible toggle state for keyboard users.
+      const shareSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      shareSvg.setAttribute('viewBox', '0 0 24 24');
+      shareSvg.setAttribute('aria-hidden', 'true');
+      const sharePath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      sharePath.setAttribute('d', 'M18 8a3 3 0 1 0-2.85-4 3 3 0 0 0 .11 1L8.7 8.8a3 3 0 1 0 0 6.4l6.55 3.8A3 3 0 1 0 16.3 17l-6.55-3.8a3 3 0 0 0 0-2.4L16.3 7A3 3 0 0 0 18 8Z');
+      shareSvg.appendChild(sharePath);
+      share.appendChild(shareSvg);
+      setShareSelected(share, true, stream);
+      tabs.appendChild(share);
       const pre = document.createElement('pre');
       pre.setAttribute('role', 'tabpanel');
       if (stream === 'stderr') pre.className = 'stream-stderr';
       panel.appendChild(pre);
-      states[stream] = { pre, tab, count, checked, raw: '', pending: '', fg: null, bg: null, bold: false };
+      states[stream] = { pre, tab, count, share, raw: '', pending: '', fg: null, bg: null, bold: false };
       tab.addEventListener('click', () => selectTab(stream));
     }
     selectTab('stdout');
@@ -310,10 +358,8 @@ export function installCodeRunnerButtons() {
           const result = await exec({ language: lang, code: source, pageUrl: location.href, runId });
           if (!result || !result.streams) throw new Error('Invalid runner result');
           exit = Number(result.exit_code);
-          pendingRuns.set(runId, { stdout: live.stdout.checked, stderr: live.stderr.checked });
-          for (const stream of ['stdout', 'stderr']) {
-            live[stream].checked.addEventListener('change', () => saveSelection(runId, stream, live[stream].checked.checked));
-          }
+          pendingRuns.set(runId, { stdout: live.stdout.share, stderr: live.stderr.share });
+          for (const stream of ['stdout', 'stderr']) bindShare(runId, stream, live[stream].share);
           persistedRuns.add(runId);
           // Store live checkbox elements, not their current values: a user can
           // opt in/out at any time before the next submission.
@@ -370,8 +416,8 @@ export function installCodeRunnerButtons() {
         const read = w.__chatgptCtlReadCodeOutputPreview;
         for (const stream of ['stdout', 'stderr']) {
           const state = live[stream];
-          state.checked.checked = stream === 'stdout' ? run.includeStdout : run.includeStderr;
-          state.checked.addEventListener('change', () => saveSelection(run.runId, stream, state.checked.checked));
+          setShareSelected(state.share, stream === 'stdout' ? run.includeStdout : run.includeStderr, stream);
+          bindShare(run.runId, stream, state.share);
           if (typeof read === 'function') {
             const preview = await read(run.runId, stream);
             state.raw = String(preview);
@@ -381,7 +427,7 @@ export function installCodeRunnerButtons() {
           if (run[stream]?.bytes > 160000 || run[stream]?.truncated)
             appendAnsi(state, `\n[preview limited; ${run[stream].bytes} bytes saved]\n`);
         }
-        pendingRuns.set(run.runId, { stdout: live.stdout.checked, stderr: live.stderr.checked });
+        pendingRuns.set(run.runId, { stdout: live.stdout.share, stderr: live.stderr.share });
         persistedRuns.add(run.runId);
       }
     } catch (error) {
