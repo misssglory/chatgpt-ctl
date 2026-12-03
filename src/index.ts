@@ -29,6 +29,7 @@ import { conversationLengthLimitPattern } from "./conversation-length-limit.mjs"
 import { snapshotBrowserDownloads, recoverBrowserDownload } from "./download-fallback.mjs";
 import { zipFollowupDecision } from "./zip-followup-policy.mjs";
 import { installCodeRunnerButtons } from "./browser-code-runner.mjs";
+import { installBrowserHookHeader } from "./browser-hook-header.mjs";
 import { normalizedChatTheme, chatThemeCss, installChatTheme } from "./browser-theme.mjs";
 
 const log = new Logger({
@@ -254,12 +255,38 @@ type HookProgress = {
   zip?: string;
   error?: string;
 };
-// Live state is intentionally in-memory; successful ZIP provenance remains on disk.
+// Live hook state is intentionally in-memory; successful ZIP provenance remains on disk.
+// A bounded per-chat event timeline is shared by the /hook/status API and ctl watch.
+type HookTraceEvent = { at: string; label: string; detail: string; elapsed_ms?: number };
 const hookProgressByChat = new Map<string, HookProgress>();
+const hookTraceByChat = new Map<string, HookTraceEvent[]>();
+const MAX_HOOK_TRACE_EVENTS = 120;
+const MAX_HOOK_TRACE_CHARS = 30_000;
+const MAX_HOOK_TRACE_TOTAL_CHARS = 180_000;
+function recordHookTrace(chatId: string, label: string, detail = "", elapsedMs?: number): void {
+  const events = hookTraceByChat.get(chatId) ?? [];
+  events.push({ at: new Date().toISOString(), label,
+    detail: detail.slice(0, MAX_HOOK_TRACE_CHARS),
+    ...(elapsedMs === undefined ? {} : { elapsed_ms: Math.max(0, Math.round(elapsedMs)) }) });
+  if (events.length > MAX_HOOK_TRACE_EVENTS) events.splice(0, events.length - MAX_HOOK_TRACE_EVENTS);
+  let total = events.reduce((n, event) => n + event.label.length + event.detail.length, 0);
+  while (events.length > 1 && total > MAX_HOOK_TRACE_TOTAL_CHARS) {
+    const removed = events.shift()!;
+    total -= removed.label.length + removed.detail.length;
+  }
+  hookTraceByChat.set(chatId, events);
+}
+function hookTraceStats(events: HookTraceEvent[]): { lines: number; words: number } {
+  const text = events.map(event => `${event.label} ${event.detail}`).join("\n");
+  return { lines: text ? text.split("\n").length : 0,
+    words: text.trim() ? text.trim().split(/\s+/u).length : 0 };
+}
+
 function startHookProgress(chatId: string): void {
   const now = new Date().toISOString();
   hookProgressByChat.set(chatId, { status: "running", started_at: now,
     stage: "download", stage_started_at: now });
+  recordHookTrace(chatId, "hook started", "Downloading assistant attachment");
 }
 function setHookStage(chatId: string, stage: string, zip?: string): void {
   const progress = hookProgressByChat.get(chatId);
@@ -267,6 +294,7 @@ function setHookStage(chatId: string, stage: string, zip?: string): void {
   progress.stage = stage;
   progress.stage_started_at = new Date().toISOString();
   if (zip) progress.zip = zip;
+  recordHookTrace(chatId, "hook stage started", `${stage}${zip ? ` ZIP ${zip}` : ""}`);
 }
 function finishHookProgress(chatId: string, status: "completed" | "failed" | "aborted", error?: unknown): void {
   const progress = hookProgressByChat.get(chatId);
@@ -274,6 +302,8 @@ function finishHookProgress(chatId: string, status: "completed" | "failed" | "ab
   progress.status = status;
   progress.completed_at = new Date().toISOString();
   if (error !== undefined) progress.error = String(error).slice(0, 500);
+  recordHookTrace(chatId, `hook ${status}`, error === undefined ? progress.stage : String(error),
+    Date.parse(progress.completed_at) - Date.parse(progress.started_at));
 }
 
 type RunningHook = {
@@ -3306,6 +3336,7 @@ async function runHookForZip(
         throw new Error(`extracted file verification failed: ${entry}`);
       }
     }
+    recordHookTrace(chatId, "hook stage completed", `extract: ${stagedFiles.length} files, ${expectedHashes.size} verified`, performance.now() - extractStarted);
     log.info(`[hook] extract FINISHED chat=${chatId} archive=${path.basename(archive)} destination=${projectDir} files=${stagedFiles.length} verified=${expectedHashes.size} duration_ms=${Math.round(performance.now() - extractStarted)}`);
   } catch (error) {
     log.error(`[hook] extract FAILED chat=${chatId} archive=${path.basename(archive)} destination=${projectDir}: ${String(error)}`);
@@ -3376,6 +3407,7 @@ async function runHookForZip(
         ? (hook.build_command === "wcc build" ? defaultBuildCommand : hook.build_command)
         : stage.command;
       if (!shellCommand?.trim() || shellCommand.trim().toLowerCase() === "none") {
+        recordHookTrace(chatId, "hook stage skipped", `${label}: no command`);
         log.info(`[hook] stage SKIP chat=${chatId} stage=${label} (no command)`);
         continue;
       }
@@ -3387,6 +3419,9 @@ async function runHookForZip(
         : ["sh", "-lc", shellCommand];
       log.info(`[hook] command START chat=${chatId} stage=${label} nix_flake=${useNixFlake} command=${JSON.stringify(command)} archive=${path.basename(archive)}`);
       const result = await commandOutput(command, buildDir, undefined, undefined, hookSignal);
+      recordHookTrace(chatId, "hook command finished", `${label} exit [${result.code}]`, performance.now() - started);
+      if (result.stdout || result.stderr) recordHookTrace(chatId, "hook command output",
+        `${result.stdout ? `stdout:\n${result.stdout.slice(-40_000)}` : ""}${result.stderr ? `\nstderr:\n${result.stderr.slice(-40_000)}` : ""}`);
       log.info(`[hook] command FINISHED chat=${chatId} stage=${label} exit=${result.code} duration_ms=${Math.round(performance.now() - started)}${result.stderr ? ` stderr=${result.stderr.slice(-1000)}` : ""}`);
       assertHookActive(hookSignal);
       if (result.code !== 0) {
@@ -3427,6 +3462,7 @@ async function runHookForZip(
       // Commit the index, not --only pathspecs: custom stages may stage files.
       const diff = await commandOutput(["git", "-C", projectDir, "diff", "--cached", "--quiet"]);
       if (diff.code === 0) {
+        recordHookTrace(chatId, "hook stage skipped", `${label}: no staged changes`);
         log.info(`[hook] stage SKIP chat=${chatId} stage=${label} (no staged changes)`);
         continue;
       }
@@ -3442,6 +3478,7 @@ async function runHookForZip(
       log.info(`[hook] git commit created chat=${chatId}`);
     }
     assertHookActive(hookSignal);
+    recordHookTrace(chatId, "hook stage completed", label, performance.now() - started);
     log.info(`[hook] stage FINISHED chat=${chatId} stage=${label} duration_ms=${Math.round(performance.now() - started)}`);
   }
 }
@@ -3603,6 +3640,7 @@ async function runHookWithLastZip(
     log.info(`[hook] recovered newest assistant ZIP through indexed file chat=${chatId} label='${file.label}'`);
   }
   if (!archive) throw new Error(`chat=${chatId}: no ZIP available to run`);
+  recordHookTrace(chatId, "ZIP downloaded", path.basename(archive));
   assertHookActive(hookSignal);
   await runHookForZip(page, chatId, hook, archive, configPath, hookSignal);
   return archive;
@@ -3959,6 +3997,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     }
   });
   await runtime.context.addInitScript(installCodeRunnerButtons);
+  await runtime.context.addInitScript(installBrowserHookHeader);
   const appearanceCss = chatThemeCss(cfg.appearance);
   if (appearanceCss) await runtime.context.addInitScript(installChatTheme, appearanceCss);
 
@@ -4002,6 +4041,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   const attachPage = (page: Page) => {
     void page.evaluate(installListeners, shortcutOptions).catch(() => undefined);
     void page.evaluate(installCodeRunnerButtons).catch(() => undefined);
+    void page.evaluate(installBrowserHookHeader).catch(() => undefined);
     if (appearanceCss) void page.evaluate(installChatTheme, appearanceCss).catch(() => undefined);
     const markWhenActuallyFocused = async () => {
       const focused = await page.evaluate(() =>
@@ -4022,7 +4062,33 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         focus.onChange?.("main-frame-navigation");
       }
     });
+    // Keep the browser's title-bar hook summary synchronized with /hook/status.
+    // There is one bounded polling task per page; it stops when that page closes.
+    let hookHeaderBusy = false;
+    const refreshBrowserHookHeader = async () => {
+      if (page.isClosed() || hookHeaderBusy) return;
+      const chatId = normalizeUuid(page.url());
+      if (!chatId) return;
+      hookHeaderBusy = true;
+      try {
+        const response = await fetch(`http://${CONTROL_HOST}:${CONTROL_PORT}/hook/status?chat_id=${chatId}`);
+        if (!response.ok) return;
+        const data = await response.json();
+        if (page.isClosed() || normalizeUuid(page.url()) !== chatId) return;
+        // The shell can be replaced during navigation; re-establish the bridge
+        // before delivering status rather than silently dropping the update.
+        await page.evaluate(installBrowserHookHeader);
+        await page.evaluate(({ chatId, data }) => {
+          const update = (window as any).__chatgptCtlHookHeaderUpdate;
+          if (typeof update === "function") update(chatId, data);
+        }, { chatId, data });
+      } catch { /* watcher startup, navigation or page closure */ }
+      finally { hookHeaderBusy = false; }
+    };
+    const headerPoll = setInterval(() => { void refreshBrowserHookHeader(); }, 2000);
+    void refreshBrowserHookHeader();
     page.on("close", () => {
+      clearInterval(headerPoll);
       if (focus.page === page) {
         focus.page = undefined;
         focus.runtime = undefined;
@@ -4339,12 +4405,16 @@ function startControlServer(
         const chatId = normalizeUuid(url.searchParams.get("chat_id") || "");
         if (!chatId) return Response.json({ error: "valid chat_id required" }, { status: 400 });
         const hook = await loadChatHook(sql, chatId);
-        if (!hook) return Response.json({ chat_id: chatId, configured: false, progress: null, latest_zip: null });
+        if (!hook) return Response.json({ chat_id: chatId, configured: false, progress: hookProgressByChat.get(chatId) ?? null,
+          latest_zip: null, events: hookTraceByChat.get(chatId) ?? [],
+          stats: hookTraceStats(hookTraceByChat.get(chatId) ?? []) });
         const directory = path.resolve(resolveFromConfig(configPath, hook.folder), ".chatgpt-ctl-downloads");
         const latest = (await loadSuccessfulZips(directory))[chatId];
         return Response.json({ chat_id: chatId, configured: true, enabled: hook.enabled,
           latest_zip: latest ? { label: latest.label, saved_at: latest.savedAt } : null,
-          progress: hookProgressByChat.get(chatId) ?? null });
+          progress: hookProgressByChat.get(chatId) ?? null,
+          events: hookTraceByChat.get(chatId) ?? [],
+          stats: hookTraceStats(hookTraceByChat.get(chatId) ?? []) });
       }
       if (request.method === "GET" && url.pathname === "/status") {
         let active: { runtime: BrowserRuntime; page: Page } | undefined;
@@ -5556,6 +5626,7 @@ async function watch(cfg: Config, configPath: string) {
             // the attachment's DOM position alone.
             if (hookWasInitialized && newAssistantMessages.size) {
               const latest = latestAssistantFromMessages(chat.messages);
+              recordHookTrace(chat.id, "message complete", `assistant ${latest?.id ?? "unknown"}`);
               const updated = rememberCompletedAssistantZipMessages(
                 pendingHookMessages.get(chat.id), newAssistantMessages, latest?.id ?? null
               );
@@ -5705,6 +5776,7 @@ async function watch(cfg: Config, configPath: string) {
                     if (!archive) throw new Error(`automatic ZIP not downloadable yet: ${newest.label}`);
                     assertHookActive(execution.controller.signal);
                     downloaded = true;
+                    recordHookTrace(chat.id, "ZIP downloaded", path.basename(archive));
                     pendingZipDownloads.delete(hookKey);
                     // Mark after verification, before running the hook. Build
                     // failures should not cause the same source to be reapplied.

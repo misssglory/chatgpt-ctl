@@ -281,6 +281,9 @@ struct Model {
     code: Vec<CodeItem>,
     title: String,
     hook_status: String,
+    hook_events: Vec<String>,
+    hook_expanded: bool,
+    hook_scroll: usize,
 }
 impl Model {
     fn selected(&self) -> Option<Uuid> {
@@ -441,13 +444,24 @@ fn elapsed_since(iso: &str) -> Option<String> {
     DateTime::parse_from_rfc3339(iso).ok()
         .map(|at| concise_duration(Utc::now().signed_duration_since(at.with_timezone(&Utc)).num_seconds()))
 }
-fn fetch_hook_status(chat_id: Uuid) -> String {
+fn fetch_hook_detail(chat_id: Uuid) -> (String, Vec<String>) {
     let response = match watcher_request("GET", &format!("/hook/status?chat_id={chat_id}"), None) {
         Ok(response) => response,
-        Err(_) => return "hook: watcher offline".into(),
+        Err(_) => return ("hook: watcher offline".into(), Vec::new()),
     };
-    let Ok(data) = serde_json::from_str::<serde_json::Value>(&response) else { return "hook: unavailable".into() };
-    if data.get("configured").and_then(|v| v.as_bool()) != Some(true) { return "hook: not configured".into(); }
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(&response) else { return ("hook: unavailable".into(),Vec::new()); };
+    let events = data.get("events").and_then(|e|e.as_array()).map(|events| events.iter().map(|event| {
+        let at=event.get("at").and_then(|v|v.as_str()).unwrap_or("?");
+        let time=at.get(11..19).unwrap_or(at);
+        let label=event.get("label").and_then(|v|v.as_str()).unwrap_or("event");
+        let detail=event.get("detail").and_then(|v|v.as_str()).unwrap_or("");
+        let elapsed=event.get("elapsed_ms").and_then(|v|v.as_u64())
+            .map(|ms|format!(" ({:.1}s)",ms as f64/1000.0)).unwrap_or_default();
+        format!("{time} {label}{elapsed}: {detail}")
+    }).collect::<Vec<_>>()).unwrap_or_default();
+    if data.get("configured").and_then(|v| v.as_bool()) != Some(true) {
+        return ("hook: not configured".into(),events);
+    }
     let zip = data.get("latest_zip");
     let label = zip.and_then(|v| v.get("label")).and_then(|v| v.as_str()).unwrap_or("none");
     let age = zip.and_then(|v| v.get("saved_at")).and_then(|v| v.as_str()).and_then(elapsed_since);
@@ -469,14 +483,35 @@ fn fetch_hook_status(chat_id: Uuid) -> String {
             result.push_str(&format!(" | {} {} ({} ago)", state.to_uppercase(),total,ended));
         }
     }
-    result
+    if let Some(last) = data.get("events").and_then(|v|v.as_array()).and_then(|v|v.last()) {
+        let label=last.get("label").and_then(|v|v.as_str()).unwrap_or("");
+        if !label.is_empty() && data.get("progress").is_none_or(|p|p.is_null()) {
+            result.push_str(&format!(" | {label}"));
+        }
+    }
+    (result,events)
+}
+fn fetch_hook_status(chat_id: Uuid) -> String { fetch_hook_detail(chat_id).0 }
+fn hook_log_text(m: &Model, height: usize) -> String {
+    let content=m.hook_events.join("\n");
+    let lines=if content.is_empty() {0} else {content.lines().count()};
+    let words=content.split_whitespace().count();
+    let displayed=content.lines().rev().skip(m.hook_scroll).take(height.max(1))
+        .collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    let elapsed=m.hook_status.split(" | ").find(|piece|piece.contains("RUNNING") || piece.contains("COMPLETED")
+        || piece.contains("FAILED") || piece.contains("ABORTED")).unwrap_or("idle");
+    format!("Hook logs · {lines} L {words} W · {elapsed} · [ older / ] newer\n{}",
+        if displayed.is_empty() {"No hook events yet"} else {&displayed})
 }
 
 fn draw_viewer(frame: &mut ratatui::Frame, m: &Model) {
     let parts=Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(2),Constraint::Min(3),Constraint::Length(2)]).split(frame.area());
+        .constraints(if m.hook_expanded {
+            vec![Constraint::Length(3),Constraint::Min(3),Constraint::Length(10),Constraint::Length(2)]
+        } else {vec![Constraint::Length(3),Constraint::Min(3),Constraint::Length(2)]}).split(frame.area());
     let title=if m.tab==Tab::Questions {"Question & answer"} else {"Code block"};
-    frame.render_widget(Paragraph::new(format!(" {} · {}\n {}",m.title,title,m.hook_status)).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),parts[0]);
+    frame.render_widget(Paragraph::new(format!(" {} · {}\n {}\n [h] hook logs {}",m.title,title,m.hook_status,if m.hook_expanded {"▼"} else {"▶"}))
+        .style(Style::default().fg(Color::Cyan)),parts[0]);
     let content=viewer_lines(m);
     let content_width = parts[1].width.saturating_sub(2) as usize;
     let content_height = parts[1].height.saturating_sub(2) as usize;
@@ -486,16 +521,22 @@ fn draw_viewer(frame: &mut ratatui::Frame, m: &Model) {
     if m.word_wrap { paragraph = paragraph.wrap(Wrap { trim: false }); }
     frame.render_widget(paragraph.scroll((scroll.min(u16::MAX as usize) as u16,0)),parts[1]);
     let actions = if m.tab == Tab::Code { "c copy   e editor   " } else { "" };
-    frame.render_widget(Paragraph::new(format!("↑↓/jk scroll   PgUp/PgDn page   Home/End   {actions}w wrap:{}   Esc/Enter back   b browser jump   {}",if m.word_wrap {"ON"} else {"OFF"},m.status))
-        .style(Style::default().fg(Color::Gray)),parts[2]);
+    if m.hook_expanded {
+        frame.render_widget(Paragraph::new(hook_log_text(m,parts[2].height.saturating_sub(3) as usize)).block(Block::default().borders(Borders::ALL).title("Hook timeline · newest events at bottom"))
+            .wrap(Wrap{trim:false}).style(Style::default().fg(Color::Gray)),parts[2]);
+    }
+    frame.render_widget(Paragraph::new(format!("↑↓/jk scroll   PgUp/PgDn page   h hook logs   {actions}w wrap:{}   Esc/Enter back   b browser jump   {}",if m.word_wrap {"ON"} else {"OFF"},m.status))
+        .style(Style::default().fg(Color::Gray)),parts[parts.len()-1]);
 }
 
 fn draw(frame: &mut ratatui::Frame, m: &Model) {
     if m.viewer {draw_viewer(frame,m);return;}
     let parts = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(2),Constraint::Length(3),Constraint::Min(3),Constraint::Length(2)])
+        .constraints(if m.hook_expanded {
+            vec![Constraint::Length(3),Constraint::Length(3),Constraint::Min(3),Constraint::Length(10),Constraint::Length(2)]
+        } else {vec![Constraint::Length(3),Constraint::Length(3),Constraint::Min(3),Constraint::Length(2)]})
         .split(frame.area());
-    let tab_title = format!(" {}   [1] Questions ({})   [2] Code blocks ({})\n {}", m.title, m.questions.len(), m.code.len(),m.hook_status);
+    let tab_title = format!(" {}   [1] Questions ({})   [2] Code blocks ({})\n {}\n [h] hook logs {}", m.title, m.questions.len(), m.code.len(),m.hook_status,if m.hook_expanded {"▼"} else {"▶"});
     frame.render_widget(Paragraph::new(tab_title).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),parts[0]);
     let prompt = if m.searching { "Search (type, Esc to stop): " } else { "Filter (/ to edit): " };
     let visible_width=parts[1].width.saturating_sub(2) as usize;
@@ -547,8 +588,12 @@ fn draw(frame: &mut ratatui::Frame, m: &Model) {
         .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
         .highlight_symbol("▶ ");
     frame.render_stateful_widget(list,parts[2],&mut list_state);
-    frame.render_widget(Paragraph::new(format!("↑↓/jk select   Enter view in TUI   b browser jump   Tab switch   / filter   Esc clear   q quit   {}",m.status))
-        .wrap(Wrap{trim:true}).style(Style::default().fg(Color::Gray)),parts[3]);
+    if m.hook_expanded {
+        frame.render_widget(Paragraph::new(hook_log_text(m,parts[3].height.saturating_sub(3) as usize)).block(Block::default().borders(Borders::ALL).title("Hook timeline · newest events at bottom"))
+            .wrap(Wrap{trim:false}).style(Style::default().fg(Color::Gray)),parts[3]);
+    }
+    frame.render_widget(Paragraph::new(format!("↑↓/jk select   Enter view   h hook logs   b browser jump   Tab switch   / filter   Esc clear   q quit   {}",m.status))
+        .wrap(Wrap{trim:true}).style(Style::default().fg(Color::Gray)),parts[parts.len()-1]);
 }
 
 /// Copy the unmodified code block (no line numbers or ANSI colors). This
@@ -636,7 +681,9 @@ pub(crate) async fn run(client: &Client, chat_id: Uuid, title: String) -> Result
     if questions.is_empty() && code.is_empty() { anyhow::bail!("no persisted messages for chat {chat_id}"); }
     let mut m=Model { tab:Tab::Questions,query:String::new(),searching:false,cursor:0,
         search_history:Vec::new(),history_index:None,history_draft:String::new(),viewer:false,viewer_scroll:0,word_wrap:true,viewer_page_height:20,
-        index:0,status:String::new(),questions,code,title,hook_status:fetch_hook_status(chat_id) };
+        index:0,status:String::new(),questions,code,title,hook_status:fetch_hook_status(chat_id),
+        hook_events:Vec::new(),hook_expanded:false,hook_scroll:0 };
+    (m.hook_status,m.hook_events)=fetch_hook_detail(chat_id);
     crossterm::terminal::enable_raw_mode()?;
     let mut stdout=io::stdout();
     crossterm::execute!(stdout,crossterm::terminal::EnterAlternateScreen,crossterm::event::EnableMouseCapture)?;
@@ -645,7 +692,7 @@ pub(crate) async fn run(client: &Client, chat_id: Uuid, title: String) -> Result
         let mut last_hook_refresh = std::time::Instant::now();
         loop {
             if last_hook_refresh.elapsed() >= Duration::from_secs(2) {
-                m.hook_status = fetch_hook_status(chat_id);
+                (m.hook_status,m.hook_events)=fetch_hook_detail(chat_id);
                 last_hook_refresh = std::time::Instant::now();
             }
             terminal.draw(|frame|draw(frame,&m))?;
@@ -668,6 +715,18 @@ pub(crate) async fn run(client: &Client, chat_id: Uuid, title: String) -> Result
                     KeyCode::Char(c) => m.insert_query(c),
                     _ => {}
                 }
+                continue;
+            }
+            if key.code==KeyCode::Char('h') {
+                m.hook_expanded=!m.hook_expanded;
+                continue;
+            }
+            if m.hook_expanded && key.code==KeyCode::Char('[') {
+                m.hook_scroll=m.hook_scroll.saturating_add(5);
+                continue;
+            }
+            if m.hook_expanded && key.code==KeyCode::Char(']') {
+                m.hook_scroll=m.hook_scroll.saturating_sub(5);
                 continue;
             }
             if m.viewer {
@@ -761,7 +820,7 @@ mod tests {
     #[test] fn search_history_and_unicode_cursor() {
         let mut m=Model {tab:Tab::Questions,query:String::new(),searching:true,cursor:0,
             search_history:Vec::new(),history_index:None,history_draft:String::new(),viewer:false,viewer_scroll:0,word_wrap:true,viewer_page_height:20,
-            index:0,status:String::new(),questions:Vec::new(),code:Vec::new(),title:String::new(),hook_status:String::new()};
+            index:0,status:String::new(),questions:Vec::new(),code:Vec::new(),title:String::new(),hook_status:String::new(),hook_events:Vec::new(),hook_expanded:false,hook_scroll:0};
         m.insert_query('Ж');m.insert_query('x');m.cursor=1;m.insert_query('и');
         assert_eq!(m.query,"Жиx");m.erase_before_cursor();assert_eq!(m.query,"Жx");
         m.submit_search();m.set_query("second".into());m.submit_search();

@@ -1,3 +1,16 @@
+## v0.1.90 — Browser title-bar hook status and expandable lifecycle logs
+
+- Display latest downloaded ZIP, ZIP age, running/completed/failed status, total elapsed time, current hook stage and stage elapsed **beside the conversation title in the controlled ChatGPT browser**.
+- Click the status chip in the browser header to expand a scrollable hook-event log with line count (L), word count (W), and elapsed time. The log shows message completion, ZIP retrieval, hook stages and captured stage output supplied by `/hook/status`.
+- Refresh server state every two seconds; elapsed timers refresh locally every second. Header survives ChatGPT toolbar re-renders and conversation navigation without leaking another chat's status.
+- Preserve all v0.1.88 `ctl watch` title-header and expandable hook-log behavior unchanged.
+
+## v0.1.90 — Hook timeline in `ctl watch`
+
+`chatgpt-ctl watch` reserves a visible three-line title/header area for the chat name, the last verified ZIP (and age), hook state, total elapsed time, current stage and stage elapsed time. The header refreshes every two seconds from `/hook/status?chat_id=UUID`. Press `h` in the list or message viewer to expand the hook log panel; its title displays **L** (lines), **W** (words) and live hook elapsed time. Press `[` to scroll backward through older log lines and `]` to move toward the latest; it follows the newest lines by default.
+
+The watcher now exposes bounded per-chat event traces through `/hook/status`: assistant message completion, ZIP downloaded, hook started, extraction and stage transitions, command result/output, and final completion/failure. Stage timestamps supply actual elapsed durations. Latest successful ZIP metadata still comes from the existing download cursor file. The event trace and running timers are in memory and reset on watcher restart; the last successful ZIP remains available after restart. Command output is displayed after each command exits (not streamed while the hook command is running). No database migration is needed. The CLI must be rebuilt for the TUI changes.
+
 ## v0.1.87 — selectable stdout/stderr share buttons
 
 - Replace the `include` checkboxes in Bash/SQL stream panels with accessible share-icon toggles. Selected streams display a green icon, border and background; deselected streams are gray. Click or keyboard-activate to toggle each stream independently.
