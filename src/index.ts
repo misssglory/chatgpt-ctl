@@ -245,6 +245,37 @@ async function isNixOS(): Promise<boolean> {
   }
 }
 
+type HookProgress = {
+  status: "running" | "completed" | "failed" | "aborted";
+  started_at: string;
+  completed_at?: string;
+  stage: string;
+  stage_started_at: string;
+  zip?: string;
+  error?: string;
+};
+// Live state is intentionally in-memory; successful ZIP provenance remains on disk.
+const hookProgressByChat = new Map<string, HookProgress>();
+function startHookProgress(chatId: string): void {
+  const now = new Date().toISOString();
+  hookProgressByChat.set(chatId, { status: "running", started_at: now,
+    stage: "download", stage_started_at: now });
+}
+function setHookStage(chatId: string, stage: string, zip?: string): void {
+  const progress = hookProgressByChat.get(chatId);
+  if (!progress || progress.status !== "running") return;
+  progress.stage = stage;
+  progress.stage_started_at = new Date().toISOString();
+  if (zip) progress.zip = zip;
+}
+function finishHookProgress(chatId: string, status: "completed" | "failed" | "aborted", error?: unknown): void {
+  const progress = hookProgressByChat.get(chatId);
+  if (!progress || progress.status !== "running") return;
+  progress.status = status;
+  progress.completed_at = new Date().toISOString();
+  if (error !== undefined) progress.error = String(error).slice(0, 500);
+}
+
 type RunningHook = {
   controller: AbortController;
   finished: Promise<void>;
@@ -3235,6 +3266,7 @@ async function runHookForZip(
     .filter(Boolean);
   const stagedFiles = [...new Set(stagedPaths.filter((entry) => !entry.endsWith("/") && entry !== "."))];
   const extractStarted = performance.now();
+  setHookStage(chatId, "extract", path.basename(archive));
   log.info(`[hook] extract START chat=${chatId} archive=${path.basename(archive)} destination=${projectDir} child_folder=${hook.child_folder || "."} zip_entries=${entries.length} flattened_root=${flattenRoot ? singleRoot : "none"}`);
   const staging = await mkdtemp(path.join(projectDir, ".chatgpt-ctl-hook-unzip-"));
   try {
@@ -3328,6 +3360,7 @@ async function runHookForZip(
     const stage = stages[index]!;
     const label = `${index + 1}/${stages.length} ${stage.type}`;
     const started = performance.now();
+    setHookStage(chatId, label);
     log.info(`[hook] stage START chat=${chatId} stage=${label} cwd=${stage.type === "custom" || stage.type === "build" ? buildDir : projectDir}`);
     if (stage.type === "build" || stage.type === "custom") {
       const shellCommand = stage.type === "build"
@@ -4102,6 +4135,17 @@ function startControlServer(
     async fetch(request) {
       const url = new URL(request.url);
       const opened = openConversationPages(runtimes);
+      if (request.method === "GET" && url.pathname === "/hook/status") {
+        const chatId = normalizeUuid(url.searchParams.get("chat_id") || "");
+        if (!chatId) return Response.json({ error: "valid chat_id required" }, { status: 400 });
+        const hook = await loadChatHook(sql, chatId);
+        if (!hook) return Response.json({ chat_id: chatId, configured: false, progress: null, latest_zip: null });
+        const directory = path.resolve(resolveFromConfig(configPath, hook.folder), ".chatgpt-ctl-downloads");
+        const latest = (await loadSuccessfulZips(directory))[chatId];
+        return Response.json({ chat_id: chatId, configured: true, enabled: hook.enabled,
+          latest_zip: latest ? { label: latest.label, saved_at: latest.savedAt } : null,
+          progress: hookProgressByChat.get(chatId) ?? null });
+      }
       if (request.method === "GET" && url.pathname === "/status") {
         let active: { runtime: BrowserRuntime; page: Page } | undefined;
         try { active = getVirtualFocus(focus, runtimes); } catch { /* no live page */ }
@@ -4641,8 +4685,15 @@ function startControlServer(
           const execution = createHookExecution(chatId);
           sendGate.runningHooks.set(chatId, execution);
           sendGate.activeHooks.add(chatId);
+          startHookProgress(chatId);
           let archive: string;
-          try { archive = await runHookWithLastZip(page, chatId, hook, cfg, configPath, execution.controller.signal); }
+          try {
+            archive = await runHookWithLastZip(page, chatId, hook, cfg, configPath, execution.controller.signal);
+            finishHookProgress(chatId, "completed");
+          } catch (error) {
+            finishHookProgress(chatId, execution.controller.signal.aborted ? "aborted" : "failed", error);
+            throw error;
+          }
           finally {
             if (sendGate.runningHooks.get(chatId) === execution) {
               sendGate.runningHooks.delete(chatId);
@@ -5444,6 +5495,7 @@ async function watch(cfg: Config, configPath: string) {
                   const execution = createHookExecution(chat.id);
                   runningHooks.set(chat.id, execution);
                   activeHookChats.add(chat.id);
+                  startHookProgress(chat.id);
                   let downloaded = false;
                   try {
                     log.info(`[hook] auto ZIP attempt chat=${chat.id} attempt=${(retry?.attempts ?? 0) + 1} label='${newest.label}' cursor='${savedCursor?.label ?? "none"}'`);
@@ -5469,7 +5521,9 @@ async function watch(cfg: Config, configPath: string) {
                       return;
                     }
                     await runHookForZip(page, chat.id, hook, archive, configPath, execution.controller.signal);
+                    finishHookProgress(chat.id, "completed");
                   } catch (hookError) {
+                    finishHookProgress(chat.id, execution.controller.signal.aborted ? "aborted" : "failed", hookError);
                     if (execution.controller.signal.aborted) {
                       // Cancellation is not a transient download failure. Reset
                       // retry eligibility so explicit hook run can start fresh.

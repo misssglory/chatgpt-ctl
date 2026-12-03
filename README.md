@@ -1,4 +1,8 @@
-## v0.1.82 — code-block execution status and language colors
+## v0.1.83 — live hook status beside `ctl watch` title
+
+`chatgpt-ctl watch` shows the most recently verified ZIP, time since download, and current hook runtime/stage runtime in both list and message-view headers. The header refreshes every two seconds from the watcher `/hook/status?chat_id=UUID` endpoint. After completion, the header shows completed/failed/aborted and total elapsed duration. The watcher maintains live stage status in memory and loads successful ZIP provenance from the existing per-project `.chatgpt-ctl-downloads/last-successful-zips.json`; no database migration is needed. A watcher restart clears live stage history while keeping successful ZIP history.
+
+## v0.1.83 — code-block execution status and language colors
 
 - Bash code-block language headers are green (`#56d48b`); SQL headers are purple (`#b78cff`).
 - Replace verbose Run Bash / Run SQL buttons with compact play `▶` controls and a spinning indicator during execution.

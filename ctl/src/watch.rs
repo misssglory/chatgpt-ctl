@@ -280,6 +280,7 @@ struct Model {
     questions: Vec<Turn>,
     code: Vec<CodeItem>,
     title: String,
+    hook_status: String,
 }
 impl Model {
     fn selected(&self) -> Option<Uuid> {
@@ -429,11 +430,53 @@ fn viewer_visual_rows(lines: &[Line<'_>], width: usize, wrap: bool) -> usize {
     }).sum()
 }
 
+fn concise_duration(seconds: i64) -> String {
+    let secs = seconds.max(0);
+    if secs >= 86_400 { format!("{}d{}h", secs / 86_400, secs % 86_400 / 3600) }
+    else if secs >= 3600 { format!("{}h{}m", secs / 3600, secs % 3600 / 60) }
+    else if secs >= 60 { format!("{}m{}s", secs / 60, secs % 60) }
+    else { format!("{}s", secs) }
+}
+fn elapsed_since(iso: &str) -> Option<String> {
+    DateTime::parse_from_rfc3339(iso).ok()
+        .map(|at| concise_duration(Utc::now().signed_duration_since(at.with_timezone(&Utc)).num_seconds()))
+}
+fn fetch_hook_status(chat_id: Uuid) -> String {
+    let response = match watcher_request("GET", &format!("/hook/status?chat_id={chat_id}"), None) {
+        Ok(response) => response,
+        Err(_) => return "hook: watcher offline".into(),
+    };
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(&response) else { return "hook: unavailable".into() };
+    if data.get("configured").and_then(|v| v.as_bool()) != Some(true) { return "hook: not configured".into(); }
+    let zip = data.get("latest_zip");
+    let label = zip.and_then(|v| v.get("label")).and_then(|v| v.as_str()).unwrap_or("none");
+    let age = zip.and_then(|v| v.get("saved_at")).and_then(|v| v.as_str()).and_then(elapsed_since);
+    let mut result = format!("ZIP: {label} ({})", age.map(|v|format!("{v} ago")).unwrap_or_else(|| "never".into()));
+    if let Some(progress) = data.get("progress").filter(|p| !p.is_null()) {
+        let state = progress.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let start = progress.get("started_at").and_then(|v| v.as_str()).and_then(elapsed_since).unwrap_or_else(||"?".into());
+        let stage = progress.get("stage").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let stage_time = progress.get("stage_started_at").and_then(|v| v.as_str()).and_then(elapsed_since).unwrap_or_else(||"?".into());
+        if state == "running" {
+            result.push_str(&format!(" | RUNNING {start} | {stage} {stage_time}"));
+        } else {
+            let ended = progress.get("completed_at").and_then(|v| v.as_str()).and_then(elapsed_since).unwrap_or_else(||"?".into());
+            // Total duration is computed from stored start and finish, not from refresh time.
+            let total = progress.get("started_at").and_then(|v|v.as_str()).and_then(|from|
+                progress.get("completed_at").and_then(|v|v.as_str()).and_then(|to|
+                    DateTime::parse_from_rfc3339(from).ok().zip(DateTime::parse_from_rfc3339(to).ok())
+                )).map(|(from,to)|concise_duration(to.signed_duration_since(from).num_seconds())).unwrap_or_default();
+            result.push_str(&format!(" | {} {} ({} ago)", state.to_uppercase(),total,ended));
+        }
+    }
+    result
+}
+
 fn draw_viewer(frame: &mut ratatui::Frame, m: &Model) {
     let parts=Layout::default().direction(Direction::Vertical)
         .constraints([Constraint::Length(2),Constraint::Min(3),Constraint::Length(2)]).split(frame.area());
     let title=if m.tab==Tab::Questions {"Question & answer"} else {"Code block"};
-    frame.render_widget(Paragraph::new(format!(" {} · {}",m.title,title)).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),parts[0]);
+    frame.render_widget(Paragraph::new(format!(" {} · {}\n {}",m.title,title,m.hook_status)).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),parts[0]);
     let content=viewer_lines(m);
     let content_width = parts[1].width.saturating_sub(2) as usize;
     let content_height = parts[1].height.saturating_sub(2) as usize;
@@ -452,7 +495,7 @@ fn draw(frame: &mut ratatui::Frame, m: &Model) {
     let parts = Layout::default().direction(Direction::Vertical)
         .constraints([Constraint::Length(2),Constraint::Length(3),Constraint::Min(3),Constraint::Length(2)])
         .split(frame.area());
-    let tab_title = format!(" {}   [1] Questions ({})   [2] Code blocks ({}) ", m.title, m.questions.len(), m.code.len());
+    let tab_title = format!(" {}   [1] Questions ({})   [2] Code blocks ({})\n {}", m.title, m.questions.len(), m.code.len(),m.hook_status);
     frame.render_widget(Paragraph::new(tab_title).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),parts[0]);
     let prompt = if m.searching { "Search (type, Esc to stop): " } else { "Filter (/ to edit): " };
     let visible_width=parts[1].width.saturating_sub(2) as usize;
@@ -593,13 +636,18 @@ pub(crate) async fn run(client: &Client, chat_id: Uuid, title: String) -> Result
     if questions.is_empty() && code.is_empty() { anyhow::bail!("no persisted messages for chat {chat_id}"); }
     let mut m=Model { tab:Tab::Questions,query:String::new(),searching:false,cursor:0,
         search_history:Vec::new(),history_index:None,history_draft:String::new(),viewer:false,viewer_scroll:0,word_wrap:true,viewer_page_height:20,
-        index:0,status:String::new(),questions,code,title };
+        index:0,status:String::new(),questions,code,title,hook_status:fetch_hook_status(chat_id) };
     crossterm::terminal::enable_raw_mode()?;
     let mut stdout=io::stdout();
     crossterm::execute!(stdout,crossterm::terminal::EnterAlternateScreen,crossterm::event::EnableMouseCapture)?;
     let mut terminal=Terminal::new(CrosstermBackend::new(stdout))?;
     let result=(|| -> Result<()> {
+        let mut last_hook_refresh = std::time::Instant::now();
         loop {
+            if last_hook_refresh.elapsed() >= Duration::from_secs(2) {
+                m.hook_status = fetch_hook_status(chat_id);
+                last_hook_refresh = std::time::Instant::now();
+            }
             terminal.draw(|frame|draw(frame,&m))?;
             if !event::poll(Duration::from_millis(300))? {continue;}
             let Event::Key(key)=event::read()? else {continue};
@@ -713,7 +761,7 @@ mod tests {
     #[test] fn search_history_and_unicode_cursor() {
         let mut m=Model {tab:Tab::Questions,query:String::new(),searching:true,cursor:0,
             search_history:Vec::new(),history_index:None,history_draft:String::new(),viewer:false,viewer_scroll:0,word_wrap:true,viewer_page_height:20,
-            index:0,status:String::new(),questions:Vec::new(),code:Vec::new(),title:String::new()};
+            index:0,status:String::new(),questions:Vec::new(),code:Vec::new(),title:String::new(),hook_status:String::new()};
         m.insert_query('Ж');m.insert_query('x');m.cursor=1;m.insert_query('и');
         assert_eq!(m.query,"Жиx");m.erase_before_cursor();assert_eq!(m.query,"Жx");
         m.submit_search();m.set_query("second".into());m.submit_search();
