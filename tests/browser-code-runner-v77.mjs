@@ -21,7 +21,9 @@ test('run uses wcc -t language -o, hook cwd and per-stage nix override', () => {
   assert.match(backend, /"wcc", "-t", request\.language, "-o"/);
   assert.match(backend, /hook\.child_folder \|\| "\."/);
   assert.match(backend, /buildStage\?\.nix_flake \?\? hook\.nix_flake/);
-  assert.match(backend, /commandOutput\(args, cwd, request\.code, undefined, abort\.signal\)/);
+  assert.match(backend, /Bun\.spawn\(isolated \? \["setsid", \.\.\.args\] : args/);
+  assert.match(backend, /const stdout = drain\(proc\.stdout, "stdout"\)/);
+  assert.match(backend, /const stderr = drain\(proc\.stderr, "stderr"\)/);
   assert.match(backend, /await runtime\.context\.addInitScript\(installCodeRunnerButtons\)/);
   assert.match(backend, /page\.evaluate\(installCodeRunnerButtons\)/);
 });

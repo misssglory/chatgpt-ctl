@@ -1,3 +1,11 @@
+## v0.1.84 — live Bash/SQL streaming output
+
+- Bash and SQL code-block run buttons now invoke `wcc -t bash|sql -o --stream`, preserving the existing chat-hook cwd and Nix flake execution environment.
+- stdout and stderr stream independently to an automatically opened, collapsible **Live output** panel below the originating code block. Each has a separate scrollable pane and safe ANSI SGR coloring (basic, 256-color, truecolor) without inserting terminal output as HTML.
+- The status/play-spinner and 120-second timeout remain. Results are still appended exactly once to the existing draft after completion, preserving typed text. Browser streaming uses the Playwright binding associated with the originating page and a unique run ID; it does not automatically send the draft.
+- ANSI styling is best-effort: tools must actually emit ANSI SGR codes despite piping; `FORCE_COLOR=1` and `CLICOLOR_FORCE=1` are supplied to request colored output. Terminal cursor movement and full-screen TUI protocols are not emulated.
+- The browser retains at most 160,000 characters per stream for live display and final capture (with truncation notices). The process keeps draining streams even after these limits.
+
 ## v0.1.83 — live hook status beside `ctl watch` title
 
 `chatgpt-ctl watch` shows the most recently verified ZIP, time since download, and current hook runtime/stage runtime in both list and message-view headers. The header refreshes every two seconds from the watcher `/hook/status?chat_id=UUID` endpoint. After completion, the header shows completed/failed/aborted and total elapsed duration. The watcher maintains live stage status in memory and loads successful ZIP provenance from the existing per-project `.chatgpt-ctl-downloads/last-successful-zips.json`; no database migration is needed. A watcher restart clears live stage history while keeping successful ZIP history.

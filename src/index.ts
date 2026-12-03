@@ -3720,13 +3720,14 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   // UI execution is explicitly triggered by clicking a Run button. Never
   // execute assistant-supplied code merely because it was rendered or scraped.
   await runtime.context.exposeBinding("__chatgptCtlRunCodeBlock", async (source, request: {
-    language: "bash" | "sql"; code: string; pageUrl: string;
+    language: "bash" | "sql"; code: string; pageUrl: string; runId: string;
   }) => {
     const page = source.page;
     const chatId = normalizeUuid(page.url());
     if (!chatId || page.isClosed() || !page.url().startsWith("https://chatgpt.com/") ||
         request.pageUrl !== page.url()) throw new Error("Code execution requires an active ChatGPT conversation");
     if (request.language !== "bash" && request.language !== "sql") throw new Error("Unsupported code language");
+    if (!/^[a-zA-Z0-9_-]{1,100}$/.test(request.runId)) throw new Error("Invalid code-run identifier");
     if (typeof request.code !== "string" || !request.code.trim() || request.code.length > 200_000)
       throw new Error("Empty or excessively large code block");
     const hook = await loadChatHook(sql, chatId);
@@ -3738,25 +3739,71 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if (!(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error(`Hook working directory not found: ${cwd}`);
     const buildStage = hook.stages.find(stage => stage.type === "build");
     const useNixFlake = buildStage?.nix_flake ?? hook.nix_flake;
-    const command = ["wcc", "-t", request.language, "-o"];
+    const command = ["wcc", "-t", request.language, "-o", "--stream"];
     const args = useNixFlake ? ["nix", "develop", cwd, "-c", ...command] : command;
     log.info(`[code-runner] START chat=${chatId} lang=${request.language} cwd=${cwd} nix_flake=${useNixFlake} bytes=${Buffer.byteLength(request.code)}`);
-    // Give long-running SQL/shell code a bounded lifetime, including children.
     const abort = new AbortController();
     const timeout = setTimeout(() => abort.abort(), 120_000);
-    let result: Awaited<ReturnType<typeof commandOutput>>;
-    try {
-      result = await commandOutput(args, cwd, request.code, undefined, abort.signal);
-    } catch (error) {
-      if (abort.signal.aborted) throw new Error("Code execution timed out after 120 seconds");
-      throw error;
-    } finally { clearTimeout(timeout); }
-    const output = [result.stdout, result.stderr].filter(Boolean).join("\n");
-    log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${result.code} output_bytes=${Buffer.byteLength(output)}`);
-    return {
-      exit_code: result.code, cwd, nix_flake: useNixFlake,
-      output: output.length > 160_000 ? output.slice(0, 160_000) + "\n[output truncated at 160000 chars]" : output,
+    const isolated = process.platform === "linux";
+    const proc = Bun.spawn(isolated ? ["setsid", ...args] : args, {
+      cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, FORCE_COLOR: "1", CLICOLOR_FORCE: "1" },
+    });
+    const stop = () => stopHookProcess(proc);
+    abort.signal.addEventListener("abort", stop, { once: true });
+    // Deliver chunks to the exact browser block that initiated execution.
+    // An ordinary terminal may suppress colors when pipes are used; FORCE_COLOR
+    // requests color, while the browser renderer interprets emitted SGR codes.
+    const emit = async (stream: "stdout" | "stderr", chunk: string) => {
+      if (page.isClosed() || page.url() !== request.pageUrl) return;
+      await page.evaluate(({ id, stream, chunk }) => {
+        const callback = (window as any).__chatgptCtlCodeRunnerChunk;
+        if (typeof callback === "function") callback(id, stream, chunk);
+      }, { id: request.runId, stream, chunk }).catch(() => undefined);
     };
+    const maxCapture = 160_000;
+    const drain = async (reader: ReadableStream<Uint8Array> | null, stream: "stdout" | "stderr") => {
+      if (!reader) return "";
+      const decoder = new TextDecoder();
+      let captured = "";
+      let length = 0;
+      let truncated = false;
+      const record = async (text: string) => {
+        if (!text) return;
+        const remaining = Math.max(0, maxCapture - length);
+        const part = text.slice(0, remaining);
+        if (part) { captured += part; length += part.length; await emit(stream, part); }
+        if (part.length < text.length && !truncated) {
+          truncated = true;
+          const notice = `\n[${stream} truncated at ${maxCapture} chars]\n`;
+          captured += notice;
+          await emit(stream, notice);
+        }
+      };
+      for await (const bytes of reader) await record(decoder.decode(bytes, { stream: true }));
+      await record(decoder.decode());
+      return captured;
+    };
+    try {
+      // Begin reading both pipes before awaiting stdin to prevent deadlocks.
+      const stdout = drain(proc.stdout, "stdout");
+      const stderr = drain(proc.stderr, "stderr");
+      const write = (async () => {
+        if (!proc.stdin) throw new Error("Code runner stdin unavailable");
+        await proc.stdin.write(request.code);
+        proc.stdin.end();
+      })();
+      const [out, err] = await Promise.all([stdout, stderr, write]).then(values => [values[0], values[1]]);
+      const code = await proc.exited;
+      if (abort.signal.aborted) throw new Error("Code execution timed out after 120 seconds");
+      const output = [out, err].filter(Boolean).join("\n");
+      log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${code} output_bytes=${Buffer.byteLength(output)}`);
+      return { exit_code: code, cwd, nix_flake: useNixFlake, output };
+    } finally {
+      clearTimeout(timeout);
+      abort.signal.removeEventListener("abort", stop);
+      if (abort.signal.aborted) stop();
+    }
   });
   await runtime.context.addInitScript(installCodeRunnerButtons);
   const appearanceCss = chatThemeCss(cfg.appearance);
