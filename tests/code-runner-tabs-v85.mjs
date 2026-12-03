@@ -21,7 +21,7 @@ test('ctl send shares flush bridge and backend isolates attachments from client 
   assert.match(backend, /await page.evaluate\(async \(\) => \{/);
   assert.match(backend, /__chatgptCtlPrepareCodeOutputs/);
   assert.match(backend, /completedCodeRuns.get\(selection.runId\)/);
-  assert.match(backend, /run.page !== page \|\| run.chatId !== chatId/);
+  assert.match(backend, /run.chatId !== chatId/);
   assert.match(backend, /record.bytes <= 12_000/);
   assert.match(backend, /attachments.push\(record.path\)/);
   assert.match(backend, /await input.setInputFiles\(attachments\)/);

@@ -3727,10 +3727,78 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   });
 
   type CodeStreamRecord = { path: string; bytes: number; captured: number; truncated: boolean };
-  const completedCodeRuns = new Map<string, {
-    page: Page; chatId: string; language: "bash" | "sql"; cwd: string;
-    exitCode: number; stdout: CodeStreamRecord; stderr: CodeStreamRecord;
-  }>();
+  type SavedCodeRun = {
+    runId: string; chatId: string; language: "bash" | "sql"; cwd: string;
+    code: string; exitCode: number; stdout: CodeStreamRecord; stderr: CodeStreamRecord;
+    includeStdout: boolean; includeStderr: boolean; finishedAt: string;
+    state: "pending" | "prepared";
+  };
+  // Spool location is tied to this watcher configuration, not /tmp or a
+  // transient browser tab. One metadata file per run avoids lost updates across
+  // browser runtimes and permits an interrupted write to retain the old copy.
+  const codeStore = path.join(path.dirname(configPath), ".chatgpt-ctl-code-outputs");
+  await mkdir(codeStore, { recursive: true, mode: 0o700 });
+  const savedCodeRuns = new Map<string, SavedCodeRun>();
+  for (const dirent of await readdir(codeStore, { withFileTypes: true })) {
+    if (!dirent.isDirectory() || !/^[a-zA-Z0-9_-]{1,100}$/.test(dirent.name)) continue;
+    try {
+      const record = JSON.parse(await readFile(path.join(codeStore, dirent.name, "run.json"), "utf8")) as SavedCodeRun;
+      if (record.runId !== dirent.name || !normalizeUuid(record.chatId) || !["bash", "sql"].includes(record.language) ||
+          !["pending", "prepared"].includes(record.state) || typeof record.code !== "string") continue;
+      const inside = (name: string) => path.join(codeStore, dirent.name, name);
+      // Never trust stored paths; derive both from the validated directory name.
+      record.stdout.path = inside("stdout.txt");
+      record.stderr.path = inside("stderr.txt");
+      if (!existsSync(record.stdout.path) || !existsSync(record.stderr.path)) continue;
+      savedCodeRuns.set(record.runId, record);
+    } catch (error) {
+      log.warn(`[code-runner] cannot restore ${dirent.name}: ${formatError(error)}`);
+    }
+  }
+  const saveCodeRun = async (record: SavedCodeRun) => {
+    const dir = path.join(codeStore, record.runId);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const tmp = path.join(dir, "run.json.tmp");
+    await writeFile(tmp, JSON.stringify(record), { mode: 0o600 });
+    await rename(tmp, path.join(dir, "run.json"));
+    savedCodeRuns.set(record.runId, record);
+  };
+  const completedCodeRuns = savedCodeRuns;
+  log.info(`[code-runner] restored ${savedCodeRuns.size} saved execution(s) from ${codeStore}`);
+  await runtime.context.exposeBinding("__chatgptCtlListCodeOutputs", async (source) => {
+    const chatId = normalizeUuid(source.page.url());
+    if (!chatId || source.page.isClosed()) return [];
+    return [...savedCodeRuns.values()]
+      .filter(record => record.chatId === chatId && record.state === "pending")
+      .map(record => ({ runId: record.runId, code: record.code, language: record.language,
+        exitCode: record.exitCode, finishedAt: record.finishedAt,
+        includeStdout: record.includeStdout, includeStderr: record.includeStderr,
+        stdout: { bytes: record.stdout.bytes, truncated: record.stdout.truncated },
+        stderr: { bytes: record.stderr.bytes, truncated: record.stderr.truncated } }));
+  });
+  await runtime.context.exposeBinding("__chatgptCtlReadCodeOutputPreview", async (source, runId: string, stream: string) => {
+    const chatId = normalizeUuid(source.page.url());
+    const record = savedCodeRuns.get(runId);
+    if (!chatId || !record || record.chatId !== chatId || record.state !== "pending" ||
+        (stream !== "stdout" && stream !== "stderr")) throw new Error("Output unavailable");
+    const file = record[stream as "stdout" | "stderr"].path;
+    const handle = await open(file, "r");
+    try {
+      const buffer = Buffer.alloc(160_000);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      return buffer.subarray(0, bytesRead).toString("utf8");
+    } finally { await handle.close(); }
+  });
+  await runtime.context.exposeBinding("__chatgptCtlSetCodeOutputSelection", async (source, runId: string, stream: string, checked: boolean) => {
+    const chatId = normalizeUuid(source.page.url());
+    const record = savedCodeRuns.get(runId);
+    if (!chatId || !record || record.chatId !== chatId || record.state !== "pending" ||
+        (stream !== "stdout" && stream !== "stderr") || typeof checked !== "boolean")
+      throw new Error("Invalid saved output selection");
+    if (stream === "stdout") record.includeStdout = checked;
+    else record.includeStderr = checked;
+    await saveCodeRun(record);
+  });
   // Browser and ctl sends share one pre-send bridge. The caller supplies only
   // run IDs and checkbox choices; local paths are never accepted from the UI.
   await runtime.context.exposeBinding("__chatgptCtlPrepareCodeOutputs", async (source, request: {
@@ -3747,7 +3815,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     for (const selection of request.selection) {
       if (!/^[a-zA-Z0-9_-]{1,100}$/.test(selection.runId)) throw new Error("Invalid run ID");
       const run = completedCodeRuns.get(selection.runId);
-      if (!run || run.page !== page || run.chatId !== chatId) throw new Error(`Unknown code output ${selection.runId}`);
+      if (!run || run.chatId !== chatId || run.state !== "pending") throw new Error(`Unknown code output ${selection.runId}`);
       selectedIds.add(selection.runId);
       for (const stream of ["stdout", "stderr"] as const) {
         if (selection[stream] !== true) continue;
@@ -3776,7 +3844,10 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     }
     // Remove only after successful upload. If the editor insertion subsequently
     // fails, uploaded files remain available in the draft; the user sees the error.
-    for (const id of selectedIds) completedCodeRuns.delete(id);
+    for (const id of selectedIds) {
+      const record = completedCodeRuns.get(id);
+      if (record) { record.state = "prepared"; await saveCodeRun(record); }
+    }
     log.info(`[code-runner] prepared chat=${chatId} streams=${request.selection.length} attachments=${attachments.length} inline_chars=${inline.join("\n").length}`);
     return { text: inline.join("\n\n"), attachments: attachments.map(file => path.basename(file)) };
   });
@@ -3825,11 +3896,13 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         if (typeof callback === "function") callback(id, stream, chunk);
       }, { id: request.runId, stream, chunk }).catch(() => undefined);
     };
-    const spoolDir = await mkdtemp(path.join(os.tmpdir(), "chatgpt-ctl-wcc-"));
+    const spoolDir = path.join(codeStore, request.runId);
+    if (savedCodeRuns.has(request.runId) || existsSync(spoolDir)) throw new Error("Duplicate code-run identifier");
+    await mkdir(spoolDir, { recursive: false, mode: 0o700 });
     const displayLimit = 160_000;
     const diskLimit = 64 * 1024 * 1024;
     const drain = async (reader: ReadableStream<Uint8Array> | null, stream: "stdout" | "stderr"): Promise<CodeStreamRecord> => {
-      const destination = path.join(spoolDir, `${request.language}-${request.runId}-${stream}.txt`);
+      const destination = path.join(spoolDir, `${stream}.txt`);
       const handle = await open(destination, "w", 0o600);
       let bytes = 0;
       let captured = 0;
@@ -3874,7 +3947,9 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       const [out, err] = await Promise.all([stdout, stderr, write]).then(values => [values[0], values[1]]);
       const code = await proc.exited;
       if (abort.signal.aborted) throw new Error("Code execution timed out after 120 seconds");
-      completedCodeRuns.set(request.runId, { page, chatId, language: request.language, cwd, exitCode: code, stdout: out, stderr: err });
+      await saveCodeRun({ runId: request.runId, chatId, language: request.language, cwd,
+        code: request.code, exitCode: code, stdout: out, stderr: err,
+        includeStdout: true, includeStderr: true, finishedAt: new Date().toISOString(), state: "pending" });
       log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${code} stdout_bytes=${out.bytes} stderr_bytes=${err.bytes}`);
       return { exit_code: code, cwd, nix_flake: useNixFlake, streams: {stdout: {bytes:out.bytes,truncated:out.truncated},stderr:{bytes:err.bytes,truncated:err.truncated}} };
     } finally {

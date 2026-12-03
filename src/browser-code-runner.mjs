@@ -75,6 +75,14 @@ export function installCodeRunnerButtons() {
   // Selected completed streams are queued until the next real submission,
   // including sends initiated by chatgpt-ctl. Nothing changes the draft at run end.
   const pendingRuns = new Map();
+  const persistedRuns = new Set();
+  let restoring = false;
+  const saveSelection = (runId, stream, checked) => {
+    const save = w.__chatgptCtlSetCodeOutputSelection;
+    if (typeof save === 'function') Promise.resolve(save(runId, stream, checked)).catch(error => {
+      console.error('[chatgpt-ctl code-runner] cannot persist selection:', error);
+    });
+  };
   const words = (value) => (value.match(/\S+/g) || []).length;
   const lines = (value) => value ? value.split(/\r\n|\n|\r/).length : 0;
   const counters = (value) => `${lines(value)} L ${words(value)} W`;
@@ -303,6 +311,10 @@ export function installCodeRunnerButtons() {
           if (!result || !result.streams) throw new Error('Invalid runner result');
           exit = Number(result.exit_code);
           pendingRuns.set(runId, { stdout: live.stdout.checked, stderr: live.stderr.checked });
+          for (const stream of ['stdout', 'stderr']) {
+            live[stream].checked.addEventListener('change', () => saveSelection(runId, stream, live[stream].checked.checked));
+          }
+          persistedRuns.add(runId);
           // Store live checkbox elements, not their current values: a user can
           // opt in/out at any time before the next submission.
           btn.title = 'Select stdout/stderr; selected output is included with the next message';
@@ -334,16 +346,59 @@ export function installCodeRunnerButtons() {
       controls.appendChild(status);
     }
   };
+  // A fresh browser document has no pendingRuns. Recover the queue from the
+  // watcher's persistent spool and re-bind each record to its source block.
+  const restorePending = async () => {
+    if (restoring || typeof w.__chatgptCtlListCodeOutputs !== 'function') return;
+    restoring = true;
+    try {
+      const runs = await w.__chatgptCtlListCodeOutputs();
+      if (!Array.isArray(runs)) return;
+      const occupied = new Set();
+      for (const run of runs) {
+        if (persistedRuns.has(run.runId)) continue;
+        let match = null;
+        for (const root of document.querySelectorAll('[data-code-block="true"]')) {
+          if (occupied.has(root) || language(root) !== run.language) continue;
+          const code = root.querySelector('pre code, [data-code-block-content] code');
+          if ((code?.innerText || code?.textContent || '').trim() === run.code.trim()) { match = root; break; }
+        }
+        if (!match) continue;
+        occupied.add(match);
+        const live = makeStreamPanel(match);
+        live.summary.textContent = `Saved output · ${new Date(run.finishedAt).toLocaleString()}`;
+        const read = w.__chatgptCtlReadCodeOutputPreview;
+        for (const stream of ['stdout', 'stderr']) {
+          const state = live[stream];
+          state.checked.checked = stream === 'stdout' ? run.includeStdout : run.includeStderr;
+          state.checked.addEventListener('change', () => saveSelection(run.runId, stream, state.checked.checked));
+          if (typeof read === 'function') {
+            const preview = await read(run.runId, stream);
+            state.raw = String(preview);
+            state.count.textContent = counters(state.raw.replace(/\x1b\[[0-9;]*m/g, ''));
+            appendAnsi(state, state.raw);
+          }
+          if (run[stream]?.bytes > 160000 || run[stream]?.truncated)
+            appendAnsi(state, `\n[preview limited; ${run[stream].bytes} bytes saved]\n`);
+        }
+        pendingRuns.set(run.runId, { stdout: live.stdout.checked, stderr: live.stderr.checked });
+        persistedRuns.add(run.runId);
+      }
+    } catch (error) {
+      console.error('[chatgpt-ctl code-runner] restore pending output failed:', error);
+    } finally { restoring = false; }
+  };
   let scheduled = false;
   const schedule = () => {
     if (scheduled) return;
     scheduled = true;
-    queueMicrotask(() => { scheduled = false; decorate(); });
+    queueMicrotask(() => { scheduled = false; decorate(); void restorePending(); });
   };
   const observer = new MutationObserver(schedule);
   const init = () => {
     observer.observe(document.documentElement, { childList: true, subtree: true });
     decorate();
+    void restorePending();
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });
   else init();

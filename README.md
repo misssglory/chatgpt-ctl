@@ -1,3 +1,11 @@
+## v0.1.86 — restart-persistent code outputs
+
+- Save completed Bash/SQL stream files and run metadata under `.chatgpt-ctl-code-outputs/` alongside the watcher configuration, rather than in temporary system storage.
+- Restore pending output panels and stdout/stderr include checkboxes after a watcher or Chromium page restart, matching them to the original code block.
+- Keep independent selected-stream preferences across restart and use chat-ID ownership rather than a stale browser Page object.
+- Persist output handoff state to avoid automatic re-inclusion of already prepared content. Outputs currently in the middle of the send-preparation handoff are marked `prepared` rather than replayed; review a draft if a restart interrupts submission.
+- Directory and metadata are local and may contain sensitive command or database output. Protect and clean them as appropriate.
+
 ## v0.1.85 — stdout/stderr tabs and deferred output inclusion
 
 - Bash and SQL live panels now use separate stdout/stderr tabs, with live line and word counters (`42 L 420 W`) in each tab title and independent **include** checkboxes.
