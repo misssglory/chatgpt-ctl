@@ -1,3 +1,4 @@
+import { codeExecution } from "./code-execution.mjs";
 /**
  * chatgpt-history-watcher
  *
@@ -3887,7 +3888,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
 
   type CodeStreamRecord = { bytes: number; captured: number; truncated: boolean; data?: Buffer };
   type SavedCodeRun = {
-    runId: string; chatId: string; blockKey?: string; language: "bash" | "sql"; cwd: string;
+    runId: string; chatId: string; blockKey?: string; language: "bash" | "sql" | "python"; cwd: string;
     code: string; exitCode: number; stdout: CodeStreamRecord; stderr: CodeStreamRecord;
     includeStdout: boolean; includeStderr: boolean; finishedAt: string;
     state: "pending" | "prepared";
@@ -3922,7 +3923,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     try {
       const dir = path.join(legacyStore, dirent.name);
       const record = JSON.parse(await readFile(path.join(dir,"run.json"),"utf8")) as SavedCodeRun;
-      if (record.runId !== dirent.name || !normalizeUuid(record.chatId) || !["bash","sql"].includes(record.language) || typeof record.code !== "string") continue;
+      if (record.runId !== dirent.name || !normalizeUuid(record.chatId) || !["bash","sql","python"].includes(record.language) || typeof record.code !== "string") continue;
       if (await loadCodeRun(record.chatId,record.runId)) continue;
       const clean = (stream: CodeStreamRecord) => ({bytes:stream.bytes,captured:stream.captured,truncated:stream.truncated});
       record.stdout = {...clean(record.stdout),data:await readFile(path.join(dir,"stdout.txt"))};
@@ -4032,13 +4033,13 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   // UI execution is explicitly triggered by clicking a Run button. Never
   // execute assistant-supplied code merely because it was rendered or scraped.
   await runtime.context.exposeBinding("__chatgptCtlRunCodeBlock", async (source, request: {
-    language: "bash" | "sql"; code: string; pageUrl: string; runId: string; blockKey?: string;
+    language: "bash" | "sql" | "python"; code: string; pageUrl: string; runId: string; blockKey?: string;
   }) => {
     const page = source.page;
     const chatId = normalizeUuid(page.url());
     if (!chatId || page.isClosed() || source.frame!==page.mainFrame() || !page.url().startsWith("https://chatgpt.com/") ||
         request.pageUrl !== page.url()) throw new Error("Code execution requires an active ChatGPT conversation");
-    if (request.language !== "bash" && request.language !== "sql") throw new Error("Unsupported code language");
+    if (!["bash", "sql", "python"].includes(request.language)) throw new Error("Unsupported code language");
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(request.runId)) throw new Error("Invalid code-run identifier");
     if (typeof request.code !== "string" || !request.code.trim() || request.code.length > 200_000)
       throw new Error("Empty or excessively large code block");
@@ -4051,7 +4052,8 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if (!(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error(`Hook working directory not found: ${cwd}`);
     const buildStage = hook.stages.find(stage => stage.type === "build");
     const useNixFlake = buildStage?.nix_flake ?? hook.nix_flake;
-    const command = ["wcc", "-t", request.language, "-o", "--stream"];
+    const execution = codeExecution(request.language, request.code);
+    const command = ["wcc", "-t", execution.language, "-o", "--stream"];
     const args = useNixFlake ? ["nix", "develop", cwd, "-c", ...command] : command;
     log.info(`[code-runner] START chat=${chatId} lang=${request.language} cwd=${cwd} nix_flake=${useNixFlake} bytes=${Buffer.byteLength(request.code)}`);
     if (typeof request.blockKey !== "string" || request.blockKey.length > 512 || !request.blockKey) throw new Error("Invalid block key");
@@ -4118,7 +4120,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       const stderr = drain(proc.stderr, "stderr");
       const write = (async () => {
         if (!proc.stdin) throw new Error("Code runner stdin unavailable");
-        try { await proc.stdin.write(request.code); } catch(error) { log.warn(`[code-runner] stdin: ${formatError(error)}`); } finally { proc.stdin.end(); }
+        try { await proc.stdin.write(execution.source); } catch(error) { log.warn(`[code-runner] stdin: ${formatError(error)}`); } finally { proc.stdin.end(); }
       })();
       const [out, err] = await Promise.all([stdout, stderr, write]).then(values => [values[0], values[1]]);
       const code = await proc.exited;
@@ -4153,8 +4155,8 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if (source.frame !== page.mainFrame() || page.isClosed() || new URL(page.url()).origin !== new URL(cfg.chatgpt.url).origin) return [];
     const chatId = new URL(page.url()).pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
     if (!chatId || chatId !== requested) return [];
-    const rows = await sql`SELECT id::text AS id FROM messages WHERE chat_id=${chatId}::uuid AND role='user' ORDER BY sequence,first_seen_at,id`;
-    return rows.map(row => ({id:row.id}));
+    const rows = await sql`SELECT id::text AS id, left(content, 1200) AS text FROM messages WHERE chat_id=${chatId}::uuid AND role='user' ORDER BY sequence,first_seen_at,id`;
+    return rows.map(row => ({id:row.id,text:row.text}));
   });
   await runtime.context.addInitScript(installChatNavigation, navigation);
   const uiTheme = normalizedChatTheme(cfg.appearance);

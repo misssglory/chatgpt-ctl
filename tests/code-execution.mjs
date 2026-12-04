@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {codeExecution} from '../src/code-execution.mjs';
+assert.deepEqual(codeExecution('sql','SELECT 1;'),{language:'sql',source:'SELECT 1;'});
+assert.deepEqual(codeExecution('bash','echo hi'),{language:'bash',source:'echo hi'});
+const source = 'print("$HOME `echo nope` $(echo nope)")\nprint("""\nCTL_PYTHON_EOF\n""")';
+const cmd = codeExecution('python',source);
+assert.equal(cmd.language,'bash');
+const result = spawnSync('bash',[],{input:cmd.source,encoding:'utf8'});
+assert.equal(result.status,0,result.stderr);
+assert.match(result.stdout,/\$HOME `echo nope` \$\(echo nope\)/);
+assert.match(result.stdout,/CTL_PYTHON_EOF/);
+const failed=spawnSync('bash',[],{input:codeExecution('python','import sys; print("err",file=sys.stderr); sys.exit(7)').source,encoding:'utf8'});
+assert.equal(failed.status,7);assert.equal(failed.stderr,'err\n');
+assert.throws(()=>codeExecution('ruby','puts 1'));
+console.log('code execution wrapper tests passed');

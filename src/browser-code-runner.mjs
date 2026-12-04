@@ -16,8 +16,8 @@ export function installCodeRunnerButtons(theme = {}) {
     const first = languageLabel(root)?.textContent?.trim() || '';
     const code = root.querySelector('pre code, [data-code-block-content] code');
     const hint = code?.getAttribute('class') || '';
-    const raw = first || (/language-(bash|sh|shell|sql)\b/i.exec(hint)?.[1] ?? '');
-    return /^(bash|sh|shell|zsh)$/i.test(raw) ? 'bash' : /^sql$/i.test(raw) ? 'sql' : null;
+    const raw = first || (/language-(bash|sh|shell|sql|python|py)\b/i.exec(hint)?.[1] ?? '');
+    return /^(bash|sh|shell|zsh)$/i.test(raw) ? 'bash' : /^sql$/i.test(raw) ? 'sql' : /^(python|py)$/i.test(raw) ? 'python' : null;
   };
   const composer = () => Array.from(document.querySelectorAll('[contenteditable="true"][data-composer-markdown], .ProseMirror[contenteditable="true"][role="textbox"], #prompt-textarea[contenteditable="true"]')).find(el=>el.getClientRects().length);
   const appendToComposer = (output) => {
@@ -59,6 +59,7 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls]) {box-shadow:none!important;}
       [data-ctl-code-language="bash"] {--ctl-code-border:${theme.bash_border ?? "#56d48b"};}
       [data-ctl-code-language="sql"] {--ctl-code-border:${theme.sql_border ?? "#b78cff"};}
+      [data-ctl-code-language="python"] {--ctl-code-border:${theme.python_border ?? "#e5c34b"};}
       .ctl-run-history {margin:8px 0 12px;border:1px solid #444;border-radius:8px;background:${theme.background ?? "#000000"};}
       .ctl-run-history-nav {display:flex;gap:4px;overflow-x:auto;padding:6px;}
       .ctl-run-history-nav button {white-space:nowrap;color:#aaa;border:1px solid #555;border-radius:5px;padding:4px 8px;font:11px monospace;}
@@ -100,6 +101,10 @@ export function installCodeRunnerButtons(theme = {}) {
       .chatgpt-ctl-editor-actions { display:flex;align-items:center;gap:8px;margin-top:8px; }
       .chatgpt-ctl-editor-actions button { padding:4px 10px;background:#222;color:#ddd;border:1px solid #555;border-radius:5px;cursor:pointer;font:12px monospace; }
       .chatgpt-ctl-editor-actions button:first-child { border-color:${theme.active ?? "#84bfff"};color:${theme.active ?? "#84bfff"}; }
+      [data-code-block-controls] > :is([data-chatgpt-ctl-edit],[data-chatgpt-ctl-run],[data-ctl-copy-edited]) {height:var(--ctl-native-button-size,36px);min-width:var(--ctl-native-button-size,36px);padding:0 6px;border:0;border-radius:999px;background:transparent;align-self:center;box-sizing:border-box;font-size:16px;flex-shrink:0;}
+      [data-code-block-controls] > [data-ctl-copy-edited] {width:auto;aspect-ratio:auto;font-size:12px;padding-inline:8px;}
+      [data-code-block-controls] > [data-ctl-copy-edited][hidden], [data-chatgpt-ctl-run-status]:empty {display:none!important;}
+      [data-code-block-controls] > [data-chatgpt-ctl-run-status] {padding-inline:4px;align-self:center;}
       .chatgpt-ctl-editor-hint { color:#999;font:11px monospace;margin:0 0 8px; }
 
     `;
@@ -407,7 +412,7 @@ export function installCodeRunnerButtons(theme = {}) {
       if (!lang) continue;
       root.dataset.ctlCodeLanguage = lang;
       const label = languageLabel(root);
-      if (label) label.style.setProperty('color', lang === 'sql' ? (theme.sql_border ?? '#b78cff') : (theme.bash_border ?? '#56d48b'), 'important');
+      if (label) label.style.setProperty('color', lang === 'python' ? (theme.python_border ?? '#e5c34b') : lang === 'sql' ? (theme.sql_border ?? '#b78cff') : (theme.bash_border ?? '#56d48b'), 'important');
       const controls = root.querySelector('[data-code-block-controls="true"]');
       if (!controls || controls.querySelector('[data-chatgpt-ctl-run]')) continue;
       const edit = document.createElement('button');
@@ -429,7 +434,7 @@ export function installCodeRunnerButtons(theme = {}) {
       originalView?.insertAdjacentElement('afterend', preview);
       const copyEdited = document.createElement('button');
       copyEdited.type = 'button'; copyEdited.textContent = 'Copy edited';
-      copyEdited.dataset.chatgptCtlLocalUi = 'true';
+      copyEdited.dataset.chatgptCtlLocalUi = 'true'; copyEdited.dataset.ctlCopyEdited = 'true';
       copyEdited.title = 'Copy the executable local version';
       copyEdited.addEventListener('click', async event => {
         event.preventDefault(); event.stopPropagation();
@@ -499,13 +504,13 @@ export function installCodeRunnerButtons(theme = {}) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.dataset.chatgptCtlRun = lang;
-      btn.setAttribute('aria-label', lang === 'sql' ? 'Run SQL with wcc' : 'Run Bash with wcc');
-      btn.title = `Execute ${lang.toUpperCase()} via wcc -t ${lang} -o using this chat hook; append output to draft`;
+      btn.setAttribute('aria-label', `Run ${lang.toUpperCase()} with wcc`);
+      btn.title = `Execute ${lang.toUpperCase()} via wcc -t ${lang === 'python' ? 'bash (Python wrapper)' : lang} -o using this chat hook; append output to draft`;
       btn.textContent = '▶';
       const status = document.createElement('span');
       status.dataset.chatgptCtlRunStatus = lang;
       status.setAttribute('aria-live', 'polite');
-      status.style.marginLeft = '5px';
+      
       btn.addEventListener('click', async (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -570,10 +575,12 @@ export function installCodeRunnerButtons(theme = {}) {
           code.style.color = success ? '#56d48b' : '#ff6874';
           status.appendChild(code);
           btn.replaceChildren(document.createTextNode('▶'));
-          btn.setAttribute('aria-label', lang === 'sql' ? 'Run SQL with wcc' : 'Run Bash with wcc');
+          btn.setAttribute('aria-label', `Run ${lang.toUpperCase()} with wcc`);
           btn.disabled = false;
         }
       });
+      const native = controls.querySelector('button:not([data-chatgpt-ctl-run]):not([data-chatgpt-ctl-edit])');
+      if(native) { controls.style.setProperty("--ctl-native-button-size", `${native.offsetHeight || 36}px`); for (const b of [edit, copyEdited, btn]) b.className = native.className; }
       controls.appendChild(edit);
       controls.appendChild(copyEdited);
       controls.appendChild(btn);

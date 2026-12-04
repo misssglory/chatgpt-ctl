@@ -24,7 +24,7 @@ export function normalizedChatTheme(raw = {}) {
   theme.composer_background = composer.background ?? '#000000';
   theme.composer_border = composer.border ?? theme.question_border;
   theme.composer_border_width = composer.border_width ?? theme.question_border_width;
-  theme.code = { background: code.background ?? '#000000', bash_border: code.bash?.border ?? '#56d48b', sql_border: code.sql?.border ?? '#b78cff', border_width: code.border_width ?? 1, output_background: code.output?.background ?? '#0c0c0c', selected: code.output?.selected ?? '#56d48b', active: code.output?.active ?? '#84bfff', stderr: code.output?.stderr ?? '#ff9b9b' };
+  theme.code = { background: code.background ?? '#000000', bash_border: code.bash?.border ?? '#56d48b', sql_border: code.sql?.border ?? '#b78cff', python_border: code.python?.border ?? '#e5c34b', border_width: code.border_width ?? 1, output_background: code.output?.background ?? '#0c0c0c', selected: code.output?.selected ?? '#56d48b', active: code.output?.active ?? '#84bfff', stderr: code.output?.stderr ?? '#ff9b9b' };
   theme.hook = { background: hook.header?.background ?? '#000000', log_background: log.background ?? '#000000', opacity: log.opacity ?? 0.78, blur: log.blur ?? 18, border_width: log.border_width ?? 1, idle: hook.status?.idle ?? '#73b5e0', running: hook.status?.running ?? '#c49c47', completed: hook.status?.completed ?? '#56d48b', failed: hook.status?.failed ?? '#b7545e', aborted: hook.status?.aborted ?? '#b78cff' };
   const checkColor = (name, value) => { if (typeof value !== 'string' || !HEX.test(value)) throw new Error(`appearance.${name} must be a #RRGGBB color`); };
   for (const [k,v] of Object.entries(theme.code)) if (k !== 'border_width') checkColor(`code.${k}`,v);

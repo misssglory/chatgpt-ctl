@@ -30,6 +30,7 @@ export function normalizedNavigation(raw = {}, snapshotHotkey = 'Alt+Shift+H') {
 export function installChatNavigation(config) {
   if(window.top!==window || window.__ctlNavigationInstalled || !config.enabled) return;
   window.__ctlNavigationInstalled=true;
+  let tooltip=null, hovered=null;
   let chat='', known=[], mountedOrder=[], active='', panel=null, busy=false, revision=0, lastRender='', lastRoot=null, refreshing=false, historical=false;
   const route=()=>config.origin && location.origin!==config.origin?'':location.pathname.match(/\/c\/([a-f0-9-]{36})(?:\/|$)/i)?.[1]?.toLowerCase()||'';
   const visible=el=>el.getClientRects().length && !el.closest('[inert]') && getComputedStyle(el).visibility!=='hidden';
@@ -67,25 +68,36 @@ export function installChatNavigation(config) {
     const first=rows[0]; const i=first?mountedOrder.indexOf(first.id):-1;
     return i>0?mountedOrder[i-1]:first?.id||active;
   }
-  function reset(){const next=route();if(next===chat)return;chat=next;revision++;historical=false;window.__ctlQuestionNavigationHistory=false;known=[];mountedOrder=[];active='';busy=false;lastRender='';panel?.remove();panel=null;}
+  function hidePreview(){hovered=null; if(tooltip) tooltip.dataset.visible='false';}
+  function showPreview(button,id,i){
+    const text=known.find(x=>x.id===id)?.text?.trim() || mounted().find(x=>x.id===id)?.el.innerText?.trim() || 'Question text not indexed yet';
+    if(!tooltip?.isConnected){tooltip=document.createElement('div');tooltip.id='ctl-question-preview';tooltip.dataset.chatgptCtlLocalUi='';tooltip.setAttribute('role','tooltip');document.body.append(tooltip);}
+    hovered=button;
+    tooltip.replaceChildren();const title=document.createElement('div');title.className='ctl-preview-title';title.textContent=`Question ${i+1} / ${mountedOrder.length}`;const body=document.createElement('div');body.className='ctl-preview-text';body.textContent=text.slice(0,1200);tooltip.append(title,body);
+    tooltip.dataset.side=config.side;tooltip.dataset.visible='false';
+    const r=button.getBoundingClientRect();const width=Math.min(420,Math.max(100,innerWidth-44));tooltip.style.width=`${width}px`;tooltip.style.left=`${Math.max(4,Math.min(innerWidth-width-4,config.side==='right'?r.left-width-10:r.right+10))}px`;
+    tooltip.style.top=`${Math.max(4,Math.min(innerHeight-tooltip.offsetHeight-4,r.top+(r.height-tooltip.offsetHeight)/2))}px`;
+    requestAnimationFrame(()=>{if(hovered===button && button.isConnected)tooltip.dataset.visible='true';});
+  }
+  function reset(){const next=route();if(next===chat)return;hidePreview();chat=next;revision++;historical=false;window.__ctlQuestionNavigationHistory=false;known=[];mountedOrder=[];active='';busy=false;lastRender='';panel?.remove();panel=null;}
   async function refresh(){
     reset();const id=chat;if(refreshing||!id || typeof window.__ctlNavigationMessages!=='function')return;refreshing=true;
     try{const rows=await window.__ctlNavigationMessages(id);if(chat===id&&route()===id&&Array.isArray(rows)){known=rows;render();}}catch{}finally{refreshing=false;}
   }
   function render(){
-    reset();const scope=root();if(!chat||!scope){panel?.remove();panel=null;return;}
+    reset();const scope=root();if(!chat||!scope){hidePreview();panel?.remove();panel=null;return;}
     const rows=mounted(); mountedOrder=merge(rows);if(!busy)active=current(rows);
     const s=scroller();if(!busy&&s&&s.scrollHeight-s.clientHeight-s.scrollTop<=250)historical=false;
     window.__ctlQuestionNavigationHistory=busy||historical;
-    if(!config.rail){panel?.remove();panel=null;return;}
+    if(!config.rail){hidePreview();panel?.remove();panel=null;return;}
     const host=document.body; if(!host)return;
     if(!panel?.isConnected||lastRoot!==host){panel?.remove();panel=document.createElement('nav');panel.id='ctl-question-rail';panel.dataset.chatgptCtlLocalUi='';panel.setAttribute('aria-label','User question navigation');panel.title='Question order based on indexed history and mounted messages';host.append(panel);lastRoot=host;lastRender='';}
     const r=scope.getBoundingClientRect();panel.style[config.side]=`${Math.max(3,config.side==='right'?innerWidth-r.right+3:r.left+3)}px`;
     panel.style.top=`${Math.max(70,r.top+60)}px`;panel.style.maxHeight=`${Math.max(60,r.bottom-Math.max(70,r.top+60)-110)}px`;
     const signature=JSON.stringify([mountedOrder,active,busy]);if(signature===lastRender)return;lastRender=signature;
-    panel.replaceChildren();const count=document.createElement('span');count.className='ctl-rail-count';const pos=mountedOrder.indexOf(active);count.textContent=`${pos<0?'–':pos+1}/${mountedOrder.length}`;panel.append(count);
+    hidePreview();panel.replaceChildren();const count=document.createElement('span');count.className='ctl-rail-count';const pos=mountedOrder.indexOf(active);count.textContent=`${pos<0?'–':pos+1}/${mountedOrder.length}`;panel.append(count);
     const track=document.createElement('div');track.className='ctl-rail-track';panel.append(track);
-    mountedOrder.forEach((id,i)=>{const b=document.createElement('button');b.type='button';b.className='ctl-rail-dot';b.dataset.active=String(id===active);if(id===active)b.setAttribute('aria-current','step');b.title=`Question ${i+1}`;b.setAttribute('aria-label',b.title);b.addEventListener('click',()=>void navigate('target',id));track.append(b);});
+    mountedOrder.forEach((id,i)=>{const b=document.createElement('button');b.type='button';b.className='ctl-rail-dot';b.dataset.active=String(id===active);if(id===active)b.setAttribute('aria-current','step');b.setAttribute('aria-label',`Question ${i+1}`);b.addEventListener('pointerenter',()=>showPreview(b,id,i));b.addEventListener('pointerleave',hidePreview);b.addEventListener('focus',()=>showPreview(b,id,i));b.addEventListener('blur',hidePreview);b.addEventListener('click',()=>{hidePreview();void navigate('target',id);});track.append(b);});
     if(pos>=0){const dot=track.children[pos];if(dot.offsetTop<track.scrollTop||dot.offsetTop+dot.offsetHeight>track.scrollTop+track.clientHeight)track.scrollTop=Math.max(0,dot.offsetTop-track.clientHeight/2);}
   }
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -114,10 +126,12 @@ export function installChatNavigation(config) {
     }finally{if(token===revision){busy=false;lastRender='';render();}}
   }
   const style=document.createElement('style');style.textContent=`#ctl-question-rail{position:fixed;z-index:35;width:22px;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:auto;font:9px monospace;color:${config.muted};} #ctl-question-rail .ctl-rail-count{white-space:nowrap;background:#000b;border-radius:4px;padding:2px;pointer-events:none} #ctl-question-rail .ctl-rail-track{position:relative;display:flex;flex-direction:column;align-items:center;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;min-height:0;width:22px;background:linear-gradient(${config.muted},${config.muted}) center top/1px 100% no-repeat;} #ctl-question-rail .ctl-rail-dot{flex:none;position:relative;width:20px;height:18px;background:transparent;border:0;padding:0;cursor:pointer;display:grid;place-items:center;} #ctl-question-rail .ctl-rail-dot::after{content:'';width:5px;height:5px;border-radius:50%;background:${config.muted};border:1px solid #000;} #ctl-question-rail .ctl-rail-dot[data-active=true]::after{width:13px;height:13px;background:${config.color};border:1px solid #fff;} #ctl-question-rail .ctl-rail-dot:focus-visible{outline:1px solid ${config.color};}`;
+  style.textContent+=` #ctl-question-preview{position:fixed;z-index:2147483640;box-sizing:border-box;pointer-events:none;padding:12px 14px;border:1px solid ${config.color};border-radius:10px;background:linear-gradient(145deg,#ffffff0c,transparent 65%),rgba(0,0,0,.78);backdrop-filter:blur(18px) saturate(135%);box-shadow:0 6px 24px #0008,inset 0 1px 0 #ffffff15;color:#eee;font:12px/1.5 monospace;opacity:0;visibility:hidden;transform:translateX(8px) scale(.97);transition:opacity .16s ease,transform .2s ease,visibility .2s;} #ctl-question-preview[data-side=left]{transform:translateX(-8px) scale(.97);} #ctl-question-preview[data-visible=true]{opacity:1;visibility:visible;transform:translateX(0) scale(1);} #ctl-question-preview .ctl-preview-title{color:${config.color};font-weight:bold;margin-bottom:6px;} #ctl-question-preview .ctl-preview-text{white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:12;-webkit-box-orient:vertical;overflow:hidden;} @media(prefers-reduced-motion:reduce){#ctl-question-preview{transition:none;transform:none!important;}}`;
   function boot(){if(!document.documentElement)return;document.documentElement.append(style);render();void refresh();setInterval(render,350);setInterval(()=>void refresh(),2500);}
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();
   const cancel=()=>{if(busy){revision++;busy=false;lastRender='';render();}};
-  window.addEventListener('wheel',cancel,{capture:true,passive:true});
+  window.addEventListener('wheel',()=>{hidePreview();cancel();},{capture:true,passive:true});
+  window.addEventListener('resize',hidePreview);
   window.addEventListener('touchstart',cancel,{capture:true,passive:true});
   window.addEventListener('keydown',event=>{
     if(event.key==='Escape'&&busy){cancel();return;}

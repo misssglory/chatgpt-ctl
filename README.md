@@ -1469,3 +1469,11 @@ next = ["Ctrl+Shift+ArrowDown"]
 ```
 
 `previous` first jumps to the user question above the reading line, then to the preceding question. `next` jumps to the next user question. Bindings may be strings or arrays; use `"off"` or `[]` to disable an action. Duplicate bindings and conflicts with `[snapshots].hotkey` are rejected. Set `rail = false` to keep hotkeys without a rail. By default hotkeys do not intercept typing/editing in the composer, code editors or other editable controls; set `in_editors = true` to opt in. Native Chromium accelerators may take priority (especially Ctrl+H); the page handler cannot guarantee overriding browser chrome. Use Ctrl+Shift+Up/Down if necessary. Only controlled ChatGPT conversation routes are affected. Restart the watcher and reload the page after configuration changes. No database migration.
+
+## v0.1.99 — Python execution and question previews
+
+- Python and `py` blocks have a configurable yellow border (`appearance.code.python.border`, default `#e5c34b`) and use the same local editing, output history, PostgreSQL persistence and per-stream selection as Bash/SQL.
+- Python runs via `wcc -t bash -o --stream`, feeding a quoted heredoc to `python3 -` in the existing hook cwd and optional Nix shell. Python must be available in that environment. The original Python source is stored in execution metadata. Code executes only after an explicit Run click. Standard input is used for source, so interactive Python input is not supported.
+- Code toolbar buttons inherit native control sizing and spacing; empty status and hidden Copy edited controls no longer occupy space.
+- Hovering or focusing question markers shows an animated black glass preview with the navigation accent border, question order, and up to 1200 characters of indexed or mounted question text. Reduced-motion preferences are respected.
+- No database migration required. Restart the watcher and reload the conversation.

@@ -11,3 +11,6 @@ assert.equal(normalizedChatTheme({...old,user_message:{border:'#abcdef'}}).compo
 assert.throws(()=>normalizedChatTheme({hook:{log:{opacity:2}}}));assert.throws(()=>normalizedChatTheme({code:{bash:{border:'red'}}}));
 assert.equal(chatThemeCss({enabled:false}),'');
 console.log('browser theme regression tests passed');
+assert.equal(normalizedChatTheme().code.python_border,'#e5c34b');
+assert.equal(normalizedChatTheme({code:{python:{border:'#123456'}}}).code.python_border,'#123456');
+assert.throws(()=>normalizedChatTheme({code:{python:{border:'yellow'}}}));
