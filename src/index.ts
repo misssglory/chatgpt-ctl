@@ -30,7 +30,9 @@ import { snapshotBrowserDownloads, recoverBrowserDownload } from "./download-fal
 import { zipFollowupDecision } from "./zip-followup-policy.mjs";
 import { installCodeRunnerButtons } from "./browser-code-runner.mjs";
 import { installBrowserHookHeader } from "./browser-hook-header.mjs";
+import { normalizedNavigation, installChatNavigation } from "./browser-navigation.mjs";
 import { normalizedChatTheme, chatThemeCss, installChatTheme } from "./browser-theme.mjs";
+import { isConversationMounted, isThreadNearEnd, nextInitialReadySample, type InitialReadySample } from "./browser-readiness.mjs";
 
 const log = new Logger({
   type: "pretty",
@@ -76,7 +78,7 @@ interface Config {
     name?: string;
   };
   debug?: { network?: boolean };
-  appearance?: { enabled?: boolean; background?: string; question_background?: string; question_border?: string; question_border_width?: number; font_family?: string; full_width?: boolean; edge_margin?: number; composer_opacity?: number; composer_blur?: number };
+  appearance?: Parameters<typeof normalizedChatTheme>[0] & { navigation?: Parameters<typeof normalizedNavigation>[0] };
   downloads?: { directory?: string };
   snapshots?: { hotkey?: string; directory?: string };
   hooks?: { default_build_command?: string; failure_report_max_chars?: number };
@@ -224,6 +226,7 @@ async function loadConfig(configPath: string): Promise<Config> {
       "Set CHATGPT_DATABASE_URL or config.toml [database] url / host+name"
     );
   }
+  normalizedNavigation(cfg.appearance?.navigation, cfg.snapshots?.hotkey);
   normalizedChatTheme(cfg.appearance); // Fail fast on invalid colors/font before launching Chromium.
   return cfg;
 }
@@ -1430,11 +1433,11 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
     const title = [headerTitle, sidebarTitle, documentTitle].find(usableTitle) || "";
 
     // --- streaming? ---
-    const stopBtn =
-      document.querySelector('button[aria-label*="Stop" i]') ||
-      Array.from(document.querySelectorAll("button")).find((b) =>
-        /stop generating/i.test(b.textContent || "")
-      );
+    const stopBtn = Array.from(document.querySelectorAll('main button, button[data-testid="stop-button"]')).find(b =>
+      b.getClientRects().length > 0 && !b.closest('[inert]') && getComputedStyle(b).visibility !== 'hidden' &&
+      (b.matches('[data-testid="stop-button"], [data-composer-navigation-target="stop"]') ||
+       /^stop(?:$|\s+(?:generating|generation|streaming|response|responding|answer)\b)/i.test(b.getAttribute('aria-label') || '') ||
+       /stop generating/i.test(b.textContent || '')));
     const isStreaming = Boolean(stopBtn);
 
     // --- messages: only nodes belonging to this conversation ---
@@ -1608,16 +1611,24 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
   });
 }
 
+/** Opening a pane requires hydration, not completion of an assistant turn. */
+async function waitForConversationOpen(page: Page, chatId: string, timeoutMs = 45_000): Promise<void> {
+  // Timer polling also works when a new page is not the selected tab (RAF
+  // polling can be suspended in a background Chromium tab).
+  await page.waitForFunction(isConversationMounted, chatId, { timeout: timeoutMs, polling: 200 });
+}
+
 /**
- * Bring a newly opened conversation to its end and wait for React hydration,
- * message history and any initial generation to settle. Hooks must not inspect
- * a pane until this has completed.
+ * Explicit operations requiring completed history may wait for generation and
+ * mount the terminal turn once. Ordinary open and background polls do not use
+ * this gate.
  */
 async function waitForConversationReady(
   page: Page,
   chatId: string,
   timeoutMs = 45_000
 ): Promise<ScrapedChat> {
+  let scrollToEnd = true;
   const deadline = Date.now() + timeoutMs;
   await page.waitForLoadState("domcontentloaded", { timeout: Math.min(timeoutMs, 15_000) }).catch(() => undefined);
   // ChatGPT may keep hidden/inert previous surfaces mounted during navigation.
@@ -1637,20 +1648,19 @@ async function waitForConversationReady(
     if (routeId && routeId !== chatId) {
       throw new Error(`conversation route changed while loading: expected=${chatId} actual=${routeId}`);
     }
-    // ChatGPT's scrollable thread container differs between UI revisions.
-    // Move every scrollable descendant of main to its end, plus the document.
-    await page.evaluate(() => {
-      const roots = Array.from(document.querySelectorAll<HTMLElement>("main"));
-      for (const root of roots) {
-        if (!root.getClientRects().length || getComputedStyle(root).visibility === "hidden") continue;
-        for (const element of [root, ...Array.from(root.querySelectorAll<HTMLElement>("*"))]) {
-          if (element.scrollHeight > element.clientHeight + 80) element.scrollTop = element.scrollHeight;
-        }
+    // Explicit history operations may mount the terminal turn once, but never
+    // repeatedly scroll the user's pane while a response is streaming.
+    if (scrollToEnd) {
+      const current = await scrapeCurrentChat(page).catch(() => null);
+      if (current?.id === chatId && !current.isStreaming) {
+        await page.evaluate(() => {
+          const roots = Array.from(document.querySelectorAll<HTMLElement>('main .thread-scroll-container, main [data-mcp-app-scroll-host="true"]'));
+          const thread = roots.find(el => el.getClientRects().length && !el.closest('[inert]'));
+          if (thread) thread.scrollTop = thread.scrollHeight;
+        }).catch(() => undefined);
+        scrollToEnd = false;
       }
-      const scrolling = document.scrollingElement;
-      if (scrolling) scrolling.scrollTop = scrolling.scrollHeight;
-      window.scrollTo(0, document.body.scrollHeight);
-    }).catch(() => undefined);
+    }
     await page.waitForTimeout(500);
 
     const snapshot = await scrapeCurrentChat(page).catch(() => null);
@@ -4137,8 +4147,19 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       if (abort.signal.aborted) stop();
     }
   });
-  await runtime.context.addInitScript(installCodeRunnerButtons);
-  await runtime.context.addInitScript(installBrowserHookHeader);
+  const navigation = {...normalizedNavigation(cfg.appearance?.navigation, cfg.snapshots?.hotkey), origin:new URL(cfg.chatgpt.url).origin};
+  await runtime.context.exposeBinding("__ctlNavigationMessages", async (source, requested: string) => {
+    const page = source.page;
+    if (source.frame !== page.mainFrame() || page.isClosed() || new URL(page.url()).origin !== new URL(cfg.chatgpt.url).origin) return [];
+    const chatId = new URL(page.url()).pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
+    if (!chatId || chatId !== requested) return [];
+    const rows = await sql`SELECT id::text AS id FROM messages WHERE chat_id=${chatId}::uuid AND role='user' ORDER BY sequence,first_seen_at,id`;
+    return rows.map(row => ({id:row.id}));
+  });
+  await runtime.context.addInitScript(installChatNavigation, navigation);
+  const uiTheme = normalizedChatTheme(cfg.appearance);
+  await runtime.context.addInitScript(installCodeRunnerButtons, uiTheme.code);
+  await runtime.context.addInitScript(installBrowserHookHeader, uiTheme.hook);
   const appearanceCss = chatThemeCss(cfg.appearance);
   if (appearanceCss) await runtime.context.addInitScript(installChatTheme, appearanceCss);
 
@@ -4180,9 +4201,10 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   await runtime.context.addInitScript(installListeners, shortcutOptions);
 
   const attachPage = (page: Page) => {
+    void page.evaluate(installChatNavigation, navigation).catch(() => undefined);
     void page.evaluate(installListeners, shortcutOptions).catch(() => undefined);
-    void page.evaluate(installCodeRunnerButtons).catch(() => undefined);
-    void page.evaluate(installBrowserHookHeader).catch(() => undefined);
+    void page.evaluate(installCodeRunnerButtons, uiTheme.code).catch(() => undefined);
+    void page.evaluate(installBrowserHookHeader, uiTheme.hook).catch(() => undefined);
     if (appearanceCss) void page.evaluate(installChatTheme, appearanceCss).catch(() => undefined);
     const markWhenActuallyFocused = async () => {
       const focused = await page.evaluate(() =>
@@ -4212,7 +4234,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       if (new URL(page.url()).origin !== new URL(cfg.chatgpt.url).origin) return;
       hookHeaderBusy = true;
       try {
-        await page.evaluate(installBrowserHookHeader);
+        await page.evaluate(installBrowserHookHeader, uiTheme.hook);
         if (chatId) {
           const native = await page.locator('[data-app-shell-header-toolbar] .px-conversation-title-inline:visible').last().textContent({timeout:500}).catch(()=>null);
           if (native?.trim() && normalizeUuid(page.url()) === chatId) await sql`UPDATE chats SET title=${native.trim()},title_override=NULL WHERE id=${chatId}::uuid AND (title IS DISTINCT FROM ${native.trim()} OR title_override IS NOT NULL)`;
@@ -4224,7 +4246,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         if (page.isClosed() || normalizeUuid(page.url()) !== chatId) return;
         // The shell can be replaced during navigation; re-establish the bridge
         // before delivering status rather than silently dropping the update.
-        await page.evaluate(installBrowserHookHeader);
+        await page.evaluate(installBrowserHookHeader, uiTheme.hook);
         await page.evaluate(({ chatId, data }) => {
           const update = (window as any).__chatgptCtlHookHeaderUpdate;
           if (typeof update === "function") update(chatId, data);
@@ -4730,7 +4752,7 @@ function startControlServer(
             await page.goto(new URL(`/c/${chatId}`, cfg.chatgpt.url).toString(), {
               waitUntil: "domcontentloaded", timeout: cfg.browser?.navigation_timeout_ms ?? 45_000,
             });
-            await waitForConversationReady(page, chatId, cfg.browser?.navigation_timeout_ms ?? 45_000);
+            await waitForConversationOpen(page, chatId, cfg.browser?.navigation_timeout_ms ?? 45_000);
             await recordChatBrowser(sql, chatId, runtime.name);
           }
           // Navigating historical messages is never a new ZIP event.
@@ -4776,7 +4798,7 @@ function startControlServer(
           const page = existing?.page ?? await makePage(runtime);
           if (!existing) {
             await page.goto(new URL(`/c/${chatId}`,cfg.chatgpt.url).toString(), {waitUntil:"domcontentloaded"});
-            await waitForConversationReady(page,chatId);
+            await waitForConversationOpen(page,chatId);
           }
           await page.bringToFront();
           const headerTitle = page.locator('[data-app-shell-header-toolbar] .px-conversation-title-inline:visible').last();
@@ -4808,7 +4830,7 @@ function startControlServer(
           if (!alreadyOpen) {
             const target = new URL(`/c/${chatId}`, cfg.chatgpt.url).toString();
             await page.goto(target, { waitUntil: "domcontentloaded", timeout: cfg.browser?.navigation_timeout_ms ?? 45_000 });
-            await waitForConversationReady(page, chatId, cfg.browser?.navigation_timeout_ms ?? 45_000);
+            await waitForConversationOpen(page, chatId, cfg.browser?.navigation_timeout_ms ?? 45_000);
             await recordChatBrowser(sql, chatId, runtime.name);
           }
           // An already loaded pane is already past the expensive readiness gate.
@@ -4935,7 +4957,7 @@ function startControlServer(
               if (normalizeUuid(page.url()) !== requestedChatId) {
                 await page.goto(target, { waitUntil: "domcontentloaded", timeout: cfg.browser?.navigation_timeout_ms ?? 45_000 });
               }
-              await waitForConversationReady(page, requestedChatId, cfg.browser?.navigation_timeout_ms ?? 45_000);
+              await waitForConversationOpen(page, requestedChatId, cfg.browser?.navigation_timeout_ms ?? 45_000);
             }
             await recordChatBrowser(sql, requestedChatId, runtime.name);
           } else {
@@ -5331,6 +5353,7 @@ async function watch(cfg: Config, configPath: string) {
   const prevIncomplete = new Map<string, number>();
   const lastSeenChatByPage = new WeakMap<Page, string>();
   const readyChatByPage = new WeakMap<Page, string>();
+  const initialReadySamples = new WeakMap<Page, InitialReadySample>();
   const baselineAssistantTurnByChat = new Map<string, number | null>();
   const baselineUserTurnByChat = new Map<string, number | null>();
   const baselineUserMessageByChat = new Map<string, string | null>();
@@ -5683,8 +5706,13 @@ async function watch(cfg: Config, configPath: string) {
 
         await Promise.all(entries.map(async ({ runtime, page }) => {
           try {
+            // Explicit question navigation can mount previously unseen historical
+            // responses. Do not classify them as fresh or retry historical turns.
+            // Resume on the terminal viewport, so new completions can be seen.
+            if (await page.evaluate(() => (window as any).__ctlQuestionNavigationHistory === true).catch(() => false)) return;
             const chat = await scrapeCurrentChat(page);
             if (!chat) return;
+            if (await page.evaluate(() => (window as any).__ctlQuestionNavigationHistory === true).catch(() => false)) return;
             // Recover failed assistant generation before the full-history
             // readiness gate and before marking its response as completed.
             // No hook or next ctl send may proceed while the error is visible.
@@ -5720,15 +5748,24 @@ async function watch(cfg: Config, configPath: string) {
             if (chat.id !== previousId) {
               log.info(`[watch] pane chat=${chat.id} title="${chat.title}"`);
               lastSeenChatByPage.set(page, chat.id);
+              readyChatByPage.delete(page);
+              initialReadySamples.delete(page);
               sessionPersistence.schedule("poll-observed-route-change");
             }
             if (readyChatByPage.get(page) !== chat.id) {
-              // First observation of this route (including in-page navigation):
-              // scroll to the actual end and wait for a stable, completed history
-              // before persisting or considering any automation.
-              const readySnapshot = await waitForConversationReady(
-                page, chat.id, cfg.browser?.navigation_timeout_ms ?? 45_000
-              );
+              // Sample across ordinary polls instead of blocking every pane.
+              // Never scroll a pane for background initialization. A historical
+              // viewport cannot safely establish the latest ZIP baseline.
+              const nearEnd = await page.evaluate(isThreadNearEnd).catch(() => false);
+              const sample = nextInitialReadySample(initialReadySamples.get(page), chat, nearEnd, normalizeUuid(page.url()));
+              if (!sample) {
+                initialReadySamples.delete(page);
+                return;
+              }
+              initialReadySamples.set(page, sample);
+              if (sample.count < 3) return;
+              initialReadySamples.delete(page);
+              const readySnapshot = chat;
               await persistChat(sql, readySnapshot, settleMs, prevIncomplete, runtime.name);
               await indexChatFiles(sql, page, readySnapshot);
               const lastAssistant = [...readySnapshot.messages].reverse().find((message) => message.role === "assistant");

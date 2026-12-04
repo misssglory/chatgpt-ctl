@@ -1,3 +1,10 @@
+## v0.1.97 — Hierarchical appearance and nonblocking open
+
+- `config.toml` groups UI overrides under `appearance.chat`, `layout`, `user_message`, `composer`, `code` (including `bash`, `sql`, `output`), and `hook` (including `header`, `log`, `status`). Old flat appearance keys are accepted; nested keys take precedence. Composer border defaults to the user-message border. As before, `appearance.enabled` controls transcript/composer customization; code and hook controls remain available independently. Restart watcher and reload pages to apply configuration.
+- `ctl open` waits for the requested conversation and composer to mount, not for generation to finish. Opening a pane for rename, message jumps or send also uses this readiness check; send still respects its selected answer/hook wait mode. Explicit operations needing completed history retain their completion gate.
+- Background initialization samples completed snapshots over normal polls without scrolling. If an uninitialized pane is streaming or browsing historical turns, automatic hook baseline creation waits until a stable, completed terminal viewport is visible. This deliberately does not replay a response that was already generating when a pane first opened. Other panes continue polling. Explicit history operations can still scroll, and native ChatGPT follow behavior is unchanged.
+- No database migration. Root HTML snapshots remain excluded. Run the new regression checks with `bun run test:browser-ui`.
+
 ## v0.1.96 — Persistent hook status and glass logs
 
 - Root HTML diagnostic snapshots are omitted from this release.
@@ -1441,3 +1448,24 @@ its initial baseline deliberately ignores that existing artifact. Use
 ### v0.1.71: local-chatgpt assistant ownership fix
 
 The message scraper now accepts assistant nodes tagged with the active visible transcript's `local-chatgpt:` selection UUID, even when the URL uses a different canonical chat UUID. It continues excluding unrelated conversation surfaces. This fixes manual-hook readiness timeouts where a complete assistant ZIP is visible but `scrapeCurrentChat()` drops all assistant messages. Readiness timeout errors now include scraped message counts, assistant counts and streaming status.
+
+
+## v0.1.98 — question navigation rail and configurable chat hotkeys
+
+The watcher injects a page-scoped keyboard handler and a narrow clickable rail at the edge of the conversation. The larger dot and `current/total` counter follow the question at or immediately above the reading line. The rail uses PostgreSQL user message IDs in stored sequence order plus newly mounted DOM questions; it does not fetch message bodies. On incompletely indexed chats, counts/order may be incomplete until `ctl rescan -c CHAT` has indexed the conversation. Click any dot to navigate; unmounted turns are located by bounded incremental scrolling. Escape or manual wheel/touch input cancels a search. No background scrolling is performed. While navigating historical questions explicitly, ordinary automatic hook/retry polling is suspended for that page until it returns near the bottom, to avoid executing old attachments.
+
+```toml
+[appearance.navigation]
+enabled = true
+rail = true
+in_editors = false
+side = "right"
+color = "#923943"
+muted = "#666666"
+
+[appearance.navigation.hotkeys]
+previous = ["Ctrl+H", "Ctrl+Shift+ArrowUp"]
+next = ["Ctrl+Shift+ArrowDown"]
+```
+
+`previous` first jumps to the user question above the reading line, then to the preceding question. `next` jumps to the next user question. Bindings may be strings or arrays; use `"off"` or `[]` to disable an action. Duplicate bindings and conflicts with `[snapshots].hotkey` are rejected. Set `rail = false` to keep hotkeys without a rail. By default hotkeys do not intercept typing/editing in the composer, code editors or other editable controls; set `in_editors = true` to opt in. Native Chromium accelerators may take priority (especially Ctrl+H); the page handler cannot guarantee overriding browser chrome. Use Ctrl+Shift+Up/Down if necessary. Only controlled ChatGPT conversation routes are affected. Restart the watcher and reload the page after configuration changes. No database migration.

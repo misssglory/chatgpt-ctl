@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import { normalizedChatTheme, chatThemeCss } from '../src/browser-theme.mjs';
+const old = {enabled:true,question_border:'#123456',composer_opacity:.5,edge_margin:12};
+const tree = {enabled:true,user_message:{border:'#123456'},composer:{opacity:.5},layout:{edge_margin:12}};
+assert.deepEqual(normalizedChatTheme(old),normalizedChatTheme(tree));
+const customized = {...tree,composer:{background:'#112233',border:'#abcdef',opacity:.25,blur:4},code:{bash:{border:'#998877'}},hook:{status:{running:'#ffaa00'},log:{opacity:.4}}};
+const t=normalizedChatTheme(customized);
+assert.equal(t.code.bash_border,'#998877');assert.equal(t.hook.running,'#ffaa00');assert.equal(t.hook.opacity,.4);
+assert.match(chatThemeCss(customized),/#112233 25%/);assert.match(chatThemeCss(customized),/#abcdef/);assert.match(chatThemeCss(customized),/blur\(4px\)/);
+assert.equal(normalizedChatTheme({...old,user_message:{border:'#abcdef'}}).composer_border,'#abcdef');
+assert.throws(()=>normalizedChatTheme({hook:{log:{opacity:2}}}));assert.throws(()=>normalizedChatTheme({code:{bash:{border:'red'}}}));
+assert.equal(chatThemeCss({enabled:false}),'');
+console.log('browser theme regression tests passed');

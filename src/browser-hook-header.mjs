@@ -1,8 +1,8 @@
 /** Browser ChatGPT title toolbar augmentation. Runs in browser context. */
-export function installBrowserHookHeader() {
+export function installBrowserHookHeader(theme = {}) {
   const g = window;
   if (g.__chatgptCtlHookHeaderInstalled) return;
-  if (!document.documentElement) { document.addEventListener("DOMContentLoaded", installBrowserHookHeader, {once:true}); return; }
+  if (!document.documentElement) { document.addEventListener("DOMContentLoaded", () => installBrowserHookHeader(theme), {once:true}); return; }
   g.__chatgptCtlHookHeaderInstalled = true;
   let snapshot = null;
   let snapshotChat = "";
@@ -34,19 +34,19 @@ export function installBrowserHookHeader() {
   style.textContent = `
     #chatgpt-ctl-hook-header { display:flex; align-items:center; gap:7px; flex:0 1 auto; min-width:0; max-width:min(65vw,950px); pointer-events:auto; position:relative; font:11px/1.35 ui-monospace,SFMono-Regular,Consolas,monospace; color:#b8c4ce; }
     #chatgpt-ctl-hook-header[data-fallback="true"] { position:fixed; top:48px; right:12px; z-index:2147483639; max-width:calc(100vw - 24px); }
-    #chatgpt-ctl-hook-header .ctl-hook-summary { background:#000; border:1px solid #38404a; border-radius:6px; padding:4px 7px; cursor:pointer; display:flex; align-items:center; gap:6px; min-width:0; max-width:100%; }
-    #chatgpt-ctl-hook-header .ctl-hook-summary:focus-visible { outline:2px solid #73b5e0; }
+    #chatgpt-ctl-hook-header .ctl-hook-summary { background:${theme.background ?? "#000000"}; border:1px solid #38404a; border-radius:6px; padding:4px 7px; cursor:pointer; display:flex; align-items:center; gap:6px; min-width:0; max-width:100%; }
+    #chatgpt-ctl-hook-header .ctl-hook-summary:focus-visible { outline:2px solid ${theme.idle ?? "#73b5e0"}; }
     #chatgpt-ctl-hook-header .ctl-hook-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-    #chatgpt-ctl-hook-header[data-status="running"] .ctl-hook-summary { border-color:#c49c47; color:#f1d08c; }
-    #chatgpt-ctl-hook-header[data-status="failed"] .ctl-hook-summary { border-color:#b7545e; color:#ff9ea9; }
-    #chatgpt-ctl-hook-header[data-status="completed"] .ctl-hook-summary { border-color:#457965; color:#8dd8b1; }
-    #chatgpt-ctl-hook-log { position:fixed; z-index:2147483640; width:min(80vw,780px); max-height:50vh; overflow:auto; background:linear-gradient(155deg,#ffffff0d,transparent 55%),rgba(0,0,0,.78); backdrop-filter:blur(18px) saturate(135%); color:#cfd7df; border:1px solid var(--ctl-log-border,#73b5e0); border-radius:8px; padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; box-shadow:inset 0 1px 0 #ffffff17,0 12px 35px #000b; font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; }
-    #chatgpt-ctl-hook-log .ctl-hook-log-head { position:sticky; top:-10px; background:rgba(0,0,0,.88); backdrop-filter:blur(18px); padding:0 0 7px; border-bottom:1px solid var(--ctl-log-border,#73b5e0); margin-bottom:8px; color:#93acc3; }
-    #chatgpt-ctl-hook-log[data-status="running"] { --ctl-log-border:#c49c47; }
-    #chatgpt-ctl-hook-log[data-status="failed"] { --ctl-log-border:#b7545e; }
-    #chatgpt-ctl-hook-log[data-status="completed"] { --ctl-log-border:#56d48b; }
-    #chatgpt-ctl-hook-log[data-status="aborted"] { --ctl-log-border:#b78cff; }
-    #chatgpt-ctl-hook-header[data-status="aborted"] .ctl-hook-summary { border-color:#b78cff; color:#cbaaff; }
+    #chatgpt-ctl-hook-header[data-status="running"] .ctl-hook-summary { border-color:${theme.running ?? "#c49c47"}; color:#f1d08c; }
+    #chatgpt-ctl-hook-header[data-status="failed"] .ctl-hook-summary { border-color:${theme.failed ?? "#b7545e"}; color:#ff9ea9; }
+    #chatgpt-ctl-hook-header[data-status="completed"] .ctl-hook-summary { border-color:${theme.completed ?? "#56d48b"}; color:#8dd8b1; }
+    #chatgpt-ctl-hook-log { position:fixed; z-index:2147483640; width:min(80vw,780px); max-height:50vh; overflow:auto; background:linear-gradient(155deg,#ffffff0d,transparent 55%),color-mix(in srgb, ${theme.log_background ?? "#000000"} ${(theme.opacity ?? .78)*100}%, transparent); backdrop-filter:blur(${theme.blur ?? 18}px) saturate(135%); color:#cfd7df; border:${theme.border_width ?? 1}px solid var(--ctl-log-border,${theme.idle ?? "#73b5e0"}); border-radius:8px; padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; box-shadow:inset 0 1px 0 #ffffff17,0 12px 35px #000b; font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; }
+    #chatgpt-ctl-hook-log .ctl-hook-log-head { position:sticky; top:-10px; background:color-mix(in srgb, ${theme.log_background ?? "#000000"} 88%, transparent); backdrop-filter:blur(${theme.blur ?? 18}px); padding:0 0 7px; border-bottom:1px solid var(--ctl-log-border,${theme.idle ?? "#73b5e0"}); margin-bottom:8px; color:#93acc3; }
+    #chatgpt-ctl-hook-log[data-status="running"] { --ctl-log-border:${theme.running ?? "#c49c47"}; }
+    #chatgpt-ctl-hook-log[data-status="failed"] { --ctl-log-border:${theme.failed ?? "#b7545e"}; }
+    #chatgpt-ctl-hook-log[data-status="completed"] { --ctl-log-border:${theme.completed ?? "#56d48b"}; }
+    #chatgpt-ctl-hook-log[data-status="aborted"] { --ctl-log-border:${theme.aborted ?? "#b78cff"}; }
+    #chatgpt-ctl-hook-header[data-status="aborted"] .ctl-hook-summary { border-color:${theme.aborted ?? "#b78cff"}; color:#cbaaff; }
     #chatgpt-ctl-hook-log .ctl-hook-log-line { margin:2px 0; }
     #chatgpt-ctl-hook-log .ctl-hook-log-time { color:#81909b; }
   `;

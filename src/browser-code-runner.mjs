@@ -2,7 +2,7 @@
  * Browser-side, opt-in code block controls. Called using Playwright addInitScript
  * and evaluate: must remain self-contained (no closure dependencies).
  */
-export function installCodeRunnerButtons() {
+export function installCodeRunnerButtons(theme = {}) {
   const w = window;
   if (w.__chatgptCtlCodeRunnerInstalled) return;
   w.__chatgptCtlCodeRunnerInstalled = true;
@@ -51,55 +51,55 @@ export function installCodeRunnerButtons() {
     const style = document.createElement('style');
     style.id = cssId;
     style.textContent = `
-      [data-ctl-code-language] {background:#000!important;border:1px solid var(--ctl-code-border)!important;border-radius:8px;box-sizing:border-box;}
+      [data-ctl-code-language] {background:${theme.background ?? "#000000"}!important;border:${theme.border_width ?? 1}px solid var(--ctl-code-border)!important;border-radius:8px;box-sizing:border-box;}
       [data-ctl-code-language] pre, [data-ctl-code-language] [data-code-block-content], [data-ctl-code-language] [data-code-block-controls],
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls]),
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::before,
-      [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::after {background:#000!important;}
+      [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::after {background:${theme.background ?? "#000000"}!important;}
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls]) {box-shadow:none!important;}
-      [data-ctl-code-language="bash"] {--ctl-code-border:#56d48b;}
-      [data-ctl-code-language="sql"] {--ctl-code-border:#b78cff;}
-      .ctl-run-history {margin:8px 0 12px;border:1px solid #444;border-radius:8px;background:#000;}
+      [data-ctl-code-language="bash"] {--ctl-code-border:${theme.bash_border ?? "#56d48b"};}
+      [data-ctl-code-language="sql"] {--ctl-code-border:${theme.sql_border ?? "#b78cff"};}
+      .ctl-run-history {margin:8px 0 12px;border:1px solid #444;border-radius:8px;background:${theme.background ?? "#000000"};}
       .ctl-run-history-nav {display:flex;gap:4px;overflow-x:auto;padding:6px;}
       .ctl-run-history-nav button {white-space:nowrap;color:#aaa;border:1px solid #555;border-radius:5px;padding:4px 8px;font:11px monospace;}
-      .ctl-run-history-nav button[aria-selected="true"] {color:#fff;border-color:#84bfff;}
-      .ctl-run-history-nav button[data-included="true"] {color:#56d48b;}
+      .ctl-run-history-nav button[aria-selected="true"] {color:#fff;border-color:${theme.active ?? "#84bfff"};}
+      .ctl-run-history-nav button[data-included="true"] {color:${theme.selected ?? "#56d48b"};}
       .ctl-run-history [hidden] {display:none!important;}
-      .chatgpt-ctl-stream .stream-tab[data-included="true"] {box-shadow:inset 0 -2px #56d48b;color:#56d48b;}
+      .chatgpt-ctl-stream .stream-tab[data-included="true"] {box-shadow:inset 0 -2px ${theme.selected ?? "#56d48b"};color:${theme.selected ?? "#56d48b"};}
       @keyframes chatgpt-ctl-run-spin { to { transform: rotate(360deg); } }
       @keyframes chatgpt-ctl-share-selected { 0% { transform:scale(.88); } 70% { transform:scale(1.09); } 100% { transform:scale(1); } }
       [data-chatgpt-ctl-run] { display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;padding:2px 5px;border:1px solid currentColor;border-radius:6px;cursor:pointer;font:inherit;line-height:1; }
       [data-chatgpt-ctl-run]:disabled { opacity:.7;cursor:progress; }
       .chatgpt-ctl-run-spinner { width:13px;height:13px;display:inline-block;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:chatgpt-ctl-run-spin .7s linear infinite; }
       [data-chatgpt-ctl-run-status] { font:inherit;font-size:12px;white-space:nowrap;opacity:.92;font-variant-numeric:tabular-nums; }
-      .chatgpt-ctl-stream { margin:8px 0 12px;border:1px solid #444;border-radius:8px;background:#0c0c0c;color:#ddd;overflow:hidden; }
+      .chatgpt-ctl-stream { margin:8px 0 12px;border:1px solid #444;border-radius:8px;background:${theme.output_background ?? "#0c0c0c"};color:#ddd;overflow:hidden; }
       .chatgpt-ctl-stream summary { cursor:pointer;padding:7px 10px;font:12px monospace;color:#aaa;user-select:none; }
       .chatgpt-ctl-stream pre { margin:0;padding:10px;overflow:auto;max-height:350px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.45 monospace; }
-      .chatgpt-ctl-stream .stream-stderr { color:#ff9b9b; }
+      .chatgpt-ctl-stream .stream-stderr { color:${theme.stderr ?? "#ff9b9b"}; }
       .chatgpt-ctl-stream .stream-tabs { display:flex;gap:4px;padding:5px 8px;background:#191919; }
       .chatgpt-ctl-stream .stream-tab { background:transparent;border:1px solid #444;border-radius:5px;padding:4px 8px;color:#aaa;cursor:pointer;font:11px monospace; }
-      .chatgpt-ctl-stream .stream-tab[aria-selected="true"] { border-color:#84bfff;color:#fff;background:#303044; }
-      .chatgpt-ctl-stream .stream-tab[data-stream="stderr"] { color:#ff9b9b; }
+      .chatgpt-ctl-stream .stream-tab[aria-selected="true"] { border-color:${theme.active ?? "#84bfff"};color:#fff;background:#303044; }
+      .chatgpt-ctl-stream .stream-tab[data-stream="stderr"] { color:${theme.stderr ?? "#ff9b9b"}; }
       .chatgpt-ctl-stream .stream-share { display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:26px;padding:4px 6px;border:1px solid #444;border-radius:6px;background:#1a1a1a;color:#858585;cursor:pointer;transition:background-color .15s,color .15s,border-color .15s,box-shadow .15s; }
       .chatgpt-ctl-stream .stream-share svg { width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round; }
-      .chatgpt-ctl-stream .stream-share[aria-pressed="true"] { color:#56d48b;background:#173527;border-color:#56d48b;box-shadow:0 0 0 1px #56d48b33; }
+      .chatgpt-ctl-stream .stream-share[aria-pressed="true"] { color:${theme.selected ?? "#56d48b"};background:#173527;border-color:${theme.selected ?? "#56d48b"};box-shadow:0 0 0 1px ${theme.selected ?? "#56d48b"}33; }
       .chatgpt-ctl-stream .stream-share.share-flash { animation:chatgpt-ctl-share-selected .22s ease-out; }
       @media (prefers-reduced-motion:reduce) { .chatgpt-ctl-stream .stream-share.share-flash { animation:none; } }
-      .chatgpt-ctl-stream .stream-share:hover { border-color:#84bfff; }
+      .chatgpt-ctl-stream .stream-share:hover { border-color:${theme.active ?? "#84bfff"}; }
       .chatgpt-ctl-stream .stream-share[aria-pressed="true"]:hover { border-color:#8ef0b0; }
-      .chatgpt-ctl-stream .stream-share:focus-visible { outline:2px solid #84bfff;outline-offset:2px; }
+      .chatgpt-ctl-stream .stream-share:focus-visible { outline:2px solid ${theme.active ?? "#84bfff"};outline-offset:2px; }
       .chatgpt-ctl-stream .stream-share:disabled { opacity:.5;cursor:progress; }
       .chatgpt-ctl-stream pre[hidden] { display:none; }
       .chatgpt-ctl-stream .stream-tab-count { opacity:.8; }
       [data-chatgpt-ctl-edit] { display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;padding:2px 6px;border:1px solid #555;border-radius:6px;cursor:pointer;background:transparent;color:#aaa;font:inherit;line-height:1; }
-      [data-chatgpt-ctl-edit][aria-pressed="true"], [data-chatgpt-ctl-edit][data-modified="true"] { color:#84bfff;border-color:#84bfff; }
+      [data-chatgpt-ctl-edit][aria-pressed="true"], [data-chatgpt-ctl-edit][data-modified="true"] { color:${theme.active ?? "#84bfff"};border-color:${theme.active ?? "#84bfff"}; }
       .chatgpt-ctl-edited-preview { margin:0;padding:12px;white-space:pre;overflow:auto;max-height:60vh;font:12px/1.5 monospace;user-select:text;cursor:text; }
       .chatgpt-ctl-original-hidden { display:none!important; }
       .chatgpt-ctl-editor { margin:8px 0 12px;padding:10px;border:1px solid #555;border-radius:8px;background:#111; }
       .chatgpt-ctl-editor textarea { display:block;box-sizing:border-box;width:100%;min-height:110px;max-height:60vh;resize:vertical;background:#0b0b0b;color:#eee;border:1px solid #555;border-radius:5px;padding:9px;font:12px/1.5 monospace;white-space:pre;tab-size:2; }
       .chatgpt-ctl-editor-actions { display:flex;align-items:center;gap:8px;margin-top:8px; }
       .chatgpt-ctl-editor-actions button { padding:4px 10px;background:#222;color:#ddd;border:1px solid #555;border-radius:5px;cursor:pointer;font:12px monospace; }
-      .chatgpt-ctl-editor-actions button:first-child { border-color:#84bfff;color:#84bfff; }
+      .chatgpt-ctl-editor-actions button:first-child { border-color:${theme.active ?? "#84bfff"};color:${theme.active ?? "#84bfff"}; }
       .chatgpt-ctl-editor-hint { color:#999;font:11px monospace;margin:0 0 8px; }
 
     `;
@@ -407,7 +407,7 @@ export function installCodeRunnerButtons() {
       if (!lang) continue;
       root.dataset.ctlCodeLanguage = lang;
       const label = languageLabel(root);
-      if (label) label.style.setProperty('color', lang === 'sql' ? '#b78cff' : '#56d48b', 'important');
+      if (label) label.style.setProperty('color', lang === 'sql' ? (theme.sql_border ?? '#b78cff') : (theme.bash_border ?? '#56d48b'), 'important');
       const controls = root.querySelector('[data-code-block-controls="true"]');
       if (!controls || controls.querySelector('[data-chatgpt-ctl-run]')) continue;
       const edit = document.createElement('button');

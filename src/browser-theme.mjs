@@ -2,18 +2,37 @@
 const HEX = /^#[0-9a-fA-F]{6}$/;
 
 export function normalizedChatTheme(raw = {}) {
+  const chat = raw.chat ?? {};
+  const user = raw.user_message ?? {};
+  const composer = raw.composer ?? {};
+  const layout = raw.layout ?? {};
+  const code = raw.code ?? {};
+  const hook = raw.hook ?? {};
+  const log = hook.log ?? {};
   const theme = {
     enabled: raw.enabled ?? false,
-    background: raw.background ?? '#000000',
-    question_background: raw.question_background ?? '#000000',
-    question_border: raw.question_border ?? '#923943',
-    question_border_width: raw.question_border_width ?? 1,
-    font_family: raw.font_family ?? 'JetBrainsMono Nerd Font',
-    full_width: raw.full_width ?? true,
-    edge_margin: raw.edge_margin ?? 8,
-    composer_opacity: raw.composer_opacity ?? 0.78,
-    composer_blur: raw.composer_blur ?? 18,
+    background: chat.background ?? raw.background ?? '#000000',
+    question_background: user.background ?? raw.question_background ?? '#000000',
+    question_border: user.border ?? raw.question_border ?? '#923943',
+    question_border_width: user.border_width ?? raw.question_border_width ?? 1,
+    font_family: chat.font_family ?? raw.font_family ?? 'JetBrainsMono Nerd Font',
+    full_width: layout.full_width ?? raw.full_width ?? true,
+    edge_margin: layout.edge_margin ?? raw.edge_margin ?? 8,
+    composer_opacity: composer.opacity ?? raw.composer_opacity ?? 0.78,
+    composer_blur: composer.blur ?? raw.composer_blur ?? 18,
   };
+  theme.composer_background = composer.background ?? '#000000';
+  theme.composer_border = composer.border ?? theme.question_border;
+  theme.composer_border_width = composer.border_width ?? theme.question_border_width;
+  theme.code = { background: code.background ?? '#000000', bash_border: code.bash?.border ?? '#56d48b', sql_border: code.sql?.border ?? '#b78cff', border_width: code.border_width ?? 1, output_background: code.output?.background ?? '#0c0c0c', selected: code.output?.selected ?? '#56d48b', active: code.output?.active ?? '#84bfff', stderr: code.output?.stderr ?? '#ff9b9b' };
+  theme.hook = { background: hook.header?.background ?? '#000000', log_background: log.background ?? '#000000', opacity: log.opacity ?? 0.78, blur: log.blur ?? 18, border_width: log.border_width ?? 1, idle: hook.status?.idle ?? '#73b5e0', running: hook.status?.running ?? '#c49c47', completed: hook.status?.completed ?? '#56d48b', failed: hook.status?.failed ?? '#b7545e', aborted: hook.status?.aborted ?? '#b78cff' };
+  const checkColor = (name, value) => { if (typeof value !== 'string' || !HEX.test(value)) throw new Error(`appearance.${name} must be a #RRGGBB color`); };
+  for (const [k,v] of Object.entries(theme.code)) if (k !== 'border_width') checkColor(`code.${k}`,v);
+  for (const [k,v] of Object.entries(theme.hook)) if (!['opacity','blur','border_width'].includes(k)) checkColor(`hook.${k}`,v);
+  for (const k of ['composer_background','composer_border']) checkColor(k,theme[k]);
+  for (const [name,value,max] of [['composer.border_width',theme.composer_border_width,8],['code.border_width',theme.code.border_width,8],['hook.log.border_width',theme.hook.border_width,8],['hook.log.opacity',theme.hook.opacity,1],['hook.log.blur',theme.hook.blur,64]]) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > max) throw new Error(`appearance.${name} must be 0..${max}`);
+  }
   if (typeof theme.enabled !== 'boolean') throw new Error('appearance.enabled must be boolean');
   for (const key of ['background', 'question_background', 'question_border']) {
     if (typeof theme[key] !== 'string' || !HEX.test(theme[key]))
@@ -77,8 +96,8 @@ main[data-app-shell-main-surface] [data-chatgpt-composer] [class*="ComposerLayou
 main [data-composer-surface-variant]:has([data-composer-markdown]),
 main form [data-composer-surface-variant],
 main form [class*="bg-token-bg-primary"]:has(#prompt-textarea) {
-  background: linear-gradient(155deg, rgba(255,255,255,.065), transparent 55%), rgba(0,0,0,${options.composer_opacity}) !important;
-  border: ${options.question_border_width}px solid ${options.question_border} !important;
+  background: linear-gradient(155deg, rgba(255,255,255,.065), transparent 55%), color-mix(in srgb, ${options.composer_background} ${options.composer_opacity * 100}%, transparent) !important;
+  border: ${options.composer_border_width}px solid ${options.composer_border} !important;
   border-radius: 18px !important;
   backdrop-filter: blur(${options.composer_blur}px) saturate(135%) !important;
   box-shadow: inset 0 1px 0 rgba(255,255,255,.09), 0 5px 22px rgba(0,0,0,.3) !important;

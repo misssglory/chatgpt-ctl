@@ -1,4 +1,4 @@
-# chatgpt-history-watcher v0.1.0
+# chatgpt-history-watcher v0.1.98
 #
 # Login flow (same idea as fomo-trending-watcher):
 #   1. bun run login   → launches NORMAL Chromium with --user-data-dir=profile
@@ -37,15 +37,71 @@ selector_timeout_ms = 20000
 # Colors use #RRGGBB. Font family must be installed locally (fc-list | rg JetBrains).
 [appearance]
 enabled = true
+
+[appearance.chat]
 background = "#000000"
-question_background = "#000000"
-question_border = "#923943"
-question_border_width = 1
 font_family = "JetBrainsMono Nerd Font"
+
+[appearance.layout]
 full_width = true
 edge_margin = 8
-composer_opacity = 0.38
-composer_blur = 10
+
+[appearance.user_message]
+background = "#000000"
+border = "#923943"
+border_width = 1
+
+[appearance.composer]
+background = "#000000"
+# Omit border and border_width to inherit user_message settings.
+opacity = 0.78
+blur = 18
+
+[appearance.code]
+background = "#000000"
+border_width = 1
+
+[appearance.code.bash]
+border = "#56d48b"
+
+[appearance.code.sql]
+border = "#b78cff"
+
+[appearance.code.output]
+background = "#0c0c0c"
+selected = "#56d48b"
+active = "#84bfff"
+stderr = "#ff9b9b"
+
+[appearance.hook.header]
+background = "#000000"
+
+[appearance.hook.log]
+background = "#000000"
+opacity = 0.78
+blur = 18
+border_width = 1
+
+[appearance.hook.status]
+idle = "#73b5e0"
+running = "#c49c47"
+completed = "#56d48b"
+failed = "#b7545e"
+aborted = "#b78cff"
+
+# Per-chat keyboard navigation and question rail. Browser-reserved keys may
+# never reach the page; the arrow-key alternatives work inside the transcript.
+[appearance.navigation]
+enabled = true
+rail = true
+in_editors = false
+side = "right"
+color = "#923943"
+muted = "#666666"
+
+[appearance.navigation.hotkeys]
+previous = ["Ctrl+H", "Ctrl+Shift+ArrowUp"]
+next = ["Ctrl+Shift+ArrowDown"]
 
 [database]
 # libpq-style connection string or discrete fields below.
