@@ -1,3 +1,10 @@
+## v0.1.91 — Edit Bash/SQL before running in the browser
+
+- Pencil edit button beside each Bash/SQL play button, with Save, Reset and Cancel.
+- Saved edited executable copies are stored per chat and original code in browser localStorage, surviving page and watcher restart.
+- Original assistant message and code block remain unchanged; Play uses the saved edited copy.
+- Existing streaming stdout/stderr, share controls, and `ctl watch` are preserved.
+
 ## v0.1.90 — Browser title-bar hook status and expandable lifecycle logs
 
 - Display latest downloaded ZIP, ZIP age, running/completed/failed status, total elapsed time, current hook stage and stage elapsed **beside the conversation title in the controlled ChatGPT browser**.
