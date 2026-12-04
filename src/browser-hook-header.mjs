@@ -40,8 +40,13 @@ export function installBrowserHookHeader() {
     #chatgpt-ctl-hook-header[data-status="running"] .ctl-hook-summary { border-color:#c49c47; color:#f1d08c; }
     #chatgpt-ctl-hook-header[data-status="failed"] .ctl-hook-summary { border-color:#b7545e; color:#ff9ea9; }
     #chatgpt-ctl-hook-header[data-status="completed"] .ctl-hook-summary { border-color:#457965; color:#8dd8b1; }
-    #chatgpt-ctl-hook-log { position:fixed; z-index:2147483640; width:min(80vw,780px); max-height:50vh; overflow:auto; background:#101318; color:#cfd7df; border:1px solid #414a55; border-radius:8px; padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; box-shadow:0 12px 35px #000b; font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; }
-    #chatgpt-ctl-hook-log .ctl-hook-log-head { position:sticky; top:-10px; background:#101318; padding:0 0 7px; border-bottom:1px solid #313943; margin-bottom:8px; color:#93acc3; }
+    #chatgpt-ctl-hook-log { position:fixed; z-index:2147483640; width:min(80vw,780px); max-height:50vh; overflow:auto; background:linear-gradient(155deg,#ffffff0d,transparent 55%),rgba(0,0,0,.78); backdrop-filter:blur(18px) saturate(135%); color:#cfd7df; border:1px solid var(--ctl-log-border,#73b5e0); border-radius:8px; padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; box-shadow:inset 0 1px 0 #ffffff17,0 12px 35px #000b; font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; }
+    #chatgpt-ctl-hook-log .ctl-hook-log-head { position:sticky; top:-10px; background:rgba(0,0,0,.88); backdrop-filter:blur(18px); padding:0 0 7px; border-bottom:1px solid var(--ctl-log-border,#73b5e0); margin-bottom:8px; color:#93acc3; }
+    #chatgpt-ctl-hook-log[data-status="running"] { --ctl-log-border:#c49c47; }
+    #chatgpt-ctl-hook-log[data-status="failed"] { --ctl-log-border:#b7545e; }
+    #chatgpt-ctl-hook-log[data-status="completed"] { --ctl-log-border:#56d48b; }
+    #chatgpt-ctl-hook-log[data-status="aborted"] { --ctl-log-border:#b78cff; }
+    #chatgpt-ctl-hook-header[data-status="aborted"] .ctl-hook-summary { border-color:#b78cff; color:#cbaaff; }
     #chatgpt-ctl-hook-log .ctl-hook-log-line { margin:2px 0; }
     #chatgpt-ctl-hook-log .ctl-hook-log-time { color:#81909b; }
   `;
@@ -125,6 +130,7 @@ export function installBrowserHookHeader() {
     if(button) { button.setAttribute('aria-expanded',String(expanded)); button.title = parts.join(' · ') + '\nClick to expand hook lifecycle logs'; }
     if (!expanded) { pane?.remove(); pane=null; return; }
     if (!pane || !pane.isConnected) { pane=document.createElement('div'); pane.id='chatgpt-ctl-hook-log'; pane.className='ctl-hook-log'; document.body.append(pane); }
+    pane.dataset.status = progress?.status || "idle";
     positionLog(root);
     const events=snapshot?.events || [];
     const lines=events.map(e=>{ const time=e.at ? new Date(e.at).toLocaleTimeString() : ''; const d=e.detail || ''; return `${time}  ${e.label}${e.elapsed_ms != null ? ` (${duration(e.elapsed_ms)})` : ''}${d ? `\n  ${d}` : ''}`; });

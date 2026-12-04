@@ -1,3 +1,10 @@
+## v0.1.96 — Persistent hook status and glass logs
+
+- Root HTML diagnostic snapshots are omitted from this release.
+- Hook log popup uses translucent black glass and status-colored borders.
+- The watcher creates `chat_hook_status` automatically and restores progress, ZIP provenance and bounded lifecycle logs before opening browser panes. Writes are serialized per chat and terminal hook paths wait for pending writes. Legacy archive metadata is imported on demand; the automatic ZIP eligibility cursor remains on disk.
+- A hook left running by an earlier watcher is marked aborted on restart (completion is unknown); it is not automatically rerun by status restoration.
+
 ## v0.1.95 — Browser surface and hook archive status fixes
 
 - Paint the executable code header itself black, including sticky header layers.

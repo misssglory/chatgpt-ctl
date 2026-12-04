@@ -256,11 +256,69 @@ type HookProgress = {
   zip_saved_at?: string;
   error?: string;
 };
-// Live hook state is intentionally in-memory; successful ZIP provenance remains on disk.
+// Live maps are backed by PostgreSQL; the automatic ZIP eligibility cursor remains separate.
 // A bounded per-chat event timeline is shared by the /hook/status API and ctl watch.
 type HookTraceEvent = { at: string; label: string; detail: string; elapsed_ms?: number };
 const hookProgressByChat = new Map<string, HookProgress>();
 const hookTraceByChat = new Map<string, HookTraceEvent[]>();
+const hookArchiveByChat = new Map<string, HookArchiveStatus>();
+let hookStateSql: Sql | undefined;
+const hookStateWrites = new Map<string, Promise<void>>();
+const hookStateDirty = new Set<string>();
+const HOOK_STATE_SCHEMA = `CREATE TABLE IF NOT EXISTS chat_hook_status (
+  chat_id uuid PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+  progress jsonb,
+  latest_zip jsonb,
+  events jsonb NOT NULL DEFAULT '[]'::jsonb,
+  updated_at timestamptz NOT NULL DEFAULT now()
+)`;
+
+// Snapshot at enqueue time and serialize writes per chat. A slower earlier
+// write must never overwrite a later terminal state.
+function persistHookState(chatId: string): Promise<void> {
+  const sql = hookStateSql;
+  if (!sql) return Promise.resolve();
+  const progress = structuredClone(hookProgressByChat.get(chatId) ?? null);
+  const archive = structuredClone(hookArchiveByChat.get(chatId) ?? null);
+  const events = structuredClone(hookTraceByChat.get(chatId) ?? []);
+  const prior = hookStateWrites.get(chatId) ?? Promise.resolve();
+  const pending = prior.then(async () => {
+    await sql`INSERT INTO chat_hook_status(chat_id, progress, latest_zip, events)
+      VALUES (${chatId}::uuid, ${sql.json(progress)}, ${sql.json(archive)}, ${sql.json(events)})
+      ON CONFLICT(chat_id) DO UPDATE SET progress=EXCLUDED.progress,
+        latest_zip=EXCLUDED.latest_zip, events=EXCLUDED.events, updated_at=now()`;
+    hookStateDirty.delete(chatId);
+  }).catch(error => {
+    hookStateDirty.add(chatId);
+    log.error(`[hook-state] persist failed chat=${chatId}: ${formatError(error)}`);
+  });
+  hookStateWrites.set(chatId, pending);
+  void pending.then(() => { if (hookStateWrites.get(chatId) === pending) hookStateWrites.delete(chatId); });
+  return pending;
+}
+
+async function restoreHookStates(sql: Sql): Promise<void> {
+  await sql.unsafe(HOOK_STATE_SCHEMA);
+  const rows = await sql`SELECT chat_id, progress, latest_zip, events FROM chat_hook_status`;
+  hookStateSql = sql;
+  for (const row of rows) {
+    const id = String(row.chat_id);
+    if (row.progress) hookProgressByChat.set(id, row.progress as HookProgress);
+    if (row.latest_zip) hookArchiveByChat.set(id, row.latest_zip as HookArchiveStatus);
+    if (Array.isArray(row.events)) hookTraceByChat.set(id, row.events as HookTraceEvent[]);
+    // Never claim a process from an earlier watcher is still being monitored.
+    if (hookProgressByChat.get(id)?.status === "running") {
+      finishHookProgress(id, "aborted", "Watcher restarted before hook completion was recorded");
+    }
+  }
+  await Promise.all(hookStateWrites.values());
+  log.info(`[hook-state] restored ${rows.length} chat status record(s)`);
+}
+
+async function flushHookStates(): Promise<void> {
+  await Promise.all(hookStateWrites.values());
+  await Promise.all(Array.from(hookStateDirty, persistHookState));
+}
 const MAX_HOOK_TRACE_EVENTS = 120;
 const MAX_HOOK_TRACE_CHARS = 30_000;
 const MAX_HOOK_TRACE_TOTAL_CHARS = 180_000;
@@ -276,6 +334,7 @@ function recordHookTrace(chatId: string, label: string, detail = "", elapsedMs?:
     total -= removed.label.length + removed.detail.length;
   }
   hookTraceByChat.set(chatId, events);
+  void persistHookState(chatId);
 }
 function hookTraceStats(events: HookTraceEvent[]): { lines: number; words: number } {
   const text = events.map(event => `${event.label} ${event.detail}`).join("\n");
@@ -2956,11 +3015,10 @@ async function persistSuccessfulZip(directory: string, chatId: string, assistant
 
 // Display provenance is deliberately separate from the automatic eligibility cursor.
 type HookArchiveStatus = { label: string; saved_at: string };
-const hookArchiveByChat = new Map<string, HookArchiveStatus>();
 function hookArchiveStatusPath(directory: string, chatId: string): string {
   return path.join(directory, `hook-archive-${chatId}.json`);
 }
-async function rememberHookArchive(directory: string, chatId: string, archive: string): Promise<void> {
+async function rememberHookArchive(_directory: string, chatId: string, archive: string): Promise<void> {
   const info = await stat(archive);
   const status = { label: path.basename(archive), saved_at: info.mtime.toISOString() };
   hookArchiveByChat.set(chatId, status);
@@ -2969,25 +3027,26 @@ async function rememberHookArchive(directory: string, chatId: string, archive: s
     progress.zip = status.label;
     progress.zip_saved_at = status.saved_at;
   }
-  const destination = hookArchiveStatusPath(directory, chatId);
-  const temporary = `${destination}.${crypto.randomUUID()}.tmp`;
-  try {
-    await mkdir(directory, { recursive: true });
-    await writeFile(temporary, JSON.stringify(status) + "\n", { mode: 0o600 });
-    await rename(temporary, destination);
-  } catch (error) {
-    log.warn(`[hook] cannot persist archive display status chat=${chatId}: ${formatError(error)}`);
-  } finally { await rm(temporary, { force: true }).catch(() => undefined); }
+  await persistHookState(chatId);
 }
 async function latestHookArchive(directory: string, chatId: string): Promise<HookArchiveStatus | null> {
+  const known = hookArchiveByChat.get(chatId);
+  if (known) return known;
   const cursor = (await loadSuccessfulZips(directory))[chatId];
   let persisted: HookArchiveStatus | null = null;
   try {
     const value = JSON.parse(await readFile(hookArchiveStatusPath(directory, chatId), "utf8"));
     if (typeof value.label === "string" && Number.isFinite(Date.parse(value.saved_at))) persisted = value;
   } catch { /* Older installations have no display record yet. */ }
-  const actual = hookArchiveByChat.get(chatId) ?? persisted;
-  return actual ?? (cursor ? { label: cursor.label, saved_at: cursor.savedAt } : null);
+  // A concurrent hook may have recorded the actual archive while reading disk.
+  const actual = hookArchiveByChat.get(chatId);
+  if (actual) return actual;
+  const legacy = persisted ?? (cursor ? { label: cursor.label, saved_at: cursor.savedAt } : null);
+  if (legacy) {
+    hookArchiveByChat.set(chatId, legacy);
+    await persistHookState(chatId);
+  }
+  return legacy;
 }
 
 /** Return only controls provably owned by an assistant message in this chat. */
@@ -4493,6 +4552,7 @@ function startControlServer(
         const chatId = normalizeUuid(url.searchParams.get("chat_id") || "");
         if (!chatId) return Response.json({ error: "valid chat_id required" }, { status: 400 });
         const hook = await loadChatHook(sql, chatId);
+        if (hookStateDirty.has(chatId) && !hookStateWrites.has(chatId)) await persistHookState(chatId);
         if (!hook) return Response.json({ chat_id: chatId, configured: false, progress: hookProgressByChat.get(chatId) ?? null,
           latest_zip: hookArchiveByChat.get(chatId) ?? null, events: hookTraceByChat.get(chatId) ?? [],
           stats: hookTraceStats(hookTraceByChat.get(chatId) ?? []) });
@@ -5083,6 +5143,7 @@ function startControlServer(
             throw error;
           }
           finally {
+            await hookStateWrites.get(chatId);
             if (sendGate.runningHooks.get(chatId) === execution) {
               sendGate.runningHooks.delete(chatId);
               sendGate.activeHooks.delete(chatId);
@@ -5238,6 +5299,7 @@ async function hasConversationLengthLimit(page: Page): Promise<boolean> {
 async function watch(cfg: Config, configPath: string) {
   const sql = openDb(cfg);
   await ensureHookSchema(sql);
+  await restoreHookStates(sql);
   await ensureChatLinkSchema(sql);
   await ensureRetrySchema(sql);
   await ensureBrowserSchema(sql);
@@ -5487,7 +5549,13 @@ async function watch(cfg: Config, configPath: string) {
     } catch (error) {
       log.error(`[watch] failed to save open-chat session: ${formatError(error)}`);
     }
+    for (const [chatId, execution] of runningHooks) {
+      execution.controller.abort();
+      finishHookProgress(chatId, "aborted", "Watcher stopped before hook completion");
+    }
     await Promise.all(runtimes.map((runtime) => runtime.context.close().catch(() => undefined)));
+    await flushHookStates();
+    hookStateSql = undefined;
     await sql.end();
     process.exit(0);
   };
@@ -5942,6 +6010,8 @@ async function watch(cfg: Config, configPath: string) {
                       }
                     }
                   } finally {
+                    if (hookProgressByChat.get(chat.id)?.status === "running") finishHookProgress(chat.id, "aborted", "Hook exited without completing");
+                    await hookStateWrites.get(chat.id);
                     if (runningHooks.get(chat.id) === execution) {
                       runningHooks.delete(chat.id);
                       activeHookChats.delete(chat.id);
@@ -5984,7 +6054,13 @@ async function watch(cfg: Config, configPath: string) {
     } catch (saveError) {
       log.error(`[watch] failed to save open-chat session: ${formatError(saveError)}`);
     }
+    for (const [chatId, execution] of runningHooks) {
+      execution.controller.abort();
+      finishHookProgress(chatId, "aborted", "Watcher stopped before hook completion");
+    }
     await Promise.all(runtimes.map((runtime) => runtime.context.close().catch(() => undefined)));
+    await flushHookStates();
+    hookStateSql = undefined;
     await sql.end();
     throw error;
   }

@@ -125,3 +125,12 @@ CREATE TABLE IF NOT EXISTS chatgpt_watcher_chat_links (
 );
 CREATE INDEX IF NOT EXISTS chatgpt_watcher_chat_links_next_idx
     ON chatgpt_watcher_chat_links (next_chat_id);
+
+-- Latest hook lifecycle and bounded log per chat, restored on watcher startup.
+CREATE TABLE IF NOT EXISTS chat_hook_status (
+    chat_id uuid PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+    progress jsonb,
+    latest_zip jsonb,
+    events jsonb NOT NULL DEFAULT '[]'::jsonb,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);

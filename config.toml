@@ -44,8 +44,8 @@ question_border_width = 1
 font_family = "JetBrainsMono Nerd Font"
 full_width = true
 edge_margin = 8
-composer_opacity = 0.78
-composer_blur = 18
+composer_opacity = 0.38
+composer_blur = 10
 
 [database]
 # libpq-style connection string or discrete fields below.
