@@ -41,7 +41,7 @@ enum Commands {
     /// Print the CLI version (same as --version).
     Version,
 
-    /// Rename a chat locally in PostgreSQL and the watcher browser.
+    /// Rename a chat through the native ChatGPT browser interface.
     Rename {
         /// New title
         title: String,
@@ -1634,10 +1634,8 @@ async fn main() -> Result<()> {
             let title = title.trim();
             anyhow::ensure!(!title.is_empty() && title.encode_utf16().count() <= 200 && !title.chars().any(|c| matches!(c, '\r' | '\n' | '\t')), "title must be a single line of 1–200 characters");
             let id = resolve_live_chat_selector(&url, chat.as_deref().unwrap_or("current")).await?;
-            let client = connect(&url).await?;
-            client.batch_execute("ALTER TABLE chats ADD COLUMN IF NOT EXISTS title_override text").await?;
-            let changed = client.execute("UPDATE chats SET title=$2,title_override=$2 WHERE id=$1", &[&id,&title]).await?;
-            anyhow::ensure!(changed == 1, "chat not found in PostgreSQL: {id}");
+            let payload = serde_json::json!({"chat_id":id,"text":title}).to_string();
+            watcher_request("POST", "/rename", Some(&payload))?;
             println!("{id}\t{title}");
         }
 

@@ -5,8 +5,6 @@ export function installBrowserHookHeader() {
   if (!document.documentElement) { document.addEventListener("DOMContentLoaded", installBrowserHookHeader, {once:true}); return; }
   g.__chatgptCtlHookHeaderInstalled = true;
   let snapshot = null;
-  let dbTitle = "";
-  let dbTitleChat = "";
   let snapshotChat = "";
   let expanded = false;
   let pane = null;
@@ -25,7 +23,7 @@ export function installBrowserHookHeader() {
       lastDecoratedTitle = '';
       return;
     }
-    const base = aliases.get(chat) || document.querySelector('[data-app-shell-header-toolbar] .px-conversation-title-inline')?.textContent?.trim() || (dbTitleChat === chat ? dbTitle : '') || nativeTitle || 'ChatGPT';
+    const base = Array.from(document.querySelectorAll('[data-app-shell-header-toolbar] .px-conversation-title-inline')).find(el=>el.getClientRects().length)?.textContent?.trim() || nativeTitle || 'ChatGPT';
     // Scrapers must never persist the transient status suffix as a chat name.
     g.__chatgptCtlUndecoratedTitle = base;
     lastDecoratedTitle = `${base} | CTL: ${parts.join(' · ')}`;
@@ -36,7 +34,7 @@ export function installBrowserHookHeader() {
   style.textContent = `
     #chatgpt-ctl-hook-header { display:flex; align-items:center; gap:7px; flex:0 1 auto; min-width:0; max-width:min(65vw,950px); pointer-events:auto; position:relative; font:11px/1.35 ui-monospace,SFMono-Regular,Consolas,monospace; color:#b8c4ce; }
     #chatgpt-ctl-hook-header[data-fallback="true"] { position:fixed; top:48px; right:12px; z-index:2147483639; max-width:calc(100vw - 24px); }
-    #chatgpt-ctl-hook-header .ctl-hook-summary { background:#15191fe8; border:1px solid #38404a; border-radius:6px; padding:4px 7px; cursor:pointer; display:flex; align-items:center; gap:6px; min-width:0; max-width:100%; }
+    #chatgpt-ctl-hook-header .ctl-hook-summary { background:#000; border:1px solid #38404a; border-radius:6px; padding:4px 7px; cursor:pointer; display:flex; align-items:center; gap:6px; min-width:0; max-width:100%; }
     #chatgpt-ctl-hook-header .ctl-hook-summary:focus-visible { outline:2px solid #73b5e0; }
     #chatgpt-ctl-hook-header .ctl-hook-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     #chatgpt-ctl-hook-header[data-status="running"] .ctl-hook-summary { border-color:#c49c47; color:#f1d08c; }
@@ -49,58 +47,6 @@ export function installBrowserHookHeader() {
   `;
   (document.head || document.documentElement).append(style);
 
-  // Render local database aliases without mutating React-owned title text.
-  let aliases = new Map();
-  const renameCss = document.createElement('style');
-  renameCss.textContent = `[data-ctl-title-alias] {font-size:0!important;} [data-ctl-title-alias]::after {content:attr(data-ctl-title-alias);font-size:var(--ctl-title-size,14px); } #ctl-rename-chat {cursor:pointer;background:transparent;color:inherit;border:1px solid currentColor;border-radius:5px;padding:2px 6px;font-size:12px;flex-shrink:0;}`;
-  (document.head || document.documentElement).append(renameCss);
-  function renderAliases() {
-    const chat = activeChat();
-    const title = document.querySelector('[data-app-shell-header-toolbar] .px-conversation-title-inline');
-    const decorateTitle = (node, id) => {
-      if (!node) return;
-      const alias = aliases.get(id);
-      if (alias) { if (!node.hasAttribute('data-ctl-title-alias')) node.style.setProperty('--ctl-title-size', getComputedStyle(node).fontSize); if (node.getAttribute('data-ctl-title-alias') !== alias) node.setAttribute('data-ctl-title-alias', alias); }
-      else if (node.hasAttribute('data-ctl-title-alias')) node.removeAttribute('data-ctl-title-alias');
-    };
-    decorateTitle(title, chat);
-    for (const link of document.querySelectorAll('a[href*="/c/"]')) {
-      const id = link.getAttribute('href')?.match(/\/c\/([0-9a-f-]{36})/i)?.[1]?.toLowerCase();
-      decorateTitle(link.querySelector('[data-thread-title]'), id);
-    }
-    let button = document.getElementById('ctl-rename-chat');
-    const host = title?.parentElement || document.querySelector('[data-app-shell-header-toolbar]');
-    if (!chat || !host) { button?.remove(); return; }
-    if (!button || button.parentElement !== host) {
-      button?.remove(); button = document.createElement('button'); button.id = 'ctl-rename-chat'; button.type = 'button'; button.textContent = '✎ Title'; button.title = 'Rename chat in watcher database (local alias)';
-      button.addEventListener('click', async event => {
-        event.preventDefault(); event.stopPropagation();
-        const id = activeChat();
-        const current = aliases.get(id) || document.querySelector('[data-app-shell-header-toolbar] .px-conversation-title-inline')?.textContent?.trim() || (dbTitleChat === id ? dbTitle : '') || nativeTitle || 'ChatGPT';
-        if (document.getElementById('ctl-title-editor')) return;
-        const form = document.createElement('form'); form.id = 'ctl-title-editor';
-        form.style.cssText = 'position:fixed;top:52px;left:50%;transform:translateX(-50%);z-index:2147483645;background:#171717;color:#eee;border:1px solid #777;border-radius:8px;padding:12px;display:flex;gap:8px;align-items:center;max-width:95vw;flex-wrap:wrap';
-        const field = document.createElement('input'); field.value = current; field.maxLength = 200; field.required = true; field.setAttribute('aria-label','New local chat title'); field.style.cssText='background:#222;color:#fff;border:1px solid #777;padding:6px;min-width:220px';
-        const save = document.createElement('button'); save.type = 'submit'; save.textContent = 'Save';
-        const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel';
-        const status = document.createElement('span'); status.setAttribute('role','status');
-        cancel.addEventListener('click', () => form.remove());
-        form.addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Escape') { e.preventDefault(); form.remove(); } });
-        form.addEventListener('submit', async e => {
-          e.preventDefault(); e.stopPropagation();
-          if (id !== activeChat()) { form.remove(); return; }
-          save.disabled = true;
-          try { const result = await g.__chatgptCtlRenameChat(field.value); aliases.set(result.chatId,result.title); form.remove(); renderAliases(); }
-          catch (error) { status.textContent = String(error); save.disabled = false; }
-        });
-        form.append(field, save, cancel, status); document.body.append(form); field.focus(); field.select();
-      });
-      host.append(button);
-    }
-    const text = !title && aliases.has(chat) ? `✎ ${aliases.get(chat)}` : '✎ Title'; if (button.textContent !== text) button.textContent = text;
-  }
-  g.__chatgptCtlTitleUpdate = (rows, current) => { aliases = new Map(rows.map(row => [row.id,row.title])); dbTitleChat = current?.id || ""; dbTitle = current?.title || ""; renderAliases(); render(); };
-  setInterval(renderAliases, 1000);
   function duration(ms) {
     if (!Number.isFinite(ms) || ms < 0) return '0s';
     const s = Math.floor(ms / 1000);
@@ -158,12 +104,12 @@ export function installBrowserHookHeader() {
     const root = mount();
     const now=Date.now();
     if (snapshotChat !== activeChat()) { snapshot=null; snapshotChat=""; }
-    const progress=snapshot?.progress; const latest=snapshot?.latest_zip;
+    const progress=snapshot?.progress; const latest=progress?.zip ? {label:progress.zip,saved_at:progress.zip_saved_at || progress.stage_started_at} : snapshot?.latest_zip;
     if (root) root.dataset.status = progress?.status || 'idle';
     const parts=[];
     const clock = iso => { const t = Date.parse(iso || ''); return Number.isFinite(t) ? new Date(t).toLocaleTimeString([], {hour12:false}) : ''; };
     if (latest?.label) parts.push(`ZIP ${latest.label} (${clock(latest.saved_at)}; ${age(latest.saved_at,now)})`);
-    else parts.push(snapshot ? 'ZIP: none' : 'ZIP: checking…');
+    else parts.push(progress?.status==='running' ? 'ZIP: downloading…' : snapshot ? 'ZIP: none' : 'ZIP: checking…');
     if (progress?.status==='running') {
       parts.push(`RUNNING ${duration(now-Date.parse(progress.started_at))} since ${clock(progress.started_at)}`);
       parts.push(`${progress.stage || 'hook'} ${duration(now-Date.parse(progress.stage_started_at))}`);

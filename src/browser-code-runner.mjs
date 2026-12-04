@@ -19,7 +19,7 @@ export function installCodeRunnerButtons() {
     const raw = first || (/language-(bash|sh|shell|sql)\b/i.exec(hint)?.[1] ?? '');
     return /^(bash|sh|shell|zsh)$/i.test(raw) ? 'bash' : /^sql$/i.test(raw) ? 'sql' : null;
   };
-  const composer = () => document.querySelector('[contenteditable="true"][data-composer-markdown], .ProseMirror[contenteditable="true"][role="textbox"]');
+  const composer = () => Array.from(document.querySelectorAll('[contenteditable="true"][data-composer-markdown], .ProseMirror[contenteditable="true"][role="textbox"], #prompt-textarea[contenteditable="true"]')).find(el=>el.getClientRects().length);
   const appendToComposer = (output) => {
     const el = composer();
     if (!el) throw new Error('ChatGPT message composer is not available');
@@ -51,6 +51,21 @@ export function installCodeRunnerButtons() {
     const style = document.createElement('style');
     style.id = cssId;
     style.textContent = `
+      [data-ctl-code-language] {background:#000!important;border:1px solid var(--ctl-code-border)!important;border-radius:8px;box-sizing:border-box;}
+      [data-ctl-code-language] pre, [data-ctl-code-language] [data-code-block-content], [data-ctl-code-language] [data-code-block-controls],
+      [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls]),
+      [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::before,
+      [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::after {background:#000!important;}
+      [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls]) {box-shadow:none!important;}
+      [data-ctl-code-language="bash"] {--ctl-code-border:#56d48b;}
+      [data-ctl-code-language="sql"] {--ctl-code-border:#b78cff;}
+      .ctl-run-history {margin:8px 0 12px;border:1px solid #444;border-radius:8px;background:#000;}
+      .ctl-run-history-nav {display:flex;gap:4px;overflow-x:auto;padding:6px;}
+      .ctl-run-history-nav button {white-space:nowrap;color:#aaa;border:1px solid #555;border-radius:5px;padding:4px 8px;font:11px monospace;}
+      .ctl-run-history-nav button[aria-selected="true"] {color:#fff;border-color:#84bfff;}
+      .ctl-run-history-nav button[data-included="true"] {color:#56d48b;}
+      .ctl-run-history [hidden] {display:none!important;}
+      .chatgpt-ctl-stream .stream-tab[data-included="true"] {box-shadow:inset 0 -2px #56d48b;color:#56d48b;}
       @keyframes chatgpt-ctl-run-spin { to { transform: rotate(360deg); } }
       @keyframes chatgpt-ctl-share-selected { 0% { transform:scale(.88); } 70% { transform:scale(1.09); } 100% { transform:scale(1); } }
       [data-chatgpt-ctl-run] { display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;padding:2px 5px;border:1px solid currentColor;border-radius:6px;cursor:pointer;font:inherit;line-height:1; }
@@ -100,6 +115,14 @@ export function installCodeRunnerButtons() {
     for (const char of `${lang}\0${source}`) { hash ^= char.charCodeAt(0); hash = Math.imul(hash, 16777619); }
     return `chatgpt-ctl-code-edit:${chat}:${lang}:${(hash >>> 0).toString(16)}`;
   };
+  const blockKey = (root, lang) => {
+    const turn = root.closest('[data-turn-key], [data-message-id], [data-chatgpt-search-unit-key]');
+    const identity = turn?.getAttribute('data-turn-key') || turn?.getAttribute('data-message-id') || turn?.getAttribute('data-chatgpt-search-unit-key');
+    const ordinal = turn ? [...turn.querySelectorAll('[data-code-block="true"]')].indexOf(root) : -1;
+    return identity && ordinal >= 0 ? `${identity}:${ordinal}:${lang}` : editorKey(root,lang);
+  };
+  const histories = new WeakMap();
+  const runViews = new Map();
   const getEditedCode = (root, lang) => {
     const code = root.querySelector('pre code, [data-code-block-content] code');
     const original = code?.textContent || '';
@@ -109,13 +132,23 @@ export function installCodeRunnerButtons() {
   const activeRuns = new Map();
   // Selected completed streams are queued until the next real submission,
   // including sends initiated by chatgpt-ctl. Nothing changes the draft at run end.
-  const pendingRuns = new Map();
-  const persistedRuns = new Set();
   const selectionSaves = new Map();
   let restoring = false;
   const shareSelected = (button) => button.getAttribute('aria-pressed') === 'true';
   const setShareSelected = (button, selected, stream) => {
+    const changed = button.getAttribute('aria-pressed')!==String(selected);
     button.setAttribute('aria-pressed', String(selected));
+    const tab = button.parentElement?.querySelector(`.stream-tab[data-stream="${stream}"]`);
+    if (tab) { tab.dataset.included = String(selected); tab.title = selected ? 'Selected for next message' : 'Not selected for next message'; if(changed) tab.querySelector('.ctl-inclusion-mark')?.remove(); if(selected && !tab.querySelector('.ctl-inclusion-mark')){const mark=document.createElement('span');mark.className='ctl-inclusion-mark';mark.textContent=' ✓';tab.append(mark);} }
+    const panel = button.closest('.chatgpt-ctl-stream');
+    if (panel?.ctlHistoryTab) {
+      const selectedCount = panel.querySelectorAll('.stream-share[aria-pressed="true"]').length;
+      panel.ctlHistoryTab.dataset.included = String(selectedCount > 0);
+      if (panel.ctlIncludeButton) {
+        const label=selectedCount?'Unput run':'Put run'; if(panel.ctlIncludeButton.textContent!==label) panel.ctlIncludeButton.textContent=label;
+        panel.ctlIncludeButton.setAttribute('aria-pressed',String(selectedCount>0));
+      }
+    }
     button.title = `${selected ? 'Sharing' : 'Not sharing'} ${stream} with the next message`;
     button.setAttribute('aria-label', `${selected ? 'Share' : 'Do not share'} ${stream} with next message`);
   };
@@ -129,18 +162,21 @@ export function installCodeRunnerButtons() {
     }).catch(error => {
       console.error('[chatgpt-ctl code-runner] cannot persist selection:', error);
       // Do not falsely show the desired selection as persisted.
-      if (shareSelected(button) === selected) setShareSelected(button, !selected, stream);
+      if (button && shareSelected(button) === selected) setShareSelected(button, !selected, stream);
+      if (!button) void refreshSelections();
       throw error;
     });
     selectionSaves.set(runId, next);
-    void next.catch(() => {});
+    void next.catch(() => {}).finally(() => { if (selectionSaves.get(runId) === next) selectionSaves.delete(runId); });
   };
   const bindShare = (runId, stream, button) => {
     button.addEventListener('click', event => {
       event.preventDefault();
       event.stopPropagation();
       const selected = !shareSelected(button);
+
       setShareSelected(button, selected, stream);
+
       button.classList.remove('share-flash');
       void button.offsetWidth; // restart brief selection feedback on repeated toggles
       button.classList.add('share-flash');
@@ -150,23 +186,25 @@ export function installCodeRunnerButtons() {
   const words = (value) => (value.match(/\S+/g) || []).length;
   const lines = (value) => value ? value.split(/\r\n|\n|\r/).length : 0;
   const counters = (value) => `${lines(value)} L ${words(value)} W`;
-  const pendingSelection = () => [...pendingRuns.entries()].map(([runId, item]) => ({
-    runId, stdout: shareSelected(item.stdout), stderr: shareSelected(item.stderr),
-  })).filter(item => item.stdout || item.stderr);
   let flushing = null;
   const flushPending = async () => {
+    if (!/\/c\/[0-9a-f-]{36}/i.test(location.pathname)) return;
     if (flushing) return flushing;
-    if (!pendingSelection().length) return;
     flushing = (async () => {
       const prepare = w.__chatgptCtlPrepareCodeOutputs;
       if (typeof prepare !== 'function') throw new Error('Watcher code-output attachment bridge unavailable');
       // Finish any queued database writes before consuming the selected values.
       await Promise.all([...selectionSaves.values()].map(save => save.catch(error => { throw error; })));
-      const selection = pendingSelection();
+      const requestedUrl=location.href;
+      const rows = await w.__chatgptCtlListCodeOutputs();
+      if(requestedUrl!==location.href) throw new Error("Conversation changed");
+      const selection = rows.map(r=>({runId:r.runId,stdout:r.includeStdout,stderr:r.includeStderr})).filter(r=>r.stdout||r.stderr);
       if (!selection.length) return;
-      const result = await prepare({ pageUrl: location.href, selection });
+      const result = await prepare({ pageUrl: requestedUrl, selection });
+      if(requestedUrl!==location.href) throw new Error("Conversation changed during output preparation");
       if (result?.text) appendToComposer(result.text);
-      for (const item of selection) { pendingRuns.delete(item.runId); selectionSaves.delete(item.runId); }
+      await w.__chatgptCtlConsumeCodeOutputs({pageUrl:requestedUrl,selection});
+      for (const item of selection) { const view=runViews.get(item.runId); if(view) for(const stream of ['stdout','stderr']) setShareSelected(view[stream].share,false,stream); selectionSaves.delete(item.runId); }
     })();
     try { await flushing; } finally { flushing = null; }
   };
@@ -177,7 +215,7 @@ export function installCodeRunnerButtons() {
   // attachment/insert failure rather than silently dropping selected results.
   document.addEventListener('click', async (event) => {
     const button = event.target?.closest?.(sendSelector);
-    if (!button || replaying || !pendingSelection().length) return;
+    if (!button || replaying || typeof w.__chatgptCtlListCodeOutputs!=='function' || !/\/c\/[0-9a-f-]{36}/i.test(location.pathname)) return;
     event.preventDefault(); event.stopImmediatePropagation();
     try {
       await flushPending();
@@ -189,13 +227,13 @@ export function installCodeRunnerButtons() {
     } finally { replaying = false; }
   }, true);
   document.addEventListener('keydown', async (event) => {
-    if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing || replaying || !pendingSelection().length) return;
-    if (!event.target?.closest?.('[contenteditable="true"],textarea')) return;
+    if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing || replaying || typeof w.__chatgptCtlListCodeOutputs!=='function' || !/\/c\/[0-9a-f-]{36}/i.test(location.pathname)) return;
+    if (!event.target?.closest?.('#prompt-textarea,[data-composer-markdown][contenteditable="true"],.ProseMirror[contenteditable="true"][role="textbox"]')) return;
     event.preventDefault(); event.stopImmediatePropagation();
     try {
       await flushPending();
       replaying = true;
-      const button = document.querySelector(sendSelector);
+      const button = Array.from(document.querySelectorAll(sendSelector)).find(el=>el.getClientRects().length && !el.disabled);
       if (!button) throw new Error('Send button unavailable');
       button.click();
     } catch (error) {
@@ -274,8 +312,16 @@ export function installCodeRunnerButtons() {
     appendAnsi(state, text);
   };
   const makeStreamPanel = (root) => {
-    const old = root.nextElementSibling;
-    if (old?.classList?.contains('chatgpt-ctl-stream')) old.remove();
+    let history = histories.get(root);
+    if (!history || !history.host.isConnected) {
+      const host = document.createElement('div'); host.className = 'ctl-run-history';
+      const nav = document.createElement('div'); nav.className = 'ctl-run-history-nav'; nav.setAttribute('role','tablist');
+      host.append(nav); root.insertAdjacentElement('afterend',host);
+      history = {host,nav,items:[]}; histories.set(root,history);
+    }
+    const historyTab = document.createElement('button'); historyTab.type='button'; historyTab.setAttribute('role','tab');
+    historyTab.textContent = new Date().toLocaleString();
+    history.nav.append(historyTab);
     const panel = document.createElement('details');
     panel.open = true;
     panel.className = 'chatgpt-ctl-stream';
@@ -285,6 +331,8 @@ export function installCodeRunnerButtons() {
     const tabs = document.createElement('div');
     tabs.className = 'stream-tabs';
     panel.appendChild(tabs);
+    const include = document.createElement('button'); include.type='button'; include.className='stream-tab'; include.textContent='Put run'; include.disabled=true;
+    tabs.append(include); panel.ctlIncludeButton=include;
     const states = {};
     const selectTab = (name) => {
       for (const stream of ['stdout', 'stderr']) {
@@ -317,8 +365,9 @@ export function installCodeRunnerButtons() {
       sharePath.setAttribute('d', 'M18 8a3 3 0 1 0-2.85-4 3 3 0 0 0 .11 1L8.7 8.8a3 3 0 1 0 0 6.4l6.55 3.8A3 3 0 1 0 16.3 17l-6.55-3.8a3 3 0 0 0 0-2.4L16.3 7A3 3 0 0 0 18 8Z');
       shareSvg.appendChild(sharePath);
       share.appendChild(shareSvg);
-      setShareSelected(share, true, stream);
       tabs.appendChild(share);
+      setShareSelected(share, false, stream);
+      share.disabled=true;
       const pre = document.createElement('pre');
       pre.setAttribute('role', 'tabpanel');
       if (stream === 'stderr') pre.className = 'stream-stderr';
@@ -327,15 +376,36 @@ export function installCodeRunnerButtons() {
       tab.addEventListener('click', () => selectTab(stream));
     }
     selectTab('stdout');
-    root.insertAdjacentElement('afterend', panel);
-    return { panel, summary, ...states };
+    history.host.append(panel); panel.ctlHistoryTab = historyTab;
+    const entry = {panel,summary,historyTab,include,...states}; history.items.push(entry);
+    const activate = () => { for (const item of history.items) {item.panel.hidden=item!==entry;item.historyTab.setAttribute('aria-selected',String(item===entry));} };
+    historyTab.addEventListener('click',activate); activate();
+    return entry;
   };
+  const bindRunSelection = (runId, live, stdout, stderr) => {
+    live.include.disabled=false;
+    for (const stream of ['stdout','stderr']) {
+      const button=live[stream].share;
+      button.disabled=false;
+      setShareSelected(button,stream==='stdout'?stdout:stderr,stream);
+      bindShare(runId,stream,button);
+    }
+    live.include.addEventListener('click',event=>{
+      event.preventDefault(); event.stopPropagation();
+      const selected=!(shareSelected(live.stdout.share)||shareSelected(live.stderr.share));
+      for(const stream of ['stdout','stderr']) setShareSelected(live[stream].share,selected,stream);
+
+      saveSelection(runId,'both',selected,null);
+    });
+  };
+  const activeRoots = () => Array.from(document.querySelectorAll('[data-code-block="true"]')).filter(root=>{ const owner=root.closest('[data-chatgpt-conversation-selection-target]'); const id=location.pathname.match(/\/c\/([0-9a-f-]{36})/i)?.[1]; return root.getClientRects().length && (!owner || owner.getAttribute('data-chatgpt-conversation-selection-target')===id); });
   const decorate = () => {
     if (!/^https:\/\/chatgpt\.com(?:\/|$)/.test(location.href)) return;
     ensureCss();
-    for (const root of document.querySelectorAll('[data-code-block="true"]')) {
+    for (const root of activeRoots()) {
       const lang = language(root);
       if (!lang) continue;
+      root.dataset.ctlCodeLanguage = lang;
       const label = languageLabel(root);
       if (label) label.style.setProperty('color', lang === 'sql' ? '#b78cff' : '#56d48b', 'important');
       const controls = root.querySelector('[data-code-block-controls="true"]');
@@ -449,6 +519,7 @@ export function installCodeRunnerButtons() {
         btn.disabled = true;
         const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2)}`;
         const live = makeStreamPanel(root);
+        live.historyTab.textContent = `${new Date().toLocaleString()} · running`;
         activeRuns.set(runId, live);
         btn.replaceChildren();
         const spinner = document.createElement('span');
@@ -469,12 +540,11 @@ export function installCodeRunnerButtons() {
         try {
           const exec = w.__chatgptCtlRunCodeBlock;
           if (typeof exec !== 'function') throw new Error('Watcher code runner unavailable');
-          const result = await exec({ language: lang, code: source, pageUrl: location.href, runId });
+          const result = await exec({ language: lang, code: source, pageUrl: location.href, runId, blockKey:blockKey(root,lang) });
           if (!result || !result.streams) throw new Error('Invalid runner result');
           exit = Number(result.exit_code);
-          pendingRuns.set(runId, { stdout: live.stdout.share, stderr: live.stderr.share });
-          for (const stream of ['stdout', 'stderr']) bindShare(runId, stream, live[stream].share);
-          persistedRuns.add(runId);
+          runViews.set(runId,live);
+          bindRunSelection(runId,live,true,true);
           // Store live checkbox elements, not their current values: a user can
           // opt in/out at any time before the next submission.
           btn.title = 'Select stdout/stderr; selected output is included with the next message';
@@ -485,6 +555,8 @@ export function installCodeRunnerButtons() {
         } finally {
           activeRuns.delete(runId);
           live.summary.textContent = `Live output · ${failed ? 'error' : 'finished'}`;
+          live.historyTab.textContent = `${new Date().toLocaleString()} · ${failed ? 'ERR' : exit}`; live.historyTab.title=`Started ${startedAt.toLocaleString()} · ${formatElapsed(performance.now()-started)}`;
+          void refreshSelections();
           clearInterval(ticker);
           const elapsed = formatElapsed(performance.now() - started);
           const completedAt = formatClock(new Date());
@@ -508,34 +580,46 @@ export function installCodeRunnerButtons() {
       controls.appendChild(status);
     }
   };
-  // A fresh browser document has no pendingRuns. Recover the queue from the
-  // watcher's persistent spool and re-bind each record to its source block.
+  // A fresh browser document has no run views. Recover history from the
+  // watcher's PostgreSQL history and re-bind each record to its source block.
   const restorePending = async () => {
     if (restoring || typeof w.__chatgptCtlListCodeOutputs !== 'function') return;
     restoring = true;
     try {
+      const requestedUrl=location.href;
       const runs = await w.__chatgptCtlListCodeOutputs();
-      if (!Array.isArray(runs)) return;
-      const occupied = new Set();
+      if (requestedUrl!==location.href || !Array.isArray(runs)) return;
+
+
       for (const run of runs) {
-        if (persistedRuns.has(run.runId)) continue;
+        if(requestedUrl!==location.href) return;
+        if(activeRuns.has(run.runId)) continue;
+        const existing = runViews.get(run.runId);
+        if (existing?.panel.isConnected && existing.historyTab.getClientRects().length) {
+          if (!selectionSaves.has(run.runId)) for (const stream of ['stdout','stderr']) setShareSelected(existing[stream].share, stream==='stdout'?run.includeStdout:run.includeStderr,stream);
+          continue;
+        }
         let match = null;
-        for (const root of document.querySelectorAll('[data-code-block="true"]')) {
-          if (occupied.has(root) || language(root) !== run.language) continue;
+        for (const root of activeRoots()) {
+          if (language(root) !== run.language) continue;
+          if (run.blockKey) { if (blockKey(root,run.language) === run.blockKey) {match=root;break;} continue; }
           const code = root.querySelector('pre code, [data-code-block-content] code');
           if (getEditedCode(root, run.language).trim() === run.code.trim() || (code?.textContent || '').trim() === run.code.trim()) { match = root; break; }
         }
         if (!match) continue;
-        occupied.add(match);
+
         const live = makeStreamPanel(match);
         live.summary.textContent = `Saved output · ${new Date(run.finishedAt).toLocaleString()}`;
+        live.historyTab.textContent = `${new Date(run.finishedAt).toLocaleString()} · ${run.exitCode}`;
+        runViews.set(run.runId,live);
+        bindRunSelection(run.runId,live,run.includeStdout,run.includeStderr);
         const read = w.__chatgptCtlReadCodeOutputPreview;
         for (const stream of ['stdout', 'stderr']) {
           const state = live[stream];
-          setShareSelected(state.share, stream === 'stdout' ? run.includeStdout : run.includeStderr, stream);
-          bindShare(run.runId, stream, state.share);
+
           if (typeof read === 'function') {
             const preview = await read(run.runId, stream);
+            if(requestedUrl!==location.href) return;
             state.raw = String(preview);
             state.count.textContent = counters(state.raw.replace(/\x1b\[[0-9;]*m/g, ''));
             appendAnsi(state, state.raw);
@@ -543,24 +627,26 @@ export function installCodeRunnerButtons() {
           if (run[stream]?.bytes > 160000 || run[stream]?.truncated)
             appendAnsi(state, `\n[preview limited; ${run[stream].bytes} bytes saved]\n`);
         }
-        pendingRuns.set(run.runId, { stdout: live.stdout.share, stderr: live.stderr.share });
-        persistedRuns.add(run.runId);
       }
     } catch (error) {
       console.error('[chatgpt-ctl code-runner] restore pending output failed:', error);
     } finally { restoring = false; }
   };
+  const refreshSelections = () => restorePending();
+  let lastRestore = 0;
+  let lastUrl = location.href;
   let scheduled = false;
   const schedule = () => {
     if (scheduled) return;
     scheduled = true;
-    queueMicrotask(() => { scheduled = false; decorate(); void restorePending(); });
+    queueMicrotask(() => { scheduled = false; if(lastUrl!==location.href){lastUrl=location.href;lastRestore=0;} decorate(); if(Date.now()-lastRestore>1000){lastRestore=Date.now();void restorePending();} });
   };
   const observer = new MutationObserver(schedule);
   const init = () => {
     observer.observe(document.documentElement, { childList: true, subtree: true });
     decorate();
     void restorePending();
+    setInterval(schedule,2000);
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });
   else init();

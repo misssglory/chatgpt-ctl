@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "chatgpt-ctl"
-version = "0.1.93"
+version = "0.1.95"
 dependencies = [
  "anyhow",
  "chrono",

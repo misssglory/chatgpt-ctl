@@ -74,6 +74,7 @@ main [class*="--thread-content-max-width"]:has(#prompt-textarea) {
 }
 ` : ''}
 main[data-app-shell-main-surface] [data-chatgpt-composer] [class*="ComposerLayoutRoot-"],
+main [data-composer-surface-variant]:has([data-composer-markdown]),
 main form [data-composer-surface-variant],
 main form [class*="bg-token-bg-primary"]:has(#prompt-textarea) {
   background: linear-gradient(155deg, rgba(255,255,255,.065), transparent 55%), rgba(0,0,0,${options.composer_opacity}) !important;
@@ -83,6 +84,24 @@ main form [class*="bg-token-bg-primary"]:has(#prompt-textarea) {
   box-shadow: inset 0 1px 0 rgba(255,255,255,.09), 0 5px 22px rgba(0,0,0,.3) !important;
   box-sizing: border-box !important;
 }
+/* Override the native surface tokens and its overlay layers in both mounted chat layouts. */
+main [data-composer-surface-variant] {
+  --color-background-composer-surface: transparent !important;
+  --app-color-background-control: transparent !important;
+  --app-color-background-control-opaque: transparent !important;
+  --app-color-background-elevated-primary: transparent !important;
+  --app-color-background-elevated-primary-opaque: transparent !important;
+  --color-background-composer-action-bar: transparent !important;
+}
+main [data-composer-surface-variant]::before,
+main [data-composer-surface-variant]::after {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+main [data-composer-surface-variant] [data-composer-body],
+main [data-composer-surface-variant] [data-composer-input],
+main [data-composer-surface-variant] [data-composer-footer-responsive],
 main [data-composer-markdown], main #prompt-textarea { background: transparent !important; }
 /* Apply to chat and composer, not the sidebar or SVG icons. */
 main[data-app-shell-main-surface],

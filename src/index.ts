@@ -253,6 +253,7 @@ type HookProgress = {
   stage: string;
   stage_started_at: string;
   zip?: string;
+  zip_saved_at?: string;
   error?: string;
 };
 // Live hook state is intentionally in-memory; successful ZIP provenance remains on disk.
@@ -439,6 +440,18 @@ type ChatHook = {
 
 async function ensureBrowserSchema(sql: Sql): Promise<void> {
   await sql`ALTER TABLE chats ADD COLUMN IF NOT EXISTS title_override text`;
+  await sql.unsafe(`CREATE TABLE IF NOT EXISTS chat_code_runs (
+    run_id text PRIMARY KEY,
+    chat_id uuid NOT NULL,
+    block_key text,
+    finished_at timestamptz NOT NULL,
+    metadata jsonb NOT NULL,
+    stdout bytea NOT NULL,
+    stderr bytea NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_code_runs_chat_idx ON chat_code_runs(chat_id, finished_at);
+CREATE INDEX IF NOT EXISTS chat_code_runs_block_idx ON chat_code_runs(chat_id, block_key, finished_at);
+  `);
   await sql.unsafe(`
     CREATE TABLE IF NOT EXISTS chatgpt_watcher_chat_browsers (
       chat_id uuid PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
@@ -1018,7 +1031,7 @@ async function upsertChat(sql: Sql, chat: ScrapedChat, browserName = "default"):
     INSERT INTO chats (id, title, url, updated_at, last_message_at)
     VALUES (${chatId}::uuid, ${chat.title}, ${chat.url}, NOW(), NOW())
     ON CONFLICT (id) DO UPDATE SET
-      title = CASE WHEN chats.title_override IS NOT NULL OR EXCLUDED.title = '' OR lower(EXCLUDED.title) = 'home' THEN chats.title ELSE EXCLUDED.title END,
+      title = CASE WHEN EXCLUDED.title = '' OR lower(EXCLUDED.title) = 'home' THEN chats.title ELSE EXCLUDED.title END,
       url = COALESCE(EXCLUDED.url, chats.url),
       updated_at = NOW(),
       last_message_at = NOW()
@@ -1033,10 +1046,10 @@ async function upsertSidebarChats(sql: Sql, chats: SidebarChat[], browserName = 
       INSERT INTO chats (id, title, url, updated_at)
       VALUES (${chat.id}::uuid, ${chat.title}, ${chat.url}, NOW())
       ON CONFLICT (id) DO UPDATE SET
-        title = CASE WHEN chats.title_override IS NOT NULL OR EXCLUDED.title = '' OR lower(EXCLUDED.title) = 'home' THEN chats.title ELSE EXCLUDED.title END,
+        title = CASE WHEN EXCLUDED.title = '' OR lower(EXCLUDED.title) = 'home' THEN chats.title ELSE EXCLUDED.title END,
         url = EXCLUDED.url,
         updated_at = CASE
-          WHEN chats.title_override IS NULL AND chats.title IS DISTINCT FROM EXCLUDED.title THEN NOW()
+          WHEN chats.title IS DISTINCT FROM EXCLUDED.title THEN NOW()
           ELSE chats.updated_at
         END
     `;
@@ -1347,8 +1360,7 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
     // --- title ---
     // Do not use the first [aria-current="page"]: ChatGPT's *Home* navigation
     // button carries this attribute, even when a conversation is open.
-    const headerTitle = document.querySelector('[data-app-shell-header-toolbar] .px-conversation-title-inline')?.textContent?.trim()
-      || document.querySelector('[data-app-shell-header-toolbar] [class*="conversation-title"]')?.textContent?.trim();
+    const headerTitle = Array.from(document.querySelectorAll('[data-app-shell-header-toolbar] .px-conversation-title-inline, [data-app-shell-header-toolbar] [class*="conversation-title"]')).find(el=>el.getClientRects().length && el.textContent?.trim())?.textContent?.trim();
     const matchingNav = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/c/"]'))
       .find((link) => extractUuid(link.getAttribute("href")) === chatId);
     const sidebarTitle = matchingNav?.querySelector('[data-thread-title]')?.textContent?.trim()
@@ -2942,6 +2954,42 @@ async function persistSuccessfulZip(directory: string, chatId: string, assistant
   }
 }
 
+// Display provenance is deliberately separate from the automatic eligibility cursor.
+type HookArchiveStatus = { label: string; saved_at: string };
+const hookArchiveByChat = new Map<string, HookArchiveStatus>();
+function hookArchiveStatusPath(directory: string, chatId: string): string {
+  return path.join(directory, `hook-archive-${chatId}.json`);
+}
+async function rememberHookArchive(directory: string, chatId: string, archive: string): Promise<void> {
+  const info = await stat(archive);
+  const status = { label: path.basename(archive), saved_at: info.mtime.toISOString() };
+  hookArchiveByChat.set(chatId, status);
+  const progress = hookProgressByChat.get(chatId);
+  if (progress?.status === "running") {
+    progress.zip = status.label;
+    progress.zip_saved_at = status.saved_at;
+  }
+  const destination = hookArchiveStatusPath(directory, chatId);
+  const temporary = `${destination}.${crypto.randomUUID()}.tmp`;
+  try {
+    await mkdir(directory, { recursive: true });
+    await writeFile(temporary, JSON.stringify(status) + "\n", { mode: 0o600 });
+    await rename(temporary, destination);
+  } catch (error) {
+    log.warn(`[hook] cannot persist archive display status chat=${chatId}: ${formatError(error)}`);
+  } finally { await rm(temporary, { force: true }).catch(() => undefined); }
+}
+async function latestHookArchive(directory: string, chatId: string): Promise<HookArchiveStatus | null> {
+  const cursor = (await loadSuccessfulZips(directory))[chatId];
+  let persisted: HookArchiveStatus | null = null;
+  try {
+    const value = JSON.parse(await readFile(hookArchiveStatusPath(directory, chatId), "utf8"));
+    if (typeof value.label === "string" && Number.isFinite(Date.parse(value.saved_at))) persisted = value;
+  } catch { /* Older installations have no display record yet. */ }
+  const actual = hookArchiveByChat.get(chatId) ?? persisted;
+  return actual ?? (cursor ? { label: cursor.label, saved_at: cursor.savedAt } : null);
+}
+
 /** Return only controls provably owned by an assistant message in this chat. */
 function assistantZipTargets(targets: ZipTarget[], messages: ScrapedMessage[]): ZipTarget[] {
   const assistants = messages.filter((message) => message.role === "assistant");
@@ -3282,6 +3330,7 @@ async function runHookForZip(
 ) {
   assertHookActive(hookSignal);
   const projectDir = resolveFromConfig(configPath, hook.folder);
+  await rememberHookArchive(path.join(projectDir, ".chatgpt-ctl-downloads"), chatId, archive);
   await mkdir(projectDir, { recursive: true });
   const listing = await commandOutput(["unzip", "-Z1", archive], undefined, undefined, undefined, hookSignal);
   if (listing.code !== 0) throw new Error(`cannot list ZIP entries: ${listing.stderr}`);
@@ -3742,15 +3791,6 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   if (hotkeyEnabled && (!/^[a-z0-9]$/.test(hotkeyKey) || keys.slice(0, -1).some(key => !allowedModifiers.has(key)))) {
     throw new Error(`Invalid snapshots.hotkey '${snapshotShortcut}' (example: Alt+Shift+H)`);
   }
-  await runtime.context.exposeBinding("__chatgptCtlRenameChat", async (source, requestedTitle: unknown) => {
-    const page = source.page;
-    if (source.frame !== page.mainFrame() || new URL(page.url()).origin !== new URL(cfg.chatgpt.url).origin) throw new Error("Not a ChatGPT conversation");
-    const chatId = normalizeUuid(new URL(page.url()).pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]);
-    const title = typeof requestedTitle === "string" ? requestedTitle.trim() : "";
-    if (!chatId || !title || title.length > 200 || /[\r\n\t]/.test(title)) throw new Error("Expected a conversation and a single-line title (1–200 characters)");
-    await sql`INSERT INTO chats(id,title,title_override,url) VALUES(${chatId}::uuid,${title},${title},${page.url()}) ON CONFLICT(id) DO UPDATE SET title=EXCLUDED.title,title_override=EXCLUDED.title_override`;
-    return {chatId, title};
-  });
   await runtime.context.exposeBinding("__chatgptWatcherSaveHtmlSnapshot", async (source) => {
     const page = source.page;
     if (page.isClosed() || focus.restoring) return;
@@ -3776,51 +3816,67 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     }
   });
 
-  type CodeStreamRecord = { path: string; bytes: number; captured: number; truncated: boolean };
+  type CodeStreamRecord = { bytes: number; captured: number; truncated: boolean; data?: Buffer };
   type SavedCodeRun = {
-    runId: string; chatId: string; language: "bash" | "sql"; cwd: string;
+    runId: string; chatId: string; blockKey?: string; language: "bash" | "sql"; cwd: string;
     code: string; exitCode: number; stdout: CodeStreamRecord; stderr: CodeStreamRecord;
     includeStdout: boolean; includeStderr: boolean; finishedAt: string;
     state: "pending" | "prepared";
   };
-  // Spool location is tied to this watcher configuration, not /tmp or a
-  // transient browser tab. One metadata file per run avoids lost updates across
-  // browser runtimes and permits an interrupted write to retain the old copy.
-  const codeStore = path.join(path.dirname(configPath), ".chatgpt-ctl-code-outputs");
-  await mkdir(codeStore, { recursive: true, mode: 0o700 });
-  const savedCodeRuns = new Map<string, SavedCodeRun>();
-  for (const dirent of await readdir(codeStore, { withFileTypes: true })) {
+  const saveCodeRun = async (record: SavedCodeRun) => {
+    const {data: out, ...stdout} = record.stdout;
+    const {data: err, ...stderr} = record.stderr;
+    const metadata = {...record, stdout, stderr};
+    if (out && err) {
+      await sql`INSERT INTO chat_code_runs(run_id,chat_id,block_key,finished_at,metadata,stdout,stderr)
+        VALUES(${record.runId},${record.chatId}::uuid,${record.blockKey ?? null},${record.finishedAt}::timestamptz,${sql.json(metadata)},${out},${err})
+        ON CONFLICT(run_id) DO NOTHING`;
+    } else {
+      await sql`UPDATE chat_code_runs SET metadata=${sql.json(metadata)} WHERE run_id=${record.runId} AND chat_id=${record.chatId}::uuid`;
+    }
+  };
+  const loadCodeRun = async (chatId: string, runId: string): Promise<SavedCodeRun | undefined> => {
+    const [row] = await sql`SELECT metadata FROM chat_code_runs WHERE chat_id=${chatId}::uuid AND run_id=${runId}`;
+    return row?.metadata as SavedCodeRun | undefined;
+  };
+  const readCodeStream = async (chatId: string, runId: string, stream: "stdout" | "stderr", preview = false): Promise<Buffer> => {
+    const column = sql(stream);
+    const rows = preview ? await sql`SELECT substring(${column} from 1 for 160000) AS data FROM chat_code_runs WHERE chat_id=${chatId}::uuid AND run_id=${runId}` :
+      await sql`SELECT ${column} AS data FROM chat_code_runs WHERE chat_id=${chatId}::uuid AND run_id=${runId}`;
+    if (!rows.length) throw new Error("Output unavailable");
+    return Buffer.from(rows[0]!.data);
+  };
+  // Idempotent import of old spool files; leave the originals untouched for rollback.
+  const legacyStore = path.join(path.dirname(configPath), ".chatgpt-ctl-code-outputs");
+  if (existsSync(legacyStore)) for (const dirent of await readdir(legacyStore, {withFileTypes:true})) {
     if (!dirent.isDirectory() || !/^[a-zA-Z0-9_-]{1,100}$/.test(dirent.name)) continue;
     try {
-      const record = JSON.parse(await readFile(path.join(codeStore, dirent.name, "run.json"), "utf8")) as SavedCodeRun;
-      if (record.runId !== dirent.name || !normalizeUuid(record.chatId) || !["bash", "sql"].includes(record.language) ||
-          !["pending", "prepared"].includes(record.state) || typeof record.code !== "string") continue;
-      const inside = (name: string) => path.join(codeStore, dirent.name, name);
-      // Never trust stored paths; derive both from the validated directory name.
-      record.stdout.path = inside("stdout.txt");
-      record.stderr.path = inside("stderr.txt");
-      if (!existsSync(record.stdout.path) || !existsSync(record.stderr.path)) continue;
-      savedCodeRuns.set(record.runId, record);
-    } catch (error) {
-      log.warn(`[code-runner] cannot restore ${dirent.name}: ${formatError(error)}`);
-    }
+      const dir = path.join(legacyStore, dirent.name);
+      const record = JSON.parse(await readFile(path.join(dir,"run.json"),"utf8")) as SavedCodeRun;
+      if (record.runId !== dirent.name || !normalizeUuid(record.chatId) || !["bash","sql"].includes(record.language) || typeof record.code !== "string") continue;
+      if (await loadCodeRun(record.chatId,record.runId)) continue;
+      const clean = (stream: CodeStreamRecord) => ({bytes:stream.bytes,captured:stream.captured,truncated:stream.truncated});
+      record.stdout = {...clean(record.stdout),data:await readFile(path.join(dir,"stdout.txt"))};
+      record.stderr = {...clean(record.stderr),data:await readFile(path.join(dir,"stderr.txt"))};
+      if (record.state === "prepared") record.includeStdout = record.includeStderr = false;
+      await saveCodeRun(record);
+    } catch (error) { log.warn(`[code-runner] legacy import ${dirent.name}: ${formatError(error)}`); }
   }
-  const saveCodeRun = async (record: SavedCodeRun) => {
-    const dir = path.join(codeStore, record.runId);
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const tmp = path.join(dir, "run.json.tmp");
-    await writeFile(tmp, JSON.stringify(record), { mode: 0o600 });
-    await rename(tmp, path.join(dir, "run.json"));
-    savedCodeRuns.set(record.runId, record);
-  };
-  const completedCodeRuns = savedCodeRuns;
-  log.info(`[code-runner] restored ${savedCodeRuns.size} saved execution(s) from ${codeStore}`);
+  await sql`WITH ranked AS (
+    SELECT run_id,row_number() OVER (PARTITION BY chat_id,metadata->>'language',metadata->>'code' ORDER BY finished_at DESC,run_id DESC) AS position
+    FROM chat_code_runs WHERE block_key IS NULL
+  ) UPDATE chat_code_runs r SET metadata=r.metadata || jsonb_build_object(
+    'includeStdout', CASE WHEN COALESCE((r.metadata->>'manualStdout')::boolean,false) THEN COALESCE((r.metadata->>'includeStdout')::boolean,false) ELSE false END,
+    'includeStderr', CASE WHEN COALESCE((r.metadata->>'manualStderr')::boolean,false) THEN COALESCE((r.metadata->>'includeStderr')::boolean,false) ELSE false END)
+  FROM ranked WHERE r.run_id=ranked.run_id AND ranked.position>1
+    AND ((r.metadata->>'includeStdout')::boolean OR (r.metadata->>'includeStderr')::boolean)`;
+  const activeCodeRunIds = new Set<string>();
   await runtime.context.exposeBinding("__chatgptCtlListCodeOutputs", async (source) => {
     const chatId = normalizeUuid(source.page.url());
-    if (!chatId || source.page.isClosed()) return [];
-    return [...savedCodeRuns.values()]
-      .filter(record => record.chatId === chatId && record.state === "pending")
-      .map(record => ({ runId: record.runId, code: record.code, language: record.language,
+    if (!chatId || source.page.isClosed() || source.frame!==source.page.mainFrame() || new URL(source.page.url()).origin!==new URL(cfg.chatgpt.url).origin) return [];
+    const rows = await sql`SELECT metadata FROM chat_code_runs WHERE chat_id=${chatId}::uuid ORDER BY finished_at,run_id`;
+    return rows.map(row => row.metadata as SavedCodeRun)
+      .map(record => ({ runId: record.runId, blockKey: record.blockKey ?? null, code: record.blockKey ? "" : record.code, language: record.language,
         exitCode: record.exitCode, finishedAt: record.finishedAt,
         includeStdout: record.includeStdout, includeStderr: record.includeStderr,
         stdout: { bytes: record.stdout.bytes, truncated: record.stdout.truncated },
@@ -3828,26 +3884,20 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   });
   await runtime.context.exposeBinding("__chatgptCtlReadCodeOutputPreview", async (source, runId: string, stream: string) => {
     const chatId = normalizeUuid(source.page.url());
-    const record = savedCodeRuns.get(runId);
-    if (!chatId || !record || record.chatId !== chatId || record.state !== "pending" ||
+    const record = chatId && source.frame===source.page.mainFrame() && new URL(source.page.url()).origin===new URL(cfg.chatgpt.url).origin ? await loadCodeRun(chatId, runId) : undefined;
+    if (!chatId || !record || record.chatId !== chatId ||
         (stream !== "stdout" && stream !== "stderr")) throw new Error("Output unavailable");
-    const file = record[stream as "stdout" | "stderr"].path;
-    const handle = await open(file, "r");
-    try {
-      const buffer = Buffer.alloc(160_000);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      return buffer.subarray(0, bytesRead).toString("utf8");
-    } finally { await handle.close(); }
+    return (await readCodeStream(chatId, runId, stream as "stdout" | "stderr", true)).toString("utf8");
   });
   await runtime.context.exposeBinding("__chatgptCtlSetCodeOutputSelection", async (source, runId: string, stream: string, checked: boolean) => {
     const chatId = normalizeUuid(source.page.url());
-    const record = savedCodeRuns.get(runId);
-    if (!chatId || !record || record.chatId !== chatId || record.state !== "pending" ||
-        (stream !== "stdout" && stream !== "stderr") || typeof checked !== "boolean")
+    const record = chatId && source.frame===source.page.mainFrame() && new URL(source.page.url()).origin===new URL(cfg.chatgpt.url).origin ? await loadCodeRun(chatId, runId) : undefined;
+    if (!chatId || !record || record.chatId !== chatId ||
+        (stream !== "stdout" && stream !== "stderr" && stream !== "both") || typeof checked !== "boolean")
       throw new Error("Invalid saved output selection");
-    if (stream === "stdout") record.includeStdout = checked;
-    else record.includeStderr = checked;
-    await saveCodeRun(record);
+    const patch = stream === "both" ? {includeStdout:checked,includeStderr:checked,manualStdout:true,manualStderr:true,state:"pending"} :
+      stream === "stdout" ? {includeStdout:checked,manualStdout:true,state:"pending"} : {includeStderr:checked,manualStderr:true,state:"pending"};
+    await sql`UPDATE chat_code_runs SET metadata=metadata || ${sql.json(patch)} WHERE run_id=${runId} AND chat_id=${chatId}::uuid`;
   });
   // Browser and ctl sends share one pre-send bridge. The caller supplies only
   // run IDs and checkbox choices; local paths are never accepted from the UI.
@@ -3855,61 +3905,69 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     pageUrl: string; selection: { runId: string; stdout: boolean; stderr: boolean }[];
   }) => {
     const page = source.page;
-    if (page.isClosed() || request.pageUrl !== page.url()) throw new Error("Code output destination changed");
+    if (page.isClosed() || source.frame!==page.mainFrame() || new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin || request.pageUrl !== page.url()) throw new Error("Code output destination changed");
     const chatId = normalizeUuid(page.url());
     if (!chatId || !Array.isArray(request.selection) || request.selection.length > 30)
       throw new Error("Invalid code-output selection");
-    const attachments: string[] = [];
+    const attachments: {name:string;mimeType:string;buffer:Buffer}[] = [];
     const inline: string[] = [];
-    const selectedIds = new Set<string>();
     for (const selection of request.selection) {
       if (!/^[a-zA-Z0-9_-]{1,100}$/.test(selection.runId)) throw new Error("Invalid run ID");
-      const run = completedCodeRuns.get(selection.runId);
-      if (!run || run.chatId !== chatId || run.state !== "pending") throw new Error(`Unknown code output ${selection.runId}`);
-      selectedIds.add(selection.runId);
+      const run = await loadCodeRun(chatId, selection.runId);
+      if (!run || run.chatId !== chatId) throw new Error(`Unknown code output ${selection.runId}`);
+
       for (const stream of ["stdout", "stderr"] as const) {
         if (selection[stream] !== true) continue;
         const record = run[stream];
         if (record.bytes === 0) continue;
-        const header = `${run.language.toUpperCase()} ${stream} (exit ${run.exitCode}, cwd ${run.cwd})`;
+        const header = `${run.language.toUpperCase()} ${stream} (run ${run.finishedAt}, exit ${run.exitCode}, cwd ${run.cwd})`;
+        const data = await readCodeStream(chatId, run.runId, stream);
         if (record.bytes <= 12_000) {
-          const body = (await readFile(record.path, "utf8")).replace(/\x1b\[[0-9;]*m/g, "");
+          const body = data.toString("utf8").replace(/\x1b\[[0-9;]*m/g, "");
           inline.push(`${header}:\n${body}`);
         } else {
-          attachments.push(record.path);
-          inline.push(`${header}: attached ${path.basename(record.path)} (${record.bytes} bytes${record.truncated ? ", truncated" : ""})`);
+          const name = `${run.runId}-${stream}.txt`;
+          attachments.push({name,mimeType:"text/plain",buffer:data});
+          inline.push(`${header}: attached ${name} (${record.bytes} bytes${record.truncated ? ", truncated" : ""})`);
         }
       }
     }
+    if (page.url()!==request.pageUrl) throw new Error("Code output destination changed");
     if (attachments.length) {
       const input = page.locator('input[type="file"][aria-label="Attach files" i], input[type="file"]:not([capture]):not([accept*="image" i]):not([accept*="video" i])').first();
       if (!await input.count()) throw new Error("ChatGPT file upload input unavailable");
       await input.setInputFiles(attachments);
       // Do not submit while ChatGPT is still recognizing newly attached files.
       // The upload chip must be mounted for every selected output file.
-      const filenames = attachments.map(file => path.basename(file));
+      const filenames = attachments.map(file => file.name);
       await page.waitForFunction((names: string[]) => names.every(name =>
         document.body?.textContent?.includes(name)), filenames, { timeout: 45_000 });
       await page.waitForTimeout(1000);
     }
-    // Remove only after successful upload. If the editor insertion subsequently
-    // fails, uploaded files remain available in the draft; the user sees the error.
-    for (const id of selectedIds) {
-      const record = completedCodeRuns.get(id);
-      if (record) { record.state = "prepared"; await saveCodeRun(record); }
-    }
+    if (page.url()!==request.pageUrl) throw new Error("Code output destination changed");
     log.info(`[code-runner] prepared chat=${chatId} streams=${request.selection.length} attachments=${attachments.length} inline_chars=${inline.join("\n").length}`);
-    return { text: inline.join("\n\n"), attachments: attachments.map(file => path.basename(file)) };
+    return { text: inline.join("\n\n"), attachments: attachments.map(file => file.name) };
+  });
+
+  await runtime.context.exposeBinding("__chatgptCtlConsumeCodeOutputs", async (source, request: {pageUrl:string;selection:{runId:string;stdout:boolean;stderr:boolean}[]}) => {
+    const chatId=normalizeUuid(source.page.url());
+    if (!chatId || source.frame!==source.page.mainFrame() || new URL(source.page.url()).origin!==new URL(cfg.chatgpt.url).origin || request.pageUrl!==source.page.url() || !Array.isArray(request.selection) || request.selection.length>30) throw new Error("Invalid output acknowledgement");
+    await sql.begin(async tx => {
+      for (const item of request.selection) {
+        const patch={...(item.stdout===true?{includeStdout:false,manualStdout:false}:{}),...(item.stderr===true?{includeStderr:false,manualStderr:false}:{}),state:"prepared"};
+        await tx`UPDATE chat_code_runs SET metadata=metadata || ${tx.json(patch)} WHERE chat_id=${chatId}::uuid AND run_id=${item.runId}`;
+      }
+    });
   });
 
   // UI execution is explicitly triggered by clicking a Run button. Never
   // execute assistant-supplied code merely because it was rendered or scraped.
   await runtime.context.exposeBinding("__chatgptCtlRunCodeBlock", async (source, request: {
-    language: "bash" | "sql"; code: string; pageUrl: string; runId: string;
+    language: "bash" | "sql"; code: string; pageUrl: string; runId: string; blockKey?: string;
   }) => {
     const page = source.page;
     const chatId = normalizeUuid(page.url());
-    if (!chatId || page.isClosed() || !page.url().startsWith("https://chatgpt.com/") ||
+    if (!chatId || page.isClosed() || source.frame!==page.mainFrame() || !page.url().startsWith("https://chatgpt.com/") ||
         request.pageUrl !== page.url()) throw new Error("Code execution requires an active ChatGPT conversation");
     if (request.language !== "bash" && request.language !== "sql") throw new Error("Unsupported code language");
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(request.runId)) throw new Error("Invalid code-run identifier");
@@ -3927,6 +3985,10 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const command = ["wcc", "-t", request.language, "-o", "--stream"];
     const args = useNixFlake ? ["nix", "develop", cwd, "-c", ...command] : command;
     log.info(`[code-runner] START chat=${chatId} lang=${request.language} cwd=${cwd} nix_flake=${useNixFlake} bytes=${Buffer.byteLength(request.code)}`);
+    if (typeof request.blockKey !== "string" || request.blockKey.length > 512 || !request.blockKey) throw new Error("Invalid block key");
+    if (activeCodeRunIds.has(request.runId) || await loadCodeRun(chatId, request.runId)) throw new Error("Duplicate code-run identifier");
+    activeCodeRunIds.add(request.runId);
+    const startedAt = new Date().toISOString();
     const abort = new AbortController();
     const timeout = setTimeout(() => abort.abort(), 120_000);
     const isolated = process.platform === "linux";
@@ -3946,24 +4008,20 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         if (typeof callback === "function") callback(id, stream, chunk);
       }, { id: request.runId, stream, chunk }).catch(() => undefined);
     };
-    const spoolDir = path.join(codeStore, request.runId);
-    if (savedCodeRuns.has(request.runId) || existsSync(spoolDir)) throw new Error("Duplicate code-run identifier");
-    await mkdir(spoolDir, { recursive: false, mode: 0o700 });
     const displayLimit = 160_000;
-    const diskLimit = 64 * 1024 * 1024;
+    const streamLimit = 64 * 1024 * 1024;
     const drain = async (reader: ReadableStream<Uint8Array> | null, stream: "stdout" | "stderr"): Promise<CodeStreamRecord> => {
-      const destination = path.join(spoolDir, `${stream}.txt`);
-      const handle = await open(destination, "w", 0o600);
+      const chunks: Buffer[] = [];
       let bytes = 0;
       let captured = 0;
       let truncated = false;
       const decoder = new TextDecoder();
       const record = async (data: Uint8Array) => {
         if (!data.length) return;
-        const allowed = Math.max(0, diskLimit - bytes);
+        const allowed = Math.max(0, streamLimit - bytes);
         if (allowed > 0) {
           const portion = data.subarray(0, allowed);
-          await handle.write(portion);
+          chunks.push(Buffer.from(portion));
           bytes += portion.byteLength;
           const remaining = Math.max(0, displayLimit - captured);
           if (remaining > 0) {
@@ -3974,16 +4032,16 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         }
         if (data.length > allowed && !truncated) {
           truncated = true;
-          await handle.write(Buffer.from(`\n[${stream} truncated at ${diskLimit} bytes]\n`));
-          await emit(stream, `\n[${stream} truncated at ${diskLimit} bytes]\n`);
+          chunks.push(Buffer.from(`\n[${stream} truncated at ${streamLimit} bytes]\n`));
+          await emit(stream, `\n[${stream} truncated at ${streamLimit} bytes]\n`);
         }
       };
       try {
         if (reader) for await (const chunk of reader) await record(chunk);
         const tail = decoder.decode();
         if (tail) await emit(stream, tail);
-      } finally { await handle.close(); }
-      return { path: destination, bytes, captured, truncated };
+      } catch (error) { log.warn(`[code-runner] drain ${stream}: ${formatError(error)}`); }
+      return { data: Buffer.concat(chunks), bytes, captured, truncated };
     };
     try {
       // Begin reading both pipes before awaiting stdin to prevent deadlocks.
@@ -3991,18 +4049,30 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       const stderr = drain(proc.stderr, "stderr");
       const write = (async () => {
         if (!proc.stdin) throw new Error("Code runner stdin unavailable");
-        await proc.stdin.write(request.code);
-        proc.stdin.end();
+        try { await proc.stdin.write(request.code); } catch(error) { log.warn(`[code-runner] stdin: ${formatError(error)}`); } finally { proc.stdin.end(); }
       })();
       const [out, err] = await Promise.all([stdout, stderr, write]).then(values => [values[0], values[1]]);
       const code = await proc.exited;
-      if (abort.signal.aborted) throw new Error("Code execution timed out after 120 seconds");
-      await saveCodeRun({ runId: request.runId, chatId, language: request.language, cwd,
-        code: request.code, exitCode: code, stdout: out, stderr: err,
-        includeStdout: true, includeStderr: true, finishedAt: new Date().toISOString(), state: "pending" });
+      // Commit the new run and clear the previous automatic selections together.
+      const finishedAt = new Date().toISOString();
+      const {data: outData, ...outMeta} = out;
+      const {data: errData, ...errMeta} = err;
+      const metadata = {runId:request.runId,chatId,blockKey:request.blockKey,language:request.language,cwd,
+        code:request.code,exitCode:code,stdout:outMeta,stderr:errMeta,includeStdout:true,includeStderr:true,
+        startedAt,finishedAt,state:"pending",timedOut:abort.signal.aborted};
+      await sql.begin(async tx => {
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${chatId + ':' + request.blockKey},0))`;
+        await tx`UPDATE chat_code_runs SET metadata=metadata || jsonb_build_object(
+          'includeStdout', CASE WHEN COALESCE((metadata->>'manualStdout')::boolean,false) THEN COALESCE((metadata->>'includeStdout')::boolean,false) ELSE false END,
+          'includeStderr', CASE WHEN COALESCE((metadata->>'manualStderr')::boolean,false) THEN COALESCE((metadata->>'includeStderr')::boolean,false) ELSE false END)
+          WHERE chat_id=${chatId}::uuid AND (block_key=${request.blockKey} OR (block_key IS NULL AND metadata->>'language'=${request.language} AND metadata->>'code'=${request.code}))`;
+        await tx`INSERT INTO chat_code_runs(run_id,chat_id,block_key,finished_at,metadata,stdout,stderr)
+          VALUES(${request.runId},${chatId}::uuid,${request.blockKey},${finishedAt}::timestamptz,${tx.json(metadata)},${outData!},${errData!})`;
+      });
       log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${code} stdout_bytes=${out.bytes} stderr_bytes=${err.bytes}`);
       return { exit_code: code, cwd, nix_flake: useNixFlake, streams: {stdout: {bytes:out.bytes,truncated:out.truncated},stderr:{bytes:err.bytes,truncated:err.truncated}} };
     } finally {
+      activeCodeRunIds.delete(request.runId);
       clearTimeout(timeout);
       abort.signal.removeEventListener("abort", stop);
       if (abort.signal.aborted) stop();
@@ -4084,11 +4154,10 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       hookHeaderBusy = true;
       try {
         await page.evaluate(installBrowserHookHeader);
-        const aliases = await sql`SELECT id::text AS id, title, title_override FROM chats WHERE title_override IS NOT NULL OR id = ${chatId}::uuid`;
-        await page.evaluate(({chatId, aliases, current}) => {
-          if ((location.pathname.match(/\/c\/([0-9a-f-]{36})/i)?.[1]?.toLowerCase() ?? null) !== chatId) return;
-          (window as any).__chatgptCtlTitleUpdate?.(aliases, current);
-        }, {chatId, aliases: Array.from(aliases.filter(row => row.title_override !== null), row => ({id: String(row.id), title: String(row.title)})), current: aliases.find(row => String(row.id) === chatId) ? {id: chatId, title: String(aliases.find(row => String(row.id) === chatId)!.title)} : null});
+        if (chatId) {
+          const native = await page.locator('[data-app-shell-header-toolbar] .px-conversation-title-inline:visible').last().textContent({timeout:500}).catch(()=>null);
+          if (native?.trim() && normalizeUuid(page.url()) === chatId) await sql`UPDATE chats SET title=${native.trim()},title_override=NULL WHERE id=${chatId}::uuid AND (title IS DISTINCT FROM ${native.trim()} OR title_override IS NOT NULL)`;
+        }
         if (!chatId) return;
         const response = await fetch(`http://${CONTROL_HOST}:${CONTROL_PORT}/hook/status?chat_id=${chatId}`);
         if (!response.ok) return;
@@ -4425,12 +4494,12 @@ function startControlServer(
         if (!chatId) return Response.json({ error: "valid chat_id required" }, { status: 400 });
         const hook = await loadChatHook(sql, chatId);
         if (!hook) return Response.json({ chat_id: chatId, configured: false, progress: hookProgressByChat.get(chatId) ?? null,
-          latest_zip: null, events: hookTraceByChat.get(chatId) ?? [],
+          latest_zip: hookArchiveByChat.get(chatId) ?? null, events: hookTraceByChat.get(chatId) ?? [],
           stats: hookTraceStats(hookTraceByChat.get(chatId) ?? []) });
         const directory = path.resolve(resolveFromConfig(configPath, hook.folder), ".chatgpt-ctl-downloads");
-        const latest = (await loadSuccessfulZips(directory))[chatId];
+        const latest = await latestHookArchive(directory, chatId);
         return Response.json({ chat_id: chatId, configured: true, enabled: hook.enabled,
-          latest_zip: latest ? { label: latest.label, saved_at: latest.savedAt } : null,
+          latest_zip: latest,
           progress: hookProgressByChat.get(chatId) ?? null,
           events: hookTraceByChat.get(chatId) ?? [],
           stats: hookTraceStats(hookTraceByChat.get(chatId) ?? []) });
@@ -4500,7 +4569,7 @@ function startControlServer(
             // Persist the complete inventory BEFORE starting individual scans.
             for (const item of chats) {
               await sql`INSERT INTO chats(id,title,url) VALUES(${item.id}::uuid,${item.title},${new URL(`/g/${resolved.id}/c/${item.id}`,cfg.chatgpt.url).toString()})
-                ON CONFLICT(id) DO UPDATE SET title=CASE WHEN chats.title_override IS NULL AND EXCLUDED.title<>'' AND lower(EXCLUDED.title)<>'home' THEN EXCLUDED.title ELSE chats.title END`;
+                ON CONFLICT(id) DO UPDATE SET title=CASE WHEN EXCLUDED.title<>'' AND lower(EXCLUDED.title)<>'home' THEN EXCLUDED.title ELSE chats.title END`;
               await recordChatBrowser(sql,item.id,runtime.name);
               await sql`INSERT INTO chatgpt_watcher_project_scans(browser_name,project_id,chat_id,project_order,updated_at)
                 VALUES(${runtime.name},${resolved.id},${item.id}::uuid,${item.order},NOW())
@@ -4637,6 +4706,36 @@ function startControlServer(
           } finally {
             pagesReadingAttachmentHistory.delete(page);
           }
+        }
+        if (url.pathname === "/rename") {
+          const chatId = normalizeUuid(body.chat_id || "");
+          const title = typeof body.text === "string" ? body.text.trim() : "";
+          if (!chatId || !title || title.length > 200 || /[\r\n\t]/.test(title)) return Response.json({error:"Invalid chat ID or title"},{status:400});
+          const existing = openConversationPages(runtimes).find(item => item.chatId === chatId);
+          const runtime = existing?.runtime ?? await ensureRuntimeForChat(chatId);
+          const page = existing?.page ?? await makePage(runtime);
+          if (!existing) {
+            await page.goto(new URL(`/c/${chatId}`,cfg.chatgpt.url).toString(), {waitUntil:"domcontentloaded"});
+            await waitForConversationReady(page,chatId);
+          }
+          await page.bringToFront();
+          const headerTitle = page.locator('[data-app-shell-header-toolbar] .px-conversation-title-inline:visible').last();
+          if ((await headerTitle.textContent({timeout:5000}).catch(()=>""))?.trim() !== title) {
+            const actions = page.locator('button[aria-label="Chat actions"]:visible').last();
+            await actions.click({timeout:8000});
+            await page.getByRole("menuitem",{name:/^Rename(?:\s|$)/i}).click({timeout:8000});
+            const field = page.locator('[data-app-shell-header-toolbar] input:visible, [role="dialog"] input[type="text"]:visible, [role="dialog"] input:not([type]):visible').filter({visible:true}).last();
+            await field.waitFor({state:"visible",timeout:8000});
+            await field.fill(title);
+            const save = page.getByRole("dialog").getByRole("button",{name:/^(Save|Rename)$/i}).filter({visible:true});
+            if (await save.count()) await save.last().click(); else await field.press("Enter");
+            await page.waitForFunction(expected => Array.from(document.querySelectorAll('[data-app-shell-header-toolbar] .px-conversation-title-inline')).some(el => el.getClientRects().length && el.textContent?.trim() === expected), title,{timeout:10000});
+          }
+          if (normalizeUuid(page.url()) !== chatId) throw new Error("Rename destination changed");
+          await sql`INSERT INTO chats(id,title,url,title_override) VALUES(${chatId}::uuid,${title},${page.url()},NULL) ON CONFLICT(id) DO UPDATE SET title=EXCLUDED.title,title_override=NULL,updated_at=NOW()`;
+          await recordChatBrowser(sql,chatId,runtime.name);
+          setVirtualFocus(focus,runtime,page,"ctl");
+          return Response.json({ok:true,chat_id:chatId,title});
         }
         if (url.pathname === "/open") {
           const openStartedAt = performance.now();

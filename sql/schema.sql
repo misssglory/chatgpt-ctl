@@ -13,6 +13,19 @@ CREATE TABLE IF NOT EXISTS chats (
 
 ALTER TABLE chats ADD COLUMN IF NOT EXISTS title_override text;
 
+CREATE TABLE IF NOT EXISTS chat_code_runs (
+    run_id text PRIMARY KEY,
+    chat_id uuid NOT NULL,
+    block_key text,
+    finished_at timestamptz NOT NULL,
+    metadata jsonb NOT NULL,
+    stdout bytea NOT NULL,
+    stderr bytea NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_code_runs_chat_idx ON chat_code_runs(chat_id, finished_at);
+CREATE INDEX IF NOT EXISTS chat_code_runs_block_idx ON chat_code_runs(chat_id, block_key, finished_at);
+
+
 CREATE TABLE IF NOT EXISTS messages (
     id uuid PRIMARY KEY,
     chat_id uuid NOT NULL REFERENCES chats(id) ON DELETE CASCADE,

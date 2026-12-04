@@ -1,3 +1,17 @@
+## v0.1.95 — Browser surface and hook archive status fixes
+
+- Paint the executable code header itself black, including sticky header layers.
+- Apply glass composer styling to existing conversations as well as new chats.
+- Display the actual archive passed to either manual or automatic hook execution; persist its basename and file modification timestamp separately from the automatic ZIP cursor. Old cursor data remains a fallback. No schema migration.
+
+## v0.1.94 — PostgreSQL execution history and native titles
+
+- Bash/SQL blocks have black surfaces and green/purple borders. Existing edit controls and appearance settings remain.
+- Every completed execution is stored in PostgreSQL `chat_code_runs` (command and metadata in JSONB, exact stdout/stderr in bytea). Startup creates the table/indexes automatically; `bun run migrate` also supports it. Legacy `.chatgpt-ctl-code-outputs` entries are imported idempotently; keep that directory until the import is verified. New runs do not write files there. Legacy entries with identical code are grouped by chat/language/code, because the old format had no block identity. Old automatically queued duplicate entries are deselected. Native `flush` retains this independent execution history.
+- History tabs show local completion time and exit code. The latest run is selected by default per code block; manually selected older streams remain selected. Put/Unput run toggles both streams, individual stream buttons remain available. Included stream tabs have a checkmark; viewing a history tab does not select it for sending. Selected outputs are included on the next send and cleared after composer preparation, while history remains available for re-selection. Previews are capped at 160,000 bytes; each stored stream is capped at 64 MiB. Output is buffered in memory until execution completes, then committed in PostgreSQL. Large selected streams use in-memory Playwright file payloads instead of spool files. The existing pre-send handoff does not guarantee submission if the browser fails after draft preparation.
+- `ctl rename [-c CHAT] TITLE` now requires a running watcher and drives the native Chat actions > Rename menu. PostgreSQL reflects the observed native title; prior local aliases are no longer authoritative. Existing legacy aliases which never reached ChatGPT can revert to their native title. Manual native browser renames are synchronized from the visible header. The old custom Title button is removed. Native rename input/confirmation behavior must be validated on the live site (the supplied snapshot shows the menu only).
+- Rebuild ctl and restart watcher; reload browser pages. Existing edited executable copies remain stored in browser localStorage.
+
 ## v0.1.93 — Full-width browser layout and hook title fix
 
 - Transcript and composer use the full available chat pane, with configurable edge padding. The composer uses a translucent black glass surface and the existing user-message border color.
