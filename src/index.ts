@@ -29,6 +29,7 @@ import { rememberCompletedAssistantZipMessages, eligibleLateZipMessageIds } from
 import { conversationLengthLimitPattern } from "./conversation-length-limit.mjs";
 import { snapshotBrowserDownloads, recoverBrowserDownload } from "./download-fallback.mjs";
 import { zipFollowupDecision } from "./zip-followup-policy.mjs";
+import { monacoBrowserScript } from "./monaco-loader";
 import { installCodeRunnerButtons } from "./browser-code-runner.mjs";
 import { installBrowserHookHeader } from "./browser-hook-header.mjs";
 import { normalizedNavigation, installChatNavigation } from "./browser-navigation.mjs";
@@ -4160,7 +4161,13 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   });
   await runtime.context.addInitScript(installChatNavigation, navigation);
   const uiTheme = normalizedChatTheme(cfg.appearance);
-  await runtime.context.addInitScript(installCodeRunnerButtons, uiTheme.code);
+  const codeTheme = {...uiTheme.code, font_family:uiTheme.font_family};
+  let monacoScript: string | undefined;
+  if (uiTheme.code.monaco) {
+    try { monacoScript = await monacoBrowserScript(); await runtime.context.addInitScript({content:monacoScript}); }
+    catch (error) { log.warn(`[monaco] unavailable; using native code view: ${String(error)}`); }
+  }
+  await runtime.context.addInitScript(installCodeRunnerButtons, codeTheme);
   await runtime.context.addInitScript(installBrowserHookHeader, uiTheme.hook);
   const appearanceCss = chatThemeCss(cfg.appearance);
   if (appearanceCss) await runtime.context.addInitScript(installChatTheme, appearanceCss);
@@ -4205,7 +4212,8 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   const attachPage = (page: Page) => {
     void page.evaluate(installChatNavigation, navigation).catch(() => undefined);
     void page.evaluate(installListeners, shortcutOptions).catch(() => undefined);
-    void page.evaluate(installCodeRunnerButtons, uiTheme.code).catch(() => undefined);
+    if (monacoScript) void page.evaluate(monacoScript).catch(error=>log.debug(`[monaco] ${String(error)}`));
+    void page.evaluate(installCodeRunnerButtons, codeTheme).catch(() => undefined);
     void page.evaluate(installBrowserHookHeader, uiTheme.hook).catch(() => undefined);
     if (appearanceCss) void page.evaluate(installChatTheme, appearanceCss).catch(() => undefined);
     const markWhenActuallyFocused = async () => {

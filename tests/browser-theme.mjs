@@ -14,3 +14,7 @@ console.log('browser theme regression tests passed');
 assert.equal(normalizedChatTheme().code.python_border,'#e5c34b');
 assert.equal(normalizedChatTheme({code:{python:{border:'#123456'}}}).code.python_border,'#123456');
 assert.throws(()=>normalizedChatTheme({code:{python:{border:'yellow'}}}));
+
+assert.equal(normalizedChatTheme().code.monaco,true);
+assert.equal(normalizedChatTheme({code:{monaco:false}}).code.monaco,false);
+assert.throws(()=>normalizedChatTheme({code:{monaco:'true'}}),/monaco must be boolean/);

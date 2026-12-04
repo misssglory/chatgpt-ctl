@@ -19,7 +19,7 @@ export function normalizedNavigation(raw = {}, snapshotHotkey = 'Alt+Shift+H') {
     const signature=JSON.stringify(shortcut); if(seen.has(signature)) throw new Error(`Conflicting navigation hotkey: ${value}`);
     seen.add(signature); bindings.push({...shortcut,action});
   }
-  const config={enabled:raw.enabled??true,rail:raw.rail??true,in_editors:raw.in_editors??false,side:raw.side??'right',color:raw.color??'#923943',muted:raw.muted??'#666666',bindings};
+  const config={enabled:raw.enabled??true,rail:raw.rail??true,in_editors:raw.in_editors??false,side:raw.side??'left',color:raw.color??'#923943',muted:raw.muted??'#666666',bindings};
   for(const k of ['enabled','rail','in_editors']) if(typeof config[k]!=='boolean') throw new Error(`appearance.navigation.${k} must be boolean`);
   if(!['left','right'].includes(config.side)) throw new Error('appearance.navigation.side must be left or right');
   for(const k of ['color','muted']) if(!/^#[a-f0-9]{6}$/i.test(config[k])) throw new Error(`Invalid navigation ${k}`);
@@ -51,7 +51,7 @@ export function installChatNavigation(config) {
   }
   function merge(rows){
     // Preserve known order and insert newly mounted messages relative to their neighbors.
-    const ids=known.map(x=>x.id); const local=rows.map(x=>x.id);
+    const ids=[...new Set(known.map(x=>x.id))]; const local=rows.map(x=>x.id);
     for(let i=0;i<local.length;i++) if(!ids.includes(local[i])){
       const next=local.slice(i+1).find(id=>ids.includes(id));
       const prev=local.slice(0,i).reverse().find(id=>ids.includes(id));
@@ -62,17 +62,33 @@ export function installChatNavigation(config) {
   }
   const line=()=>{const r=root()?.getBoundingClientRect();return Math.max(0,r?.top||0)+Math.min(96,(r?.height||innerHeight)*.2);};
   function current(rows){
-    const y=line(); const prior=rows.filter(x=>x.el.getBoundingClientRect().top<=y+4).at(-1);
+    const y=line();
+    // Virtualized turns include the assistant answer and may remain mounted
+    // without the actual user bubble. Prefer the visible turn owning the anchor.
+    const turns=[];
+    for(const el of root()?.querySelectorAll('[data-turn-key]')||[]) {
+      const id=el.getAttribute('data-turn-key')?.toLowerCase();
+      if(!id||!mountedOrder.includes(id)||!visible(el))continue;
+      const rect=(el.closest('[data-virtualized-turn]')||el).getBoundingClientRect();
+      if(rect.height>0)turns.push({id,rect});
+    }
+    const owner=turns.filter(x=>x.rect.top<=y+4&&x.rect.bottom>y+4).sort((a,b)=>b.rect.top-a.rect.top)[0];
+    if(owner)return owner.id;
+    const prior=rows.filter(x=>x.el.getBoundingClientRect().top<=y+4).sort((a,b)=>b.el.getBoundingClientRect().top-a.el.getBoundingClientRect().top)[0];
     if(prior)return prior.id;
-    if(rows.length && active && mountedOrder.includes(active) && mountedOrder.indexOf(active)<mountedOrder.indexOf(rows[0].id))return active;
-    const first=rows[0]; const i=first?mountedOrder.indexOf(first.id):-1;
-    return i>0?mountedOrder[i-1]:first?.id||active;
+    const first=rows.slice().sort((a,b)=>a.el.getBoundingClientRect().top-b.el.getBoundingClientRect().top)[0];
+    const i=first?mountedOrder.indexOf(first.id):-1;
+    // Never use a stale active marker from a distant, previously mounted turn.
+    if(i>=0)return mountedOrder[Math.max(0,i-1)];
+    const previous=turns.filter(x=>x.rect.top<=y+4).sort((a,b)=>b.rect.top-a.rect.top)[0];
+    if(previous)return previous.id;
+    return '';
   }
-  function hidePreview(){hovered=null; if(tooltip) tooltip.dataset.visible='false';}
+  function hidePreview(){if(hovered)delete hovered.dataset.hover;hovered=null; if(tooltip) tooltip.dataset.visible='false';}
   function showPreview(button,id,i){
     const text=known.find(x=>x.id===id)?.text?.trim() || mounted().find(x=>x.id===id)?.el.innerText?.trim() || 'Question text not indexed yet';
     if(!tooltip?.isConnected){tooltip=document.createElement('div');tooltip.id='ctl-question-preview';tooltip.dataset.chatgptCtlLocalUi='';tooltip.setAttribute('role','tooltip');document.body.append(tooltip);}
-    hovered=button;
+    if(hovered&&hovered!==button)delete hovered.dataset.hover;hovered=button;button.dataset.hover='true';
     tooltip.replaceChildren();const title=document.createElement('div');title.className='ctl-preview-title';title.textContent=`Question ${i+1} / ${mountedOrder.length}`;const body=document.createElement('div');body.className='ctl-preview-text';body.textContent=text.slice(0,1200);tooltip.append(title,body);
     tooltip.dataset.side=config.side;tooltip.dataset.visible='false';
     const r=button.getBoundingClientRect();const width=Math.min(420,Math.max(100,innerWidth-44));tooltip.style.width=`${width}px`;tooltip.style.left=`${Math.max(4,Math.min(innerWidth-width-4,config.side==='right'?r.left-width-10:r.right+10))}px`;
@@ -90,12 +106,23 @@ export function installChatNavigation(config) {
     const s=scroller();if(!busy&&s&&s.scrollHeight-s.clientHeight-s.scrollTop<=250)historical=false;
     window.__ctlQuestionNavigationHistory=busy||historical;
     if(!config.rail){hidePreview();panel?.remove();panel=null;return;}
-    const host=document.body; if(!host)return;
-    if(!panel?.isConnected||lastRoot!==host){panel?.remove();panel=document.createElement('nav');panel.id='ctl-question-rail';panel.dataset.chatgptCtlLocalUi='';panel.setAttribute('aria-label','User question navigation');panel.title='Question order based on indexed history and mounted messages';host.append(panel);lastRoot=host;lastRender='';}
-    const r=scope.getBoundingClientRect();panel.style[config.side]=`${Math.max(3,config.side==='right'?innerWidth-r.right+3:r.left+3)}px`;
-    panel.style.top=`${Math.max(70,r.top+60)}px`;panel.style.maxHeight=`${Math.max(60,r.bottom-Math.max(70,r.top+60)-110)}px`;
-    const signature=JSON.stringify([mountedOrder,active,busy]);if(signature===lastRender)return;lastRender=signature;
-    hidePreview();panel.replaceChildren();const count=document.createElement('span');count.className='ctl-rail-count';const pos=mountedOrder.indexOf(active);count.textContent=`${pos<0?'–':pos+1}/${mountedOrder.length}`;panel.append(count);
+    const sidebar=config.side==='left'?Array.from(document.querySelectorAll('nav[data-app-navigation-rail="true"], nav[aria-label="App navigation"]')).find(visible):null;
+    const host=sidebar||document.body; if(!host)return;
+    if(!panel?.isConnected||lastRoot!==host){panel?.remove();panel=document.createElement('div');panel.setAttribute('role','navigation');panel.id='ctl-question-rail';panel.dataset.chatgptCtlLocalUi='';panel.setAttribute('aria-label','User question navigation');panel.title='Question order based on indexed history and mounted messages';if(sidebar&&sidebar.lastElementChild)sidebar.insertBefore(panel,sidebar.lastElementChild);else host.append(panel);lastRoot=host;lastRender='';}
+    const r=scope.getBoundingClientRect();panel.dataset.docked=String(!!sidebar);
+    if(sidebar){panel.style.left='';panel.style.right='';panel.style.top='';panel.style.maxHeight=`${Math.max(30,Math.min(sidebar.clientHeight*.45,sidebar.clientHeight-80))}px`;}
+    else{panel.style[config.side]=`${Math.max(3,config.side==='right'?innerWidth-r.right+3:r.left+3)}px`;panel.style.top=`${Math.max(70,r.top+60)}px`;panel.style.maxHeight=`${Math.max(60,r.bottom-Math.max(70,r.top+60)-110)}px`;}
+    const pos=mountedOrder.indexOf(active);
+    const signature=JSON.stringify(mountedOrder);const countText=`${pos<0?'–':pos+1}/${mountedOrder.length}`;
+    if(signature===lastRender){
+      const count=panel.querySelector('.ctl-rail-count');if(count&&count.textContent!==countText)count.textContent=countText;
+      const track=panel.querySelector('.ctl-rail-track');
+      let changed=false;
+      for(const [i,dot] of Array.from(track?.children||[]).entries()) {const selected=i===pos;if(dot.dataset.active!==String(selected)){dot.dataset.active=String(selected);if(selected){dot.setAttribute('aria-current','step');changed=true;}else dot.removeAttribute('aria-current');}}
+      if(changed&&!hovered&&track&&pos>=0){const dot=track.children[pos];if(dot.offsetTop<track.scrollTop||dot.offsetTop+dot.offsetHeight>track.scrollTop+track.clientHeight)track.scrollTop=Math.max(0,dot.offsetTop-track.clientHeight/2);}
+      return;
+    }
+    lastRender=signature;hidePreview();panel.replaceChildren();const count=document.createElement('span');count.className='ctl-rail-count';count.textContent=countText;panel.append(count);
     const track=document.createElement('div');track.className='ctl-rail-track';panel.append(track);
     mountedOrder.forEach((id,i)=>{const b=document.createElement('button');b.type='button';b.className='ctl-rail-dot';b.dataset.active=String(id===active);if(id===active)b.setAttribute('aria-current','step');b.setAttribute('aria-label',`Question ${i+1}`);b.addEventListener('pointerenter',()=>showPreview(b,id,i));b.addEventListener('pointerleave',hidePreview);b.addEventListener('focus',()=>showPreview(b,id,i));b.addEventListener('blur',hidePreview);b.addEventListener('click',()=>{hidePreview();void navigate('target',id);});track.append(b);});
     if(pos>=0){const dot=track.children[pos];if(dot.offsetTop<track.scrollTop||dot.offsetTop+dot.offsetHeight>track.scrollTop+track.clientHeight)track.scrollTop=Math.max(0,dot.offsetTop-track.clientHeight/2);}
@@ -126,6 +153,7 @@ export function installChatNavigation(config) {
     }finally{if(token===revision){busy=false;lastRender='';render();}}
   }
   const style=document.createElement('style');style.textContent=`#ctl-question-rail{position:fixed;z-index:35;width:22px;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:auto;font:9px monospace;color:${config.muted};} #ctl-question-rail .ctl-rail-count{white-space:nowrap;background:#000b;border-radius:4px;padding:2px;pointer-events:none} #ctl-question-rail .ctl-rail-track{position:relative;display:flex;flex-direction:column;align-items:center;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;min-height:0;width:22px;background:linear-gradient(${config.muted},${config.muted}) center top/1px 100% no-repeat;} #ctl-question-rail .ctl-rail-dot{flex:none;position:relative;width:20px;height:18px;background:transparent;border:0;padding:0;cursor:pointer;display:grid;place-items:center;} #ctl-question-rail .ctl-rail-dot::after{content:'';width:5px;height:5px;border-radius:50%;background:${config.muted};border:1px solid #000;} #ctl-question-rail .ctl-rail-dot[data-active=true]::after{width:13px;height:13px;background:${config.color};border:1px solid #fff;} #ctl-question-rail .ctl-rail-dot:focus-visible{outline:1px solid ${config.color};}`;
+  style.textContent+=` #ctl-question-rail[data-docked=true]{position:relative;inset:auto;flex:0 1 auto;min-height:0;width:100%;margin-block:4px;align-self:center;z-index:auto;} #ctl-question-rail .ctl-rail-dot{height:22px;width:22px;} #ctl-question-rail .ctl-rail-dot::after{transition:width .18s ease,height .18s ease,background .18s ease;} #ctl-question-rail .ctl-rail-dot::before{content:'';position:absolute;inset:2px;border:1.5px solid ${config.color};border-radius:50%;background:transparent;opacity:0;transform:scale(.45);transition:opacity .18s,transform .24s;} #ctl-question-rail .ctl-rail-dot:is(:hover,:focus-visible,[data-hover=true])::before{opacity:1;transform:scale(1);} #ctl-question-rail .ctl-rail-dot:not([data-active=true]):is(:hover,:focus-visible,[data-hover=true])::after{background:transparent;border-color:transparent;} @media(prefers-reduced-motion:reduce){#ctl-question-rail .ctl-rail-dot::before,#ctl-question-rail .ctl-rail-dot::after{transition:none;}}`;
   style.textContent+=` #ctl-question-preview{position:fixed;z-index:2147483640;box-sizing:border-box;pointer-events:none;padding:12px 14px;border:1px solid ${config.color};border-radius:10px;background:linear-gradient(145deg,#ffffff0c,transparent 65%),rgba(0,0,0,.78);backdrop-filter:blur(18px) saturate(135%);box-shadow:0 6px 24px #0008,inset 0 1px 0 #ffffff15;color:#eee;font:12px/1.5 monospace;opacity:0;visibility:hidden;transform:translateX(8px) scale(.97);transition:opacity .16s ease,transform .2s ease,visibility .2s;} #ctl-question-preview[data-side=left]{transform:translateX(-8px) scale(.97);} #ctl-question-preview[data-visible=true]{opacity:1;visibility:visible;transform:translateX(0) scale(1);} #ctl-question-preview .ctl-preview-title{color:${config.color};font-weight:bold;margin-bottom:6px;} #ctl-question-preview .ctl-preview-text{white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:12;-webkit-box-orient:vertical;overflow:hidden;} @media(prefers-reduced-motion:reduce){#ctl-question-preview{transition:none;transform:none!important;}}`;
   function boot(){if(!document.documentElement)return;document.documentElement.append(style);render();void refresh();setInterval(render,350);setInterval(()=>void refresh(),2500);}
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();
@@ -136,7 +164,7 @@ export function installChatNavigation(config) {
   window.addEventListener('keydown',event=>{
     if(event.key==='Escape'&&busy){cancel();return;}
     if(event.repeat||event.isComposing||!route()||!root()||document.visibilityState!=='visible'||!document.hasFocus())return;
-    if(!config.in_editors && event.composedPath().some(el=>el instanceof Element && el.matches('input,textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"]')))return;
+    if(!config.in_editors && event.composedPath().some(el=>el instanceof Element && el.matches('input,textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"],.monaco-editor')))return;
     const match=config.bindings.find(b=>event.key.toLowerCase()===b.key&&event.ctrlKey===b.ctrl&&event.altKey===b.alt&&event.shiftKey===b.shift&&event.metaKey===b.meta);
     if(!match)return;event.preventDefault();event.stopImmediatePropagation();void navigate(match.action);
   },true);

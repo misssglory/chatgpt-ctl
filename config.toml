@@ -58,6 +58,7 @@ opacity = 0.78
 blur = 18
 
 [appearance.code]
+monaco = true
 background = "#000000"
 border_width = 1
 
@@ -98,7 +99,7 @@ aborted = "#b78cff"
 enabled = true
 rail = true
 in_editors = false
-side = "right"
+side = "left"
 color = "#923943"
 muted = "#666666"
 

@@ -1477,3 +1477,45 @@ next = ["Ctrl+Shift+ArrowDown"]
 - Code toolbar buttons inherit native control sizing and spacing; empty status and hidden Copy edited controls no longer occupy space.
 - Hovering or focusing question markers shows an animated black glass preview with the navigation accent border, question order, and up to 1200 characters of indexed or mounted question text. Reduced-motion preferences are respected.
 - No database migration required. Restart the watcher and reload the conversation.
+
+
+## v0.1.100 — shared code toolbar, Monaco and docked question navigation
+
+Bash, SQL and Python now share the same code controls, including a fallback
+header for plain fenced blocks without the native ChatGPT toolbar. Python still
+executes through the quoted Bash heredoc wrapper via `wcc`.
+
+```toml
+[appearance.code]
+monaco = true
+background = "#000000"
+border_width = 1
+
+[appearance.navigation]
+side = "left"
+```
+
+Run `bun install` after updating: the watcher now depends on pinned
+`monaco-editor` 0.52.2. The watcher bundles Monaco from local dependencies
+using Bun, with no CDN scripts. It initializes the editor on demand when a
+supported code block mounts. Read-only Monaco views have line numbers, lexical
+syntax highlighting and black backgrounds; the existing Edit / Save / Reset /
+Cancel controls switch to an editable model and preserve original assistant code.
+The same saved local source is sent through `wcc`. Native wrap controls update
+Monaco word wrapping. `monaco = false` (or bundle/initialization failure) retains
+the previous native rendering and textarea editor. This is a lightweight code
+editor, not a language-server integration. Models are disposed when their DOM
+hosts disappear.
+
+The question rail defaults to the native left App navigation rail. If that rail
+is not visible, it falls back to the left transcript edge. Existing
+`side = "right"` remains an explicit opt-in to the right overlay; change it to
+`"left"` when merging an older config. Current-question tracking uses the
+viewport's virtualized turn container, or the nearest preceding mounted question,
+without reusing a stale marker from another part of the chat. The current marker
+updates without replacing the other buttons; hovering shows a transparent animated
+outline and the existing black glass question preview. Reduced-motion mode is
+supported.
+
+No database migration is required. After installing dependencies, restart the
+watcher and reload its browser panes.

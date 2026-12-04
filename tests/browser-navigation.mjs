@@ -11,3 +11,6 @@ assert.throws(()=>normalizedNavigation({hotkeys:{previous:'Alt+Shift+H'}}),/Conf
 assert.throws(()=>normalizedNavigation({hotkeys:{previous:'H'}}),/Invalid/);
 assert.throws(()=>normalizedNavigation({side:'middle'}));
 console.log('browser navigation configuration tests passed');
+
+assert.equal(normalizedNavigation().side,'left');
+assert.equal(normalizedNavigation({side:'right'}).side,'right');
