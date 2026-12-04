@@ -78,6 +78,8 @@ export function installCodeRunnerButtons() {
       .chatgpt-ctl-stream .stream-tab-count { opacity:.8; }
       [data-chatgpt-ctl-edit] { display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;padding:2px 6px;border:1px solid #555;border-radius:6px;cursor:pointer;background:transparent;color:#aaa;font:inherit;line-height:1; }
       [data-chatgpt-ctl-edit][aria-pressed="true"], [data-chatgpt-ctl-edit][data-modified="true"] { color:#84bfff;border-color:#84bfff; }
+      .chatgpt-ctl-edited-preview { margin:0;padding:12px;white-space:pre;overflow:auto;max-height:60vh;font:12px/1.5 monospace;user-select:text;cursor:text; }
+      .chatgpt-ctl-original-hidden { display:none!important; }
       .chatgpt-ctl-editor { margin:8px 0 12px;padding:10px;border:1px solid #555;border-radius:8px;background:#111; }
       .chatgpt-ctl-editor textarea { display:block;box-sizing:border-box;width:100%;min-height:110px;max-height:60vh;resize:vertical;background:#0b0b0b;color:#eee;border:1px solid #555;border-radius:5px;padding:9px;font:12px/1.5 monospace;white-space:pre;tab-size:2; }
       .chatgpt-ctl-editor-actions { display:flex;align-items:center;gap:8px;margin-top:8px; }
@@ -92,7 +94,7 @@ export function installCodeRunnerButtons() {
   // Store edits per chat + original block so they survive a browser/watcher restart.
   const editorKey = (root, lang) => {
     const code = root.querySelector('pre code, [data-code-block-content] code');
-    const source = code?.innerText || code?.textContent || '';
+    const source = code?.textContent || '';
     const chat = /\/c\/([0-9a-f-]{36})/i.exec(location.pathname)?.[1] || location.pathname;
     let hash = 2166136261;
     for (const char of `${lang}\0${source}`) { hash ^= char.charCodeAt(0); hash = Math.imul(hash, 16777619); }
@@ -100,7 +102,7 @@ export function installCodeRunnerButtons() {
   };
   const getEditedCode = (root, lang) => {
     const code = root.querySelector('pre code, [data-code-block-content] code');
-    const original = code?.innerText || code?.textContent || '';
+    const original = code?.textContent || '';
     try { return localStorage.getItem(editorKey(root, lang)) ?? original; }
     catch { return original; }
   };
@@ -345,10 +347,33 @@ export function installCodeRunnerButtons() {
       edit.setAttribute('aria-label', `Edit ${lang.toUpperCase()} to execute`);
       edit.title = `Edit the executable ${lang.toUpperCase()} copy (original chat code is preserved)`;
       const originalCode = root.querySelector('pre code, [data-code-block-content] code');
-      const originalSource = originalCode?.innerText || originalCode?.textContent || '';
+      if (!originalCode) continue;
+      const originalSource = originalCode.textContent || '';
+      const originalView = originalCode?.closest('pre') || originalCode;
       const modified = () => getEditedCode(root, lang) !== originalSource;
+      const preview = document.createElement('div');
+      preview.className = 'chatgpt-ctl-edited-preview';
+      preview.dataset.chatgptCtlLocalUi = 'true';
+      preview.title = 'Local edited code · double-click to edit';
+      preview.hidden = true;
+      originalView?.insertAdjacentElement('afterend', preview);
+      const copyEdited = document.createElement('button');
+      copyEdited.type = 'button'; copyEdited.textContent = 'Copy edited';
+      copyEdited.dataset.chatgptCtlLocalUi = 'true';
+      copyEdited.title = 'Copy the executable local version';
+      copyEdited.addEventListener('click', async event => {
+        event.preventDefault(); event.stopPropagation();
+        try { await navigator.clipboard.writeText(getEditedCode(root, lang)); }
+        catch (error) { window.alert(`Cannot copy edited code: ${String(error)}`); }
+      });
+      preview.addEventListener('dblclick', () => edit.click());
       const refreshEdit = () => {
-        edit.dataset.modified = String(modified());
+        const changed = modified();
+        edit.dataset.modified = String(changed);
+        copyEdited.hidden = !changed;
+        preview.hidden = !changed;
+        preview.textContent = changed ? getEditedCode(root, lang) : '';
+        originalView?.classList.toggle('chatgpt-ctl-original-hidden', changed);
         edit.title = modified() ? 'Custom executable code saved · click to edit' : 'Edit code before executing';
       };
       let editorPanel = null;
@@ -356,6 +381,7 @@ export function installCodeRunnerButtons() {
         editorPanel?.remove();
         editorPanel = null;
         edit.setAttribute('aria-pressed', 'false');
+        refreshEdit();
       };
       edit.setAttribute('aria-pressed', 'false');
       edit.addEventListener('click', event => {
@@ -363,6 +389,7 @@ export function installCodeRunnerButtons() {
         if (edit.getAttribute('aria-pressed') === 'true') { closeEditor(); return; }
         const panel = document.createElement('div');
         panel.className = 'chatgpt-ctl-editor';
+        panel.dataset.chatgptCtlLocalUi = 'true';
         const hint = document.createElement('div');
         hint.className = 'chatgpt-ctl-editor-hint';
         hint.textContent = `Executable ${lang.toUpperCase()} copy · original message unchanged`;
@@ -391,8 +418,10 @@ export function installCodeRunnerButtons() {
         action('Cancel', closeEditor);
         panel.append(hint, field, actions);
         editorPanel = panel;
-        // Insert beside the original block, not inside the assistant's code DOM.
-        root.insertAdjacentElement('afterend', panel);
+        // Swap only the visible local view, leaving the original code DOM intact.
+        originalView?.classList.add('chatgpt-ctl-original-hidden');
+        preview.hidden = true;
+        preview.insertAdjacentElement('afterend', panel);
         edit.setAttribute('aria-pressed', 'true');
         field.focus();
       });
@@ -413,6 +442,7 @@ export function installCodeRunnerButtons() {
         if (btn.disabled) return;
         const code = root.querySelector('pre code, [data-code-block-content] code');
         if (!code) { btn.title = 'Code content not found'; return; }
+        if (editorPanel) { window.alert('Save or cancel the open editor before running.'); return; }
         const source = getEditedCode(root, lang);
         if (!source.trim()) return;
         closeEditor();
@@ -473,6 +503,7 @@ export function installCodeRunnerButtons() {
         }
       });
       controls.appendChild(edit);
+      controls.appendChild(copyEdited);
       controls.appendChild(btn);
       controls.appendChild(status);
     }
@@ -492,7 +523,7 @@ export function installCodeRunnerButtons() {
         for (const root of document.querySelectorAll('[data-code-block="true"]')) {
           if (occupied.has(root) || language(root) !== run.language) continue;
           const code = root.querySelector('pre code, [data-code-block-content] code');
-          if ((code?.innerText || code?.textContent || '').trim() === run.code.trim()) { match = root; break; }
+          if (getEditedCode(root, run.language).trim() === run.code.trim() || (code?.textContent || '').trim() === run.code.trim()) { match = root; break; }
         }
         if (!match) continue;
         occupied.add(match);

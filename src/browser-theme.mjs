@@ -9,6 +9,10 @@ export function normalizedChatTheme(raw = {}) {
     question_border: raw.question_border ?? '#923943',
     question_border_width: raw.question_border_width ?? 1,
     font_family: raw.font_family ?? 'JetBrainsMono Nerd Font',
+    full_width: raw.full_width ?? true,
+    edge_margin: raw.edge_margin ?? 8,
+    composer_opacity: raw.composer_opacity ?? 0.78,
+    composer_blur: raw.composer_blur ?? 18,
   };
   if (typeof theme.enabled !== 'boolean') throw new Error('appearance.enabled must be boolean');
   for (const key of ['background', 'question_background', 'question_border']) {
@@ -19,6 +23,10 @@ export function normalizedChatTheme(raw = {}) {
     throw new Error('appearance.question_border_width must be 0..8');
   if (typeof theme.font_family !== 'string' || theme.font_family.length > 120 || !/^[\p{L}\p{N}\s._+\-]+$/u.test(theme.font_family))
     throw new Error('appearance.font_family must be a font family name');
+  if (typeof theme.full_width !== 'boolean') throw new Error('appearance.full_width must be boolean');
+  for (const [key, max] of [['edge_margin', 64], ['composer_blur', 64], ['composer_opacity', 1]]) {
+    if (typeof theme[key] !== 'number' || !Number.isFinite(theme[key]) || theme[key] < 0 || theme[key] > max) throw new Error(`appearance.${key} must be 0..${max}`);
+  }
   return theme;
 }
 
@@ -41,6 +49,41 @@ main[data-app-shell-main-surface] .bubble-vBnidZ {
   border: ${options.question_border_width}px solid ${options.question_border} !important;
   box-sizing: border-box !important;
 }
+${options.full_width ? `
+/* Both the transcript and its separately sized footer; stay inside the chat pane. */
+main[data-app-shell-main-surface] .thread-scroll-container {
+  --thread-content-responsive-max-width: 100% !important;
+  --user-chat-width: 100% !important;
+}
+main[data-app-shell-main-surface] [data-thread-user-message-navigation-content],
+main[data-app-shell-main-surface] [data-pip-obstacle="thread-footer"] {
+  --thread-content-max-width: 100% !important;
+  --thread-body-max-width: 100% !important;
+  --thread-body-inline-padding: ${options.edge_margin}px !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  padding-inline: ${options.edge_margin}px !important;
+  box-sizing: border-box !important;
+}
+main[data-app-shell-main-surface] [data-user-message-bubble="true"] { max-width: 100% !important; }
+/* Legacy web layout uses thread width utility classes instead. */
+main [class*="--thread-content-max-width"]:has([data-message-author-role]),
+main [class*="--thread-content-max-width"]:has(#prompt-textarea) {
+  --thread-content-max-width: 100% !important;
+  max-width: 100% !important;
+}
+` : ''}
+main[data-app-shell-main-surface] [data-chatgpt-composer] [class*="ComposerLayoutRoot-"],
+main form [data-composer-surface-variant],
+main form [class*="bg-token-bg-primary"]:has(#prompt-textarea) {
+  background: linear-gradient(155deg, rgba(255,255,255,.065), transparent 55%), rgba(0,0,0,${options.composer_opacity}) !important;
+  border: ${options.question_border_width}px solid ${options.question_border} !important;
+  border-radius: 18px !important;
+  backdrop-filter: blur(${options.composer_blur}px) saturate(135%) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.09), 0 5px 22px rgba(0,0,0,.3) !important;
+  box-sizing: border-box !important;
+}
+main [data-composer-markdown], main #prompt-textarea { background: transparent !important; }
 /* Apply to chat and composer, not the sidebar or SVG icons. */
 main[data-app-shell-main-surface],
 main[data-app-shell-main-surface] button,

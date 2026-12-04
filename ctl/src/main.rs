@@ -41,6 +41,15 @@ enum Commands {
     /// Print the CLI version (same as --version).
     Version,
 
+    /// Rename a chat locally in PostgreSQL and the watcher browser.
+    Rename {
+        /// New title
+        title: String,
+        /// Chat UUID, title, or open pane index; defaults to virtual focus
+        #[arg(short = 'c', long = "chat", allow_hyphen_values = true)]
+        chat: Option<String>,
+    },
+
     /// List chats (most recently updated first); --open shows only live open panes
     Chats {
         /// Show only chats currently open in watcher browser panes (live OPEN# order)
@@ -416,7 +425,7 @@ case "${words[2]:-}" in
   close|history|retry)
     (( CURRENT == 3 )) && _ctl_wants_chat=1
     ;;
-  send|download-last-zip|files|file)
+  send|download-last-zip|files|file|rename)
     if (( CURRENT > 2 )) && [[ "${words[CURRENT-1]:-}" == (-c|--chat) ]]; then
       _ctl_wants_chat=1
     fi
@@ -496,7 +505,7 @@ _chatgpt_ctl_dynamic() {
     close|history|retry)
       if (( COMP_CWORD == 2 )) && [[ "$cur" != -* ]]; then wants_chat=1; fi
       ;;
-    send|download-last-zip|files|file)
+    send|download-last-zip|files|file|rename)
       if [[ "$prev" == "-c" || "$prev" == "--chat" ]]; then wants_chat=1; fi
       ;;
     hook)
@@ -1621,6 +1630,17 @@ async fn main() -> Result<()> {
         .unwrap_or_else(default_database_url);
 
     match cli.command {
+        Commands::Rename { title, chat } => {
+            let title = title.trim();
+            anyhow::ensure!(!title.is_empty() && title.encode_utf16().count() <= 200 && !title.chars().any(|c| matches!(c, '\r' | '\n' | '\t')), "title must be a single line of 1–200 characters");
+            let id = resolve_live_chat_selector(&url, chat.as_deref().unwrap_or("current")).await?;
+            let client = connect(&url).await?;
+            client.batch_execute("ALTER TABLE chats ADD COLUMN IF NOT EXISTS title_override text").await?;
+            let changed = client.execute("UPDATE chats SET title=$2,title_override=$2 WHERE id=$1", &[&id,&title]).await?;
+            anyhow::ensure!(changed == 1, "chat not found in PostgreSQL: {id}");
+            println!("{id}\t{title}");
+        }
+
         Commands::Version => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             // A watcher may be running a different release than the installed

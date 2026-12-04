@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS chats (
     last_message_at timestamptz
 );
 
+ALTER TABLE chats ADD COLUMN IF NOT EXISTS title_override text;
+
 CREATE TABLE IF NOT EXISTS messages (
     id uuid PRIMARY KEY,
     chat_id uuid NOT NULL REFERENCES chats(id) ON DELETE CASCADE,

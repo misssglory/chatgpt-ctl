@@ -1,3 +1,19 @@
+## v0.1.93 — Full-width browser layout and hook title fix
+
+- Transcript and composer use the full available chat pane, with configurable edge padding. The composer uses a translucent black glass surface and the existing user-message border color.
+- New `[appearance]` settings: `full_width = true`, `edge_margin = 8`, `composer_opacity = 0.78`, `composer_blur = 18` (pixels). Existing appearance enable switch applies.
+- Hook status now mounts in the visible toolbar even when it contains only a project breadcrumb, with a floating fallback if no toolbar exists. Fixed an invalid fallback CSS selector and early document initialization guard.
+- Chromium document title includes the local chat title, latest ZIP filename/time/age and hook status/durations. Status suffix is excluded from DB title scraping. Hook status refreshes every two seconds, timers every second. Live hook history still resets on watcher restart.
+- Restart watcher after installing. No new database migration.
+
+## v0.1.92 — Inline Bash/SQL editing and local chat titles
+
+- Pencil replaces the visible code body with an editor. Save displays the edited copy inside the same block; Reset restores the original; Cancel discards unsaved changes. Double-click an edited preview to reopen it. Copy edited copies the executable version; the native Copy button can still copy original assistant code. Play requires saving or cancelling an open editor.
+- Click **✎ Title** in the watcher browser toolbar, enter a title, and Save. The title is persisted in PostgreSQL and shown in the watcher browser title and supported sidebar title nodes. It is a local alias, not a change to the OpenAI cloud conversation title. Native ChatGPT search is unchanged.
+- `ctl rename "ChatGPT CTL"` renames the virtually focused chat. `ctl rename -c "Continue project development" "ChatGPT CTL"` selects by existing unique title; `-c` also accepts UUID or pane index. CLI search, lists, completion and newly opened TUI use the renamed database title. Refreshing sidebar/project/message metadata will not overwrite local aliases.
+- The nullable `chats.title_override` column is added by watcher startup and `ctl rename`; `bun run migrate` also applies it. Restart watcher and rebuild CLI after installing this release.
+- Local executable edits are stored in browser localStorage, not PostgreSQL; original transcript code stays available.
+
 ## v0.1.91 — Edit Bash/SQL before running in the browser
 
 - Pencil edit button beside each Bash/SQL play button, with Save, Reset and Cancel.

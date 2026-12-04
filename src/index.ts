@@ -76,7 +76,7 @@ interface Config {
     name?: string;
   };
   debug?: { network?: boolean };
-  appearance?: { enabled?: boolean; background?: string; question_background?: string; question_border?: string; question_border_width?: number; font_family?: string };
+  appearance?: { enabled?: boolean; background?: string; question_background?: string; question_border?: string; question_border_width?: number; font_family?: string; full_width?: boolean; edge_margin?: number; composer_opacity?: number; composer_blur?: number };
   downloads?: { directory?: string };
   snapshots?: { hotkey?: string; directory?: string };
   hooks?: { default_build_command?: string; failure_report_max_chars?: number };
@@ -438,6 +438,7 @@ type ChatHook = {
 };
 
 async function ensureBrowserSchema(sql: Sql): Promise<void> {
+  await sql`ALTER TABLE chats ADD COLUMN IF NOT EXISTS title_override text`;
   await sql.unsafe(`
     CREATE TABLE IF NOT EXISTS chatgpt_watcher_chat_browsers (
       chat_id uuid PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
@@ -1017,7 +1018,7 @@ async function upsertChat(sql: Sql, chat: ScrapedChat, browserName = "default"):
     INSERT INTO chats (id, title, url, updated_at, last_message_at)
     VALUES (${chatId}::uuid, ${chat.title}, ${chat.url}, NOW(), NOW())
     ON CONFLICT (id) DO UPDATE SET
-      title = CASE WHEN EXCLUDED.title = '' OR lower(EXCLUDED.title) = 'home' THEN chats.title ELSE EXCLUDED.title END,
+      title = CASE WHEN chats.title_override IS NOT NULL OR EXCLUDED.title = '' OR lower(EXCLUDED.title) = 'home' THEN chats.title ELSE EXCLUDED.title END,
       url = COALESCE(EXCLUDED.url, chats.url),
       updated_at = NOW(),
       last_message_at = NOW()
@@ -1032,10 +1033,10 @@ async function upsertSidebarChats(sql: Sql, chats: SidebarChat[], browserName = 
       INSERT INTO chats (id, title, url, updated_at)
       VALUES (${chat.id}::uuid, ${chat.title}, ${chat.url}, NOW())
       ON CONFLICT (id) DO UPDATE SET
-        title = CASE WHEN EXCLUDED.title = '' OR lower(EXCLUDED.title) = 'home' THEN chats.title ELSE EXCLUDED.title END,
+        title = CASE WHEN chats.title_override IS NOT NULL OR EXCLUDED.title = '' OR lower(EXCLUDED.title) = 'home' THEN chats.title ELSE EXCLUDED.title END,
         url = EXCLUDED.url,
         updated_at = CASE
-          WHEN chats.title IS DISTINCT FROM EXCLUDED.title THEN NOW()
+          WHEN chats.title_override IS NULL AND chats.title IS DISTINCT FROM EXCLUDED.title THEN NOW()
           ELSE chats.updated_at
         END
     `;
@@ -1352,7 +1353,7 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
       .find((link) => extractUuid(link.getAttribute("href")) === chatId);
     const sidebarTitle = matchingNav?.querySelector('[data-thread-title]')?.textContent?.trim()
       || matchingNav?.textContent?.trim();
-    const documentTitle = (document.title || "").replace(/\s*[|·]\s*ChatGPT.*$/i, "").trim();
+    const documentTitle = ((window as any).__chatgptCtlUndecoratedTitle || document.title || "").replace(/\s*\| CTL:.*$/, "").replace(/\s*[|·]\s*ChatGPT.*$/i, "").trim();
     const usableTitle = (value: string | undefined): value is string =>
       Boolean(value && value.length <= 200 && !/^(home|chatgpt|codex)$/i.test(value));
     const title = [headerTitle, sidebarTitle, documentTitle].find(usableTitle) || "";
@@ -1460,7 +1461,9 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
         "[data-user-message-bubble] .text-size-chat, [data-user-message-bubble]"
       );
       const candidate = (role === "user" ? preWrap || bubble : markdown || preWrap) || node;
-      content = (candidate.textContent || "").trim();
+      const cleanCandidate = candidate.cloneNode(true) as Element;
+      cleanCandidate.querySelectorAll('[data-chatgpt-ctl-local-ui], [data-chatgpt-ctl-edit], [data-chatgpt-ctl-run], [data-chatgpt-ctl-run-status], .chatgpt-ctl-stream').forEach(el => el.remove());
+      content = (cleanCandidate.textContent || "").trim();
       // ChatGPT renders fenced code as a visual CodeBlock (pre > code), not
       // literal Markdown fences. Persist the exact code and its language in
       // a machine-readable form so the PostgreSQL/Ratatui code tab can find it.
@@ -3739,6 +3742,15 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   if (hotkeyEnabled && (!/^[a-z0-9]$/.test(hotkeyKey) || keys.slice(0, -1).some(key => !allowedModifiers.has(key)))) {
     throw new Error(`Invalid snapshots.hotkey '${snapshotShortcut}' (example: Alt+Shift+H)`);
   }
+  await runtime.context.exposeBinding("__chatgptCtlRenameChat", async (source, requestedTitle: unknown) => {
+    const page = source.page;
+    if (source.frame !== page.mainFrame() || new URL(page.url()).origin !== new URL(cfg.chatgpt.url).origin) throw new Error("Not a ChatGPT conversation");
+    const chatId = normalizeUuid(new URL(page.url()).pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]);
+    const title = typeof requestedTitle === "string" ? requestedTitle.trim() : "";
+    if (!chatId || !title || title.length > 200 || /[\r\n\t]/.test(title)) throw new Error("Expected a conversation and a single-line title (1–200 characters)");
+    await sql`INSERT INTO chats(id,title,title_override,url) VALUES(${chatId}::uuid,${title},${title},${page.url()}) ON CONFLICT(id) DO UPDATE SET title=EXCLUDED.title,title_override=EXCLUDED.title_override`;
+    return {chatId, title};
+  });
   await runtime.context.exposeBinding("__chatgptWatcherSaveHtmlSnapshot", async (source) => {
     const page = source.page;
     if (page.isClosed() || focus.restoring) return;
@@ -4067,10 +4079,17 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     let hookHeaderBusy = false;
     const refreshBrowserHookHeader = async () => {
       if (page.isClosed() || hookHeaderBusy) return;
-      const chatId = normalizeUuid(page.url());
-      if (!chatId) return;
+      const chatId = page.url().match(/\/c\/([0-9a-f-]{36})(?:[/?#]|$)/i)?.[1]?.toLowerCase() ?? null;
+      if (new URL(page.url()).origin !== new URL(cfg.chatgpt.url).origin) return;
       hookHeaderBusy = true;
       try {
+        await page.evaluate(installBrowserHookHeader);
+        const aliases = await sql`SELECT id::text AS id, title, title_override FROM chats WHERE title_override IS NOT NULL OR id = ${chatId}::uuid`;
+        await page.evaluate(({chatId, aliases, current}) => {
+          if ((location.pathname.match(/\/c\/([0-9a-f-]{36})/i)?.[1]?.toLowerCase() ?? null) !== chatId) return;
+          (window as any).__chatgptCtlTitleUpdate?.(aliases, current);
+        }, {chatId, aliases: Array.from(aliases.filter(row => row.title_override !== null), row => ({id: String(row.id), title: String(row.title)})), current: aliases.find(row => String(row.id) === chatId) ? {id: chatId, title: String(aliases.find(row => String(row.id) === chatId)!.title)} : null});
+        if (!chatId) return;
         const response = await fetch(`http://${CONTROL_HOST}:${CONTROL_PORT}/hook/status?chat_id=${chatId}`);
         if (!response.ok) return;
         const data = await response.json();
@@ -4082,7 +4101,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
           const update = (window as any).__chatgptCtlHookHeaderUpdate;
           if (typeof update === "function") update(chatId, data);
         }, { chatId, data });
-      } catch { /* watcher startup, navigation or page closure */ }
+      } catch (error) { log.debug(`[hook-header] ${String(error)}`); }
       finally { hookHeaderBusy = false; }
     };
     const headerPoll = setInterval(() => { void refreshBrowserHookHeader(); }, 2000);
@@ -4481,7 +4500,7 @@ function startControlServer(
             // Persist the complete inventory BEFORE starting individual scans.
             for (const item of chats) {
               await sql`INSERT INTO chats(id,title,url) VALUES(${item.id}::uuid,${item.title},${new URL(`/g/${resolved.id}/c/${item.id}`,cfg.chatgpt.url).toString()})
-                ON CONFLICT(id) DO UPDATE SET title=CASE WHEN EXCLUDED.title<>'' AND lower(EXCLUDED.title)<>'home' THEN EXCLUDED.title ELSE chats.title END`;
+                ON CONFLICT(id) DO UPDATE SET title=CASE WHEN chats.title_override IS NULL AND EXCLUDED.title<>'' AND lower(EXCLUDED.title)<>'home' THEN EXCLUDED.title ELSE chats.title END`;
               await recordChatBrowser(sql,item.id,runtime.name);
               await sql`INSERT INTO chatgpt_watcher_project_scans(browser_name,project_id,chat_id,project_order,updated_at)
                 VALUES(${runtime.name},${resolved.id},${item.id}::uuid,${item.order},NOW())
