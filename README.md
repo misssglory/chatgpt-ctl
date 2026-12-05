@@ -1519,3 +1519,36 @@ supported.
 
 No database migration is required. After installing dependencies, restart the
 watcher and reload its browser panes.
+
+## v0.1.101 — compact question rail
+
+The left docked rail sits directly below the native navigation shortcuts, with the profile controls still at the bottom. The current question retains a small colored center dot surrounded by a larger transparent outline; hovering expands the outline without hiding the dot. The connecting line begins and ends at the centers of the first and last chronological markers (no line for a single question). No new configuration or database migration is needed.
+
+
+## v0.1.102 — question rail navigation and Monaco diagnostics
+
+The active transcript is resolved before selecting its scroll host; inactive/inert
+conversation surfaces are ignored. The question index is calculated from the
+viewport reading anchor, not the top of the entire transcript. Mounted prompt
+IDs take precedence over virtual turn wrapper keys, and mounted order corrects
+stale DB order among the observed prompts. Marker clicks are intercepted in the
+capture phase and carry a stable prompt UUID. Navigation compensates for CSS zoom,
+rechecks alignment after virtualized remounts, can reverse its search at an edge,
+and permits a newer click to supersede an ongoing jump. The last visible question
+is selected at the bottom even when its short answer prevents top alignment.
+
+Monaco registers Bash (`shell`), SQL and Python tokenizers synchronously instead
+of relying on dynamic language chunks. The watcher logs bundle preparation and
+initialization errors. A dashed yellow edit-button outline and tooltip identify
+loading/fallback mode; `data-ctl-renderer` on the block exposes `monaco`, `native`,
+`loading`, or `fallback`. The existing appearance configuration is unchanged.
+After extracting, run `bun install`, then optionally run the credential-free local
+Monaco diagnostic:
+
+```bash
+CHROMIUM_PATH=/etc/profiles/per-user/mg/bin/chromium-regular bun run monaco:check
+```
+
+The diagnostic builds the actual local Monaco dependency, intercepts every browser
+request with a local HTML fixture, and verifies tokenization and editing. Restart
+the watcher and reload the chat after updating. No schema migration is required.

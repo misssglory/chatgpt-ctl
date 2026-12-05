@@ -35,7 +35,7 @@ export function installCodeRunnerButtons(theme = {}) {
       editor=api.create(host,{model,theme:'ctl-black',readOnly,domReadOnly:readOnly,automaticLayout:true,minimap:{enabled:false},scrollBeyondLastLine:false,wordWrap:'off',fontFamily:theme.font_family||'JetBrainsMono Nerd Font, monospace',fontSize:12,lineHeight:19,lineNumbers:'on',glyphMargin:false,folding:false,overviewRulerLanes:0,renderLineHighlight:'none',padding:{top:8,bottom:8},quickSuggestions:false,contextmenu:false,ariaLabel:`${lang} code ${readOnly?'view':'editor'}`});
       editors.set(host,{editor,model});
       return editor;
-    } catch(error) {editor?.dispose();model?.dispose();host.replaceChildren();host.style.height='';console.warn('[chatgpt-ctl] Monaco unavailable',error);return null;}
+    } catch(error) {editor?.dispose();model?.dispose();host.replaceChildren();host.style.height='';host.dataset.monacoError=String(error?.stack||error);console.warn('[chatgpt-ctl] Monaco unavailable: '+host.dataset.monacoError);return null;}
   }
   const composer = () => Array.from(document.querySelectorAll('[contenteditable="true"][data-composer-markdown], .ProseMirror[contenteditable="true"][role="textbox"], #prompt-textarea[contenteditable="true"]')).find(el=>el.getClientRects().length);
   const appendToComposer = (output) => {
@@ -123,6 +123,7 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-code-block-controls] > [data-ctl-copy-edited] {width:auto;aspect-ratio:auto;font-size:12px;padding-inline:8px;}
       [data-code-block-controls] > [data-ctl-copy-edited][hidden], [data-chatgpt-ctl-run-status]:empty {display:none!important;}
       [data-code-block-controls] > [data-chatgpt-ctl-run-status] {padding-inline:4px;align-self:center;}
+      [data-ctl-renderer-warning=true] {outline:1px dashed #e5c34b!important;}
       .ctl-monaco-host {width:100%;min-width:0;background:#000;overflow:hidden;padding:0!important;}
       .ctl-monaco-host[hidden], .chatgpt-ctl-editor textarea[hidden] {display:none!important;}
       .ctl-fallback-toolbar {display:flex;align-items:center;justify-content:space-between;padding:4px 8px;background:#000;border-bottom:1px solid var(--ctl-code-border);}
@@ -431,7 +432,7 @@ export function installCodeRunnerButtons(theme = {}) {
       saveSelection(runId,'both',selected,null);
     });
   };
-  const activeRoots = () => Array.from(document.querySelectorAll('[data-code-block="true"], [data-ctl-fallback-code-root]')).filter(root=>{ const owner=root.closest('[data-chatgpt-conversation-selection-target]'); const id=location.pathname.match(/\/c\/([0-9a-f-]{36})/i)?.[1]; return root.getClientRects().length && (!owner || owner.getAttribute('data-chatgpt-conversation-selection-target')===id); });
+  const activeRoots = () => Array.from(document.querySelectorAll('[data-code-block="true"], [data-ctl-fallback-code-root]')).filter(root=>{ const owner=root.closest('[data-chatgpt-conversation-selection-target]'); const id=location.pathname.match(/\/c\/([0-9a-f-]{36})/i)?.[1]; return root.getClientRects().length && (!owner || owner.getAttribute('data-chatgpt-conversation-selection-target')===id || (owner.getAttribute('data-chatgpt-conversation-selection-target')||'').startsWith('local-chatgpt:')) && !root.closest('[inert], [data-app-shell-active-page="false"]'); });
   const decorate = () => {
     if (!/^https:\/\/chatgpt\.com(?:\/|$)/.test(location.href)) return;
     ensureCss();
@@ -461,7 +462,7 @@ export function installCodeRunnerButtons(theme = {}) {
         header.append(name,controls);root.prepend(header);
       }
       if (!controls) continue;
-      if (controls.querySelector('[data-chatgpt-ctl-run]')) {root.__ctlRefreshMonaco?.();continue;}
+      if (controls.querySelector('[data-chatgpt-ctl-run]')) {root.__ctlRefreshMonaco?.();root.__ctlRendererStatus?.();continue;}
       const edit = document.createElement('button');
       edit.type = 'button';
       edit.dataset.chatgptCtlEdit = lang;
@@ -494,6 +495,8 @@ export function installCodeRunnerButtons(theme = {}) {
       let editorPanel = null;
       let editHost = null;
       let failedMonaco=false;
+      const rendererStatus=()=>{const state=!theme.monaco?'native':editors.has(monacoView)?'monaco':failedMonaco||w.__ctlMonacoFailed?'fallback':'loading';root.dataset.ctlRenderer=state;const reason=monacoView.dataset.monacoError||w.__ctlMonacoError||'Monaco loader not initialized';if(state==='fallback'||state==='loading'){edit.title=`${state==='fallback'?'Monaco failed':'Monaco loading'}: ${reason} · native editor available`;edit.dataset.ctlRendererWarning='true';}else {if(edit.dataset.ctlRendererWarning==='true')edit.title='Edit code before executing';delete edit.dataset.ctlRendererWarning;}};
+      root.__ctlRendererStatus=rendererStatus;
       let viewValue=null;
       const wrapButton=controls.querySelector('button[aria-label*="word wrap" i]');
       const syncWrap=()=>{const enabled=wrapButton?.getAttribute('aria-pressed')==='true';for(const host of [monacoView,editHost])if(host)editors.get(host)?.editor.updateOptions({wordWrap:enabled?'on':'off'});};
@@ -515,6 +518,7 @@ export function installCodeRunnerButtons(theme = {}) {
         const previewText=changed&&!usingMonaco?value:'';if(preview.textContent!==previewText)preview.textContent=previewText;
         originalView?.classList.toggle('chatgpt-ctl-original-hidden', changed || usingMonaco || !!editorPanel);
         edit.title = modified() ? 'Custom executable code saved · click to edit' : 'Edit code before executing';
+        rendererStatus();
       };
       root.__ctlRefreshMonaco=()=>{if(!editorPanel && theme.monaco && w.__ctlMonaco && !failedMonaco && (!editors.has(monacoView)||viewValue!==getEditedCode(root,lang)))refreshEdit();};
       const closeEditor = () => {

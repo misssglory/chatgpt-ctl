@@ -1,4 +1,4 @@
-# chatgpt-history-watcher v0.1.99
+# chatgpt-history-watcher v0.1.102
 #
 # Login flow (same idea as fomo-trending-watcher):
 #   1. bun run login   → launches NORMAL Chromium with --user-data-dir=profile

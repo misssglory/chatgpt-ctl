@@ -4164,8 +4164,13 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   const codeTheme = {...uiTheme.code, font_family:uiTheme.font_family};
   let monacoScript: string | undefined;
   if (uiTheme.code.monaco) {
-    try { monacoScript = await monacoBrowserScript(); await runtime.context.addInitScript({content:monacoScript}); }
-    catch (error) { log.warn(`[monaco] unavailable; using native code view: ${String(error)}`); }
+    try { monacoScript = await monacoBrowserScript(); await runtime.context.addInitScript({content:monacoScript}); log.info(`[monaco] local browser bundle ready (${monacoScript.length} characters)`); }
+    catch (error) {
+      const message = String(error);
+      log.warn(`[monaco] unavailable; using native code view: ${message}. Run bun install in the watcher project directory.`);
+      monacoScript = `window.__ctlMonacoFailed=true;window.__ctlMonacoError=${JSON.stringify(message)};`;
+      await runtime.context.addInitScript({content:monacoScript});
+    }
   }
   await runtime.context.addInitScript(installCodeRunnerButtons, codeTheme);
   await runtime.context.addInitScript(installBrowserHookHeader, uiTheme.hook);
@@ -4210,6 +4215,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   await runtime.context.addInitScript(installListeners, shortcutOptions);
 
   const attachPage = (page: Page) => {
+    page.on("console", message => { if (message.text().includes("[chatgpt-ctl] Monaco")) log.warn(`[monaco] ${message.text()}`); });
     void page.evaluate(installChatNavigation, navigation).catch(() => undefined);
     void page.evaluate(installListeners, shortcutOptions).catch(() => undefined);
     if (monacoScript) void page.evaluate(monacoScript).catch(error=>log.debug(`[monaco] ${String(error)}`));
