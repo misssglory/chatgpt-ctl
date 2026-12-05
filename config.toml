@@ -1,4 +1,4 @@
-# chatgpt-history-watcher v0.1.107
+# chatgpt-history-watcher v0.1.108
 #
 # Login flow (same idea as fomo-trending-watcher):
 #   1. bun run login   → launches NORMAL Chromium with --user-data-dir=profile
@@ -140,3 +140,9 @@ directory = "."
 default_build_command = "wcc build -o"
 # Maximum characters to put directly into the chat; larger output is attached as a complete .log file.
 failure_report_max_chars = 6500
+
+# Selected code-run output attachments (independent of appearance).
+[outputs]
+always_attach_files = true
+prepare_on_selection = true
+open_previews = false

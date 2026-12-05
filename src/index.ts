@@ -82,6 +82,7 @@ interface Config {
   debug?: { network?: boolean };
   appearance?: Parameters<typeof normalizedChatTheme>[0] & { navigation?: Parameters<typeof normalizedNavigation>[0] };
   downloads?: { directory?: string };
+  outputs?: { always_attach_files?: boolean; prepare_on_selection?: boolean; open_previews?: boolean };
   snapshots?: { hotkey?: string; directory?: string };
   hooks?: { default_build_command?: string; failure_report_max_chars?: number };
 }
@@ -229,6 +230,7 @@ async function loadConfig(configPath: string): Promise<Config> {
     );
   }
   normalizedNavigation(cfg.appearance?.navigation, cfg.snapshots?.hotkey);
+  for (const key of ["always_attach_files", "prepare_on_selection", "open_previews"] as const) if (cfg.outputs?.[key] !== undefined && typeof cfg.outputs[key] !== "boolean") throw new Error(`outputs.${key} must be boolean`);
   normalizedChatTheme(cfg.appearance); // Fail fast on invalid colors/font before launching Chromium.
   return cfg;
 }
@@ -4002,51 +4004,69 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   // Browser and ctl sends share one pre-send bridge. The caller supplies only
   // run IDs and checkbox choices; local paths are never accepted from the UI.
   await runtime.context.exposeBinding("__chatgptCtlPrepareCodeOutputs", async (source, request: {
-    pageUrl: string; selection: { runId: string; stdout: boolean; stderr: boolean }[];
+    pageUrl: string; draftOnly?: boolean; selection: { runId: string; stdout: boolean; stderr: boolean }[];
   }) => {
     const page = source.page;
     if (page.isClosed() || source.frame!==page.mainFrame() || new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin || request.pageUrl !== page.url()) throw new Error("Code output destination changed");
     const chatId = normalizeUuid(page.url());
     if (!chatId || !Array.isArray(request.selection) || request.selection.length > 30)
       throw new Error("Invalid code-output selection");
-    const attachments: {name:string;mimeType:string;buffer:Buffer}[] = [];
+    const alwaysFiles = cfg.outputs?.always_attach_files ?? true;
+    const desired = new Map<string,{runId:string;stream:"stdout"|"stderr"}>();
     const inline: string[] = [];
     for (const selection of request.selection) {
       if (!/^[a-zA-Z0-9_-]{1,100}$/.test(selection.runId)) throw new Error("Invalid run ID");
       const run = await loadCodeRun(chatId, selection.runId);
       if (!run || run.chatId !== chatId) throw new Error(`Unknown code output ${selection.runId}`);
-
       for (const stream of ["stdout", "stderr"] as const) {
-        if (selection[stream] !== true) continue;
-        const record = run[stream];
-        if (record.bytes === 0) continue;
-        const header = `${run.language.toUpperCase()} ${stream} (run ${run.finishedAt}, exit ${run.exitCode}, cwd ${run.cwd})`;
-        const data = await readCodeStream(chatId, run.runId, stream);
-        if (record.bytes <= 12_000) {
-          const body = data.toString("utf8").replace(/\x1b\[[0-9;]*m/g, "");
-          inline.push(`${header}:\n${body}`);
-        } else {
-          const name = `${run.runId}-${stream}.txt`;
-          attachments.push({name,mimeType:"text/plain",buffer:data});
-          inline.push(`${header}: attached ${name} (${record.bytes} bytes${record.truncated ? ", truncated" : ""})`);
-        }
+        if (selection[stream] !== true || !run[stream].bytes) continue;
+        const name = `${run.runId}-${stream}.txt`;
+        if (alwaysFiles || run[stream].bytes > 12000) desired.set(name,{runId:run.runId,stream});
+        else if (!request.draftOnly) inline.push(`${run.language.toUpperCase()} ${stream} (run ${run.finishedAt}, exit ${run.exitCode}, cwd ${run.cwd}):\n${(await readCodeStream(chatId,run.runId,stream)).toString("utf8").replace(/\x1b\[[0-9;]*m/g, "")}`);
       }
     }
-    if (page.url()!==request.pageUrl) throw new Error("Code output destination changed");
-    if (attachments.length) {
-      const input = page.locator('input[type="file"][aria-label="Attach files" i], input[type="file"]:not([capture]):not([accept*="image" i]):not([accept*="video" i])').first();
-      if (!await input.count()) throw new Error("ChatGPT file upload input unavailable");
-      await input.setInputFiles(attachments);
-      // Do not submit while ChatGPT is still recognizing newly attached files.
-      // The upload chip must be mounted for every selected output file.
-      const filenames = attachments.map(file => file.name);
-      await page.waitForFunction((names: string[]) => names.every(name =>
-        document.body?.textContent?.includes(name)), filenames, { timeout: 45_000 });
-      await page.waitForTimeout(1000);
+    const assertRoute = () => {if(page.isClosed() || page.url() !== request.pageUrl) throw new Error("Code output destination changed");};
+    const draftNames = async () => page.evaluate(() => {
+      const editor = [...document.querySelectorAll<HTMLElement>('#prompt-textarea,[data-composer-markdown][contenteditable="true"]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
+      const scope = editor?.closest('[data-chatgpt-composer],form');
+      return scope ? [...scope.querySelectorAll('button[aria-label^="Remove "]')].map(e=>(e.getAttribute('aria-label')||'').slice(7)) : [];
+    });
+    assertRoute();
+    const existing = await draftNames();
+    // Only delete files which belong to a real run in this conversation.
+    for (const name of existing) {
+      const match = /^(run_[a-zA-Z0-9_-]+)-(stdout|stderr)\.txt$/.exec(name);
+      if (!match || desired.has(name) || !await loadCodeRun(chatId,match[1]!)) continue;
+      assertRoute();
+      await page.evaluate((label)=>{
+        const editor=[...document.querySelectorAll<HTMLElement>('#prompt-textarea,[data-composer-markdown][contenteditable="true"]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
+        const scope=editor?.closest('[data-chatgpt-composer],form');
+        const button=[...(scope?.querySelectorAll<HTMLButtonElement>('button[aria-label^="Remove "]')||[])].find(e=>e.getAttribute('aria-label')===label);
+        button?.click();
+      },`Remove ${name}`);
     }
-    if (page.url()!==request.pageUrl) throw new Error("Code output destination changed");
-    log.info(`[code-runner] prepared chat=${chatId} streams=${request.selection.length} attachments=${attachments.length} inline_chars=${inline.join("\n").length}`);
-    return { text: inline.join("\n\n"), attachments: attachments.map(file => file.name) };
+    const dir = await mkdtemp(path.join(os.tmpdir(),"ctl-output-"));
+    try {
+      for (const [name,item] of desired) {
+        if (existing.includes(name)) continue;
+        assertRoute();
+        // Pass a filesystem path instead of serializing megabytes through the
+        // browser binding / Playwright protocol as base64.
+        const file=path.join(dir,name);
+        await writeFile(file,await readCodeStream(chatId,item.runId,item.stream),{mode:0o600});
+        assertRoute();
+        const input=page.locator('form[data-chatgpt-composer]:visible input[type="file"][aria-label="Attach files" i], input[type="file"][aria-label="Attach files" i]:not(form input)').last();
+        if(!await input.count()) throw new Error("ChatGPT file upload input unavailable");
+        await input.setInputFiles(file);
+        await page.waitForFunction((filename)=>{
+          const editor=[...document.querySelectorAll<HTMLElement>('#prompt-textarea,[data-composer-markdown][contenteditable="true"]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
+          return [...(editor?.closest('[data-chatgpt-composer],form')?.querySelectorAll('button[aria-label^="Remove "]')||[])].some(e=>e.getAttribute('aria-label')==='Remove '+filename);
+        },name,{timeout:45000});
+        assertRoute();
+      }
+    } finally {await rm(dir,{recursive:true,force:true});}
+    assertRoute();
+    return {text:inline.join("\n\n"),attachments:[...desired.keys()]};
   });
 
   await runtime.context.exposeBinding("__chatgptCtlConsumeCodeOutputs", async (source, request: {pageUrl:string;selection:{runId:string;stdout:boolean;stderr:boolean}[]}) => {
@@ -4190,7 +4210,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   });
   await runtime.context.addInitScript(installChatNavigation, navigation);
   const uiTheme = normalizedChatTheme(cfg.appearance);
-  const codeTheme = {...uiTheme.code, font_family:uiTheme.font_family};
+  const codeTheme = {...uiTheme.code, font_family:uiTheme.font_family, always_attach_files:cfg.outputs?.always_attach_files ?? true, prepare_on_selection:cfg.outputs?.prepare_on_selection ?? true, open_previews:cfg.outputs?.open_previews ?? false};
   let monacoScript: string | undefined;
   if (uiTheme.code.monaco || uiTheme.code.monaco_other) {
     try { monacoScript = await monacoBrowserScript(); await runtime.context.addInitScript({content:monacoScript}); log.info(`[monaco] local browser bundle ready (${monacoScript.length} characters)`); }
@@ -5756,10 +5776,10 @@ async function watch(cfg: Config, configPath: string) {
             // Explicit question navigation can mount previously unseen historical
             // responses. Do not classify them as fresh or retry historical turns.
             // Resume on the terminal viewport, so new completions can be seen.
-            if (await page.evaluate(() => (window as any).__ctlQuestionNavigationHistory === true).catch(() => false)) return;
+            if (await page.evaluate(() => ((window as any).__ctlQuestionNavigationHistory === true || (window as any).__ctlOutputNavigationActive === true)).catch(() => false)) return;
             const chat = await scrapeCurrentChat(page);
             if (!chat) return;
-            if (await page.evaluate(() => (window as any).__ctlQuestionNavigationHistory === true).catch(() => false)) return;
+            if (await page.evaluate(() => ((window as any).__ctlQuestionNavigationHistory === true || (window as any).__ctlOutputNavigationActive === true)).catch(() => false)) return;
             // Recover failed assistant generation before the full-history
             // readiness gate and before marking its response as completed.
             // No hook or next ctl send may proceed while the error is visible.
