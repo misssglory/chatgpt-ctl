@@ -99,6 +99,16 @@ export function installCodeRunnerButtons(theme = {}) {
       .ctl-run-history-nav button[data-included="true"]::after {content:" ✓";color:${theme.selected ?? "#56d48b"};}
       .ctl-run-history [hidden] {display:none!important;}
       .chatgpt-ctl-stream .stream-tab[data-included="true"] {box-shadow:inset 0 -2px ${theme.selected ?? "#56d48b"};}
+      [data-ctl-output-attachment] {position:relative!important;isolation:isolate;background:#000!important;box-sizing:border-box;border:1px solid transparent!important;}
+      [data-ctl-output-stream="stdout"] {border-color:#56d48b!important;}
+      [data-ctl-output-stream="stderr"] {border-color:#ff9b9b!important;}
+      [data-ctl-output-stream="output"] {background:linear-gradient(#000,#000) padding-box,linear-gradient(135deg,#56d48b 0%,#56d48b 45%,#ff9b9b 55%,#ff9b9b 100%) border-box!important;}
+      .ctl-attachment-native-hidden {visibility:hidden!important;}
+      .ctl-attachment-meta {position:absolute;inset:1px;display:flex;flex-direction:column;gap:4px;padding:8px 7px 5px;overflow:hidden;border-radius:inherit;background:#000;pointer-events:none;z-index:1;font:11px/1.3 monospace;color:#ddd;box-sizing:border-box;}
+      .ctl-attachment-time {flex:none;white-space:nowrap;font-size:10px;padding-right:10px;}
+      .ctl-attachment-command {flex:1;min-height:0;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere;}
+      [data-ctl-output-attachment] > button[aria-label]:not([aria-label^="Remove "]) {z-index:2;background:transparent!important;}
+      .ctl-attachment-remove {z-index:5!important;pointer-events:auto!important;opacity:1!important;}
       @keyframes chatgpt-ctl-run-spin { to { transform: rotate(360deg); } }
       @keyframes chatgpt-ctl-share-selected { 0% { transform:scale(.88); } 70% { transform:scale(1.09); } 100% { transform:scale(1); } }
       [data-chatgpt-ctl-run] { display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;padding:2px 5px;border:1px solid currentColor;border-radius:6px;cursor:pointer;font:inherit;line-height:1; }
@@ -196,6 +206,7 @@ export function installCodeRunnerButtons(theme = {}) {
   }
   function renderRestoreProgress() {
     const el=composer();
+    if(draftExpected.length && !draftError){const ready=new Set(readyDraftFiles());const done=draftExpected.filter(n=>ready.has(n)).length;if(draftBusy||done<draftExpected.length){restoreStatus={label:'Loading files',done,total:draftExpected.length,error:false};}else{if(restoreStatus.label==='Loading files')restoreStatus={label:'',done:0,total:0,error:false};draftExpected=[];}}
     const form=el?.closest('[data-chatgpt-composer], form');
     const picker=form?.querySelector('button[aria-label="Select ChatGPT model"], button[data-testid="model-switcher-dropdown-button"], button[aria-label*="thinking effort" i], button[aria-label*="reasoning effort" i]');
     let badge=document.getElementById('ctl-output-progress');
@@ -264,12 +275,14 @@ export function installCodeRunnerButtons(theme = {}) {
   const lines = (value) => value ? value.split(/\r\n|\n|\r/).length : 0;
   const counters = (value) => `${lines(value)} L ${words(value)} W`;
   let flushing = null, draftTimer, draftSignature='', draftBusy=false, draftError='', sending=false;
-  let draftRevision=0, preparedSelection=null;
-  const filePattern=/^(run_[a-zA-Z0-9_-]+)-(stdout|stderr)\.txt$/;
+  let draftRevision=0, preparedSelection=null, draftExpected=[];
+  const filePattern=/^(run_[a-zA-Z0-9_-]+)-(stdout|stderr|output)(?:\(\d+(?:-\d+)?\))?\.txt$/;
+  const canonicalFile=n=>n.replace(/\(\d+(?:-\d+)?\)(?=\.txt$)/, "");
   const draftScope=()=>composer()?.closest('[data-chatgpt-composer],form');
   const draftFiles=()=>[...(draftScope()?.querySelectorAll('button[aria-label^="Remove "]')||[])].map(e=>e.getAttribute('aria-label').slice(7));
   const selectedRows=rows=>rows.map(r=>({runId:r.runId,stdout:!!r.includeStdout,stderr:!!r.includeStderr})).filter(r=>r.stdout||r.stderr);
-  const expectedFiles=rows=>rows.flatMap(r=>['stdout','stderr'].filter(k=>r[k==='stdout'?'includeStdout':'includeStderr']&&r[k]?.bytes>0&&(theme.always_attach_files!==false||r[k].bytes>12000)).map(k=>`${r.runId}-${k}.txt`));
+  const expectedFiles=rows=>rows.flatMap(r=>{const streams=['stdout','stderr'].filter(k=>r[k==='stdout'?'includeStdout':'includeStderr']&&r[k]?.bytes>0);return streams.length&&(theme.always_attach_files!==false||streams.reduce((n,k)=>n+r[k].bytes,0)>12000)?[`${r.runId}-${streams.length===2?'output':streams[0]}.txt`]:[];});
+  const readyDraftFiles=()=>[...(draftScope()?.querySelectorAll('button[aria-label^="Remove "]')||[])].filter(b=>!b.parentElement?.querySelector('[role="progressbar"]')).map(b=>canonicalFile(b.getAttribute('aria-label').slice(7)));
   const scheduleDraft=()=>{draftRevision++;clearTimeout(draftTimer);if(theme.prepare_on_selection===false||sending)return;draftTimer=setTimeout(()=>void reconcileDraft(),180);};
   const reconcileDraft=async(force=false)=>{
     if(!/\/c\/[0-9a-f-]{36}/i.test(location.pathname)||typeof w.__chatgptCtlPrepareCodeOutputs!=='function')return;
@@ -282,17 +295,19 @@ export function installCodeRunnerButtons(theme = {}) {
       const rows=await w.__chatgptCtlListCodeOutputs();
       if(url!==location.href)throw new Error('Conversation changed');
       const selection=selectedRows(rows), expected=expectedFiles(rows), existing=draftFiles();
-      const owned=new Set(rows.flatMap(r=>['stdout','stderr'].map(k=>`${r.runId}-${k}.txt`)));
-      const signature=JSON.stringify([url,selection,existing.filter(n=>owned.has(n)).sort()]);
+      const owned=new Set(rows.flatMap(r=>['stdout','stderr','output'].map(k=>`${r.runId}-${k}.txt`)));
+      const existingKeys=existing.map(canonicalFile);
+      metadataCache=rows;metadataUrl=url;
+      const signature=JSON.stringify([url,selection,existingKeys.filter(n=>owned.has(n)).sort()]);
       if(!force&&signature===draftSignature){draftError='';return;}
-      if(!force&&expected.every(n=>existing.includes(n))&&existing.filter(n=>owned.has(n)).every(n=>expected.includes(n))){draftSignature=signature;draftError='';return;}
-      if(!selection.length&&!existing.some(n=>owned.has(n))){draftError='';if(force)preparedSelection=null;return;}
-      showRestoreProgress('Preparing output files');
+      if(!force&&expected.every(n=>existingKeys.includes(n))&&existingKeys.filter(n=>owned.has(n)).length===expected.length&&existingKeys.filter(n=>owned.has(n)).every(n=>expected.includes(n))){draftSignature=signature;draftError='';return;}
+      if(!selection.length&&!existingKeys.some(n=>owned.has(n))){draftError='';if(force)preparedSelection=null;return;}
+      draftExpected=expected;showRestoreProgress('Loading files',0,expected.length);
       const result=await w.__chatgptCtlPrepareCodeOutputs({pageUrl:url,selection,draftOnly:!force});
       if(url!==location.href)throw new Error('Conversation changed');
       if(force&&result?.text&&preparedSelection?.pageUrl!==url)appendToComposer(result.text);
       if(force)preparedSelection={pageUrl:url,selection,revision};
-      draftSignature=JSON.stringify([url,selection,draftFiles().filter(n=>owned.has(n)).sort()]);draftError='';
+      draftSignature=JSON.stringify([url,selection,draftFiles().map(canonicalFile).filter(n=>owned.has(n)).sort()]);draftError='';
     })();
     try{await flushing;}catch(error){draftError=String(error);showRestoreProgress('Output attachment failed',0,0,true);console.error('[ctl outputs]',error);if(force)throw error;}finally{draftBusy=false;flushing=null;if(!draftError)showRestoreProgress('');if(revision!==draftRevision&&!sending)scheduleDraft();}
   };
@@ -325,7 +340,7 @@ export function installCodeRunnerButtons(theme = {}) {
     try{let direction=-1,stagnant=0,reversed=false;
       for(let i=0;i<240&&token===jumpRevision&&url===location.href;i++){
         const root=activeRoots().find(r=>{const lang=language(r);return lang&&(run.blockKey?blockKey(r,lang)===run.blockKey:lang===run.language&&(originalCodeOf(r)?.textContent||'').trim()===run.code?.trim());});
-        if(root){root.scrollIntoView({block:'center',behavior:'instant'});await restorePending();const view=runViews.get(run.runId);view?.historyTab.click();view?.[stream]?.tab.click();root.animate?.([{outline:'2px solid currentColor'},{outline:'2px solid transparent'}],{duration:900});return;}
+        if(root){root.scrollIntoView({block:'center',behavior:'instant'});await restorePending();const view=runViews.get(run.runId);view?.historyTab.click();view?.[stream==='output'?'stdout':stream]?.tab.click();root.animate?.([{outline:'2px solid currentColor'},{outline:'2px solid transparent'}],{duration:900});return;}
         const candidates=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host],main [data-rail-chat-transcript],main [data-thread-user-message-navigation-content]')].filter(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
         let scroller=candidates.find(e=>e.scrollHeight>e.clientHeight+5&&/auto|scroll/.test(getComputedStyle(e).overflowY));
         if(!scroller){let e=candidates[0];while(e){if(e.scrollHeight>e.clientHeight+5&&/auto|scroll/.test(getComputedStyle(e).overflowY)){scroller=e;break;}e=e.parentElement;}}
@@ -334,17 +349,30 @@ export function installCodeRunnerButtons(theme = {}) {
       showRestoreProgress('Source code block not found',0,0,true);
     }finally{if(token===jumpRevision)w.__ctlOutputNavigationSearching=false;}
   }
-  const attachmentInfo=button=>{const label=button.getAttribute('aria-label')||'';const m=filePattern.exec(label.replace(/^Remove /,''));if(!m||metadataUrl!==location.href)return null;const run=metadataCache?.find(r=>r.runId===m[1]);return run?{run,stream:m[2],remove:label.startsWith('Remove ')}:null;};
+  const attachmentInfo=button=>{const label=button.getAttribute('aria-label')||'';const m=filePattern.exec(label.replace(/^(Remove |Uploading |Open preview of )/,''));if(!m||metadataUrl!==location.href)return null;const run=metadataCache?.find(r=>r.runId===m[1]);return run?{run,stream:m[2],remove:label.startsWith('Remove ')}:null;};
   function decorateAttachments(){
-    for(const button of document.querySelectorAll('button[aria-label$="-stdout.txt"],button[aria-label$="-stderr.txt"]')){
-      const info=attachmentInfo(button);if(!info||info.remove)continue;
-      const card=button.parentElement||button;
-      if(!card||card.querySelector('.ctl-attachment-meta'))continue;
-      const meta=document.createElement('span');meta.className='ctl-attachment-meta';meta.dataset.chatgptCtlLocalUi='';meta.style.cssText='position:absolute;left:8px;top:8px;pointer-events:none;z-index:1;font:11px monospace;color:#ddd;white-space:pre-line;background:#000b;padding:3px;border-radius:4px';
-      const {run,stream}=info;meta.textContent=`${stream==='stdout'?'O':'E'}\n${formatClock(new Date(run.finishedAt))} · exit [${run.exitCode??'?'}]`;meta.style.color=stream==='stdout'?'#56d48b':'#ff9b9b';card.append(meta);
+    const seen=new Set();
+    for(const button of document.querySelectorAll('button[aria-label*="run_"][aria-label$=".txt"]')){
+      const info=attachmentInfo(button);if(!info)continue;
+      const card=button.closest('.group\\/composer-attachment')||button.parentElement;
+      const surface=card?.querySelector('span.composer-attachment-surface')||card;
+      if(!surface||seen.has(surface))continue;seen.add(surface);
+      surface.dataset.ctlOutputAttachment='true';
+      const {run,stream}=info;
+      surface.dataset.ctlOutputStream=stream;
+      const native=surface!==card;
+      if(native){for(const child of surface.children){if(!child.matches('button,.ctl-attachment-meta')&&!child.querySelector('[role="progressbar"]'))child.classList.add('ctl-attachment-native-hidden');else child.classList.remove('ctl-attachment-native-hidden');}}
+      let meta=surface.querySelector(':scope > .ctl-attachment-meta');
+      if(!meta){meta=document.createElement('span');meta.className='ctl-attachment-meta';meta.dataset.chatgptCtlLocalUi='';surface.append(meta);}
+      const command=String(run.commandPreview||run.code||'Command unavailable');
+      const stamp=formatClock(new Date(run.finishedAt));const exit=run.exitCode;
+      const key=JSON.stringify([stream,stamp,exit,command]);
+      if(meta.dataset.key!==key){meta.dataset.key=key;meta.replaceChildren();const line=document.createElement('span');line.className='ctl-attachment-time';line.append(document.createTextNode(stamp+' · '));const status=document.createElement('span');status.textContent=`[${exit??'?'}]`;status.style.color=exit==null?'#aaa':exit===0?'#56d48b':'#ff9b9b';line.append(status);const preview=document.createElement('span');preview.className='ctl-attachment-command';preview.textContent=command;meta.append(line,preview);}
+      meta.style.visibility=surface.querySelector('[role="progressbar"]')?'hidden':'visible';
+      for(const remove of card.querySelectorAll('button[aria-label^="Remove "]'))remove.classList.add('ctl-attachment-remove');
     }
   }
-  window.addEventListener('click',event=>{const button=event.target?.closest?.('button[aria-label]');if(!button)return;const info=attachmentInfo(button);if(!info)return;if(info.remove){if(!draftBusy&&!sending&&draftScope()?.contains(button)){saveSelection(info.run.runId,info.stream,false,null);scheduleDraft();}return;}
+  window.addEventListener('click',event=>{const button=event.target?.closest?.('button[aria-label]');if(!button)return;const info=attachmentInfo(button);if(!info)return;if(info.remove){if(!draftBusy&&!sending&&draftScope()?.contains(button)){saveSelection(info.run.runId,info.stream==='output'?'both':info.stream,false,null);scheduleDraft();}return;}
     if(theme.open_previews!==false&&(event.altKey||event.ctrlKey))return;event.preventDefault();event.stopImmediatePropagation();void jumpOutput(info.run,info.stream);
   },true);
   window.addEventListener('keydown',event=>{if(theme.open_previews!==false||event.key!=='Enter'||!event.altKey)return;const button=event.target?.closest?.('button[aria-label]');if(button&&attachmentInfo(button)){event.preventDefault();event.stopImmediatePropagation();}},true);
@@ -888,7 +916,7 @@ export function installCodeRunnerButtons(theme = {}) {
   const schedule = () => {
     if (scheduled) return;
     scheduled = true;
-    setTimeout(() => { scheduled = false; if(lastUrl!==location.href){lastUrl=location.href;lastRestore=0;metadataAt=0;pendingPreviews.clear();draftSignature='';preparedSelection=null;draftError='';jumpRevision++;w.__ctlOutputNavigationActive=false;w.__ctlOutputNavigationSearching=false;showRestoreProgress('');} decorate();decorateAttachments();renderRestoreProgress();if(w.__ctlOutputNavigationActive&&!w.__ctlOutputNavigationSearching){const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'))||document.scrollingElement;if(thread&&thread.scrollHeight-thread.clientHeight-thread.scrollTop<250)w.__ctlOutputNavigationActive=false;} if(Date.now()-lastRestore>1000){lastRestore=Date.now();void restorePending();} },80);
+    setTimeout(() => { scheduled = false; if(lastUrl!==location.href){lastUrl=location.href;lastRestore=0;metadataAt=0;pendingPreviews.clear();draftSignature='';preparedSelection=null;draftExpected=[];draftError='';jumpRevision++;w.__ctlOutputNavigationActive=false;w.__ctlOutputNavigationSearching=false;showRestoreProgress('');} decorate();decorateAttachments();renderRestoreProgress();if(w.__ctlOutputNavigationActive&&!w.__ctlOutputNavigationSearching){const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'))||document.scrollingElement;if(thread&&thread.scrollHeight-thread.clientHeight-thread.scrollTop<250)w.__ctlOutputNavigationActive=false;} if(Date.now()-lastRestore>1000){lastRestore=Date.now();void restorePending();} },80);
   };
   const observer = new MutationObserver(records=>{if(records.some(r=>!r.target.closest?.('[data-chatgpt-ctl-local-ui]')&&!(r.addedNodes.length&&Array.from(r.addedNodes).every(n=>n instanceof Element&&n.matches('[data-chatgpt-ctl-local-ui]')))))schedule();});
   const init = () => {

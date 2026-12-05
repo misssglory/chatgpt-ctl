@@ -3984,9 +3984,9 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   await runtime.context.exposeBinding("__chatgptCtlListCodeOutputs", async (source) => {
     const chatId = normalizeUuid(source.page.url());
     if (!chatId || source.page.isClosed() || source.frame!==source.page.mainFrame() || new URL(source.page.url()).origin!==new URL(cfg.chatgpt.url).origin) return [];
-    const rows = await sql`SELECT CASE WHEN block_key IS NULL THEN metadata ELSE metadata - 'code' END AS metadata FROM chat_code_runs WHERE chat_id=${chatId}::uuid ORDER BY finished_at,run_id`;
+    const rows = await sql`SELECT CASE WHEN block_key IS NULL THEN metadata ELSE (metadata - 'code') || jsonb_build_object('commandPreview', left(metadata->>'code', 1024)) END AS metadata FROM chat_code_runs WHERE chat_id=${chatId}::uuid ORDER BY finished_at,run_id`;
     return rows.map(row => row.metadata as SavedCodeRun)
-      .map(record => ({ runId: record.runId, blockKey: record.blockKey ?? null, code: record.blockKey ? "" : record.code, language: record.language,
+      .map(record => ({ runId: record.runId, blockKey: record.blockKey ?? null, code: record.blockKey ? "" : record.code, commandPreview: (record as SavedCodeRun & {commandPreview?: string}).commandPreview ?? record.code?.slice(0,1024), language: record.language,
         exitCode: record.exitCode, finishedAt: record.finishedAt, startedAt: record.startedAt,
         includeStdout: record.includeStdout, includeStderr: record.includeStderr,
         stdout: { bytes: record.stdout.bytes, truncated: record.stdout.truncated },
@@ -4020,17 +4020,20 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if (!chatId || !Array.isArray(request.selection) || request.selection.length > 30)
       throw new Error("Invalid code-output selection");
     const alwaysFiles = cfg.outputs?.always_attach_files ?? true;
-    const desired = new Map<string,{runId:string;stream:"stdout"|"stderr"}>();
+    const desired = new Map<string,{run:SavedCodeRun;streams:("stdout"|"stderr")[]}>();
     const inline: string[] = [];
-    for (const selection of request.selection) {
+    const runs = await Promise.all(request.selection.map(async selection => {
       if (!/^[a-zA-Z0-9_-]{1,100}$/.test(selection.runId)) throw new Error("Invalid run ID");
       const run = await loadCodeRun(chatId, selection.runId);
       if (!run || run.chatId !== chatId) throw new Error(`Unknown code output ${selection.runId}`);
-      for (const stream of ["stdout", "stderr"] as const) {
-        if (selection[stream] !== true || !run[stream].bytes) continue;
-        const name = `${run.runId}-${stream}.txt`;
-        if (alwaysFiles || run[stream].bytes > 12000) desired.set(name,{runId:run.runId,stream});
-        else if (!request.draftOnly) inline.push(`${run.language.toUpperCase()} ${stream} (run ${run.finishedAt}, exit ${run.exitCode}, cwd ${run.cwd}):\n${(await readCodeStream(chatId,run.runId,stream)).toString("utf8").replace(/\x1b\[[0-9;]*m/g, "")}`);
+      return {run,streams:(["stdout","stderr"] as const).filter(stream=>selection[stream]===true && run[stream].bytes>0)};
+    }));
+    for (const {run,streams} of runs) {
+      if (!streams.length) continue;
+      if (alwaysFiles || streams.reduce((n,k)=>n+run[k].bytes,0)>12000) {
+        desired.set(`${run.runId}-${streams.length===2?"output":streams[0]}.txt`,{run,streams});
+      } else if (!request.draftOnly) for(const stream of streams) {
+        inline.push(`${run.language.toUpperCase()} ${stream} (run ${run.finishedAt}, exit ${run.exitCode}, cwd ${run.cwd}):\n${run.code}\n${(await readCodeStream(chatId,run.runId,stream)).toString("utf8").replace(/\x1b\[[0-9;]*m/g, "")}`);
       }
     }
     const assertRoute = () => {if(page.isClosed() || page.url() !== request.pageUrl) throw new Error("Code output destination changed");};
@@ -4040,11 +4043,16 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       return scope ? [...scope.querySelectorAll('button[aria-label^="Remove "]')].map(e=>(e.getAttribute('aria-label')||'').slice(7)) : [];
     });
     assertRoute();
+    const canonical = (name:string) => name.replace(/\(\d+(?:-\d+)?\)(?=\.txt$)/, "");
     const existing = await draftNames();
-    // Only delete files which belong to a real run in this conversation.
+    const retained = new Set<string>();
+    const ownedRuns = new Map(runs.map(({run})=>[run.runId,run]));
+    // Remove stale stream variants and duplicate native filenames, not user files.
     for (const name of existing) {
-      const match = /^(run_[a-zA-Z0-9_-]+)-(stdout|stderr)\.txt$/.exec(name);
-      if (!match || desired.has(name) || !await loadCodeRun(chatId,match[1]!)) continue;
+      const key=canonical(name);
+      const match = /^(run_[a-zA-Z0-9_-]+)-(stdout|stderr|output)\.txt$/.exec(key);
+      if (!match || (!ownedRuns.has(match[1]!) && !await loadCodeRun(chatId,match[1]!))) continue;
+      if(desired.has(key)&&!retained.has(key)){retained.add(key);continue;}
       assertRoute();
       await page.evaluate((label)=>{
         const editor=[...document.querySelectorAll<HTMLElement>('#prompt-textarea,[data-composer-markdown][contenteditable="true"]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
@@ -4053,27 +4061,37 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         button?.click();
       },`Remove ${name}`);
     }
-    const missing = [...desired].filter(([name]) => !existing.includes(name));
+    const missing = [...desired].filter(([name]) => !retained.has(name));
     if (missing.length) {
       const dir = await mkdtemp(path.join(os.tmpdir(),"ctl-output-"));
       if (page.isClosed()) { await rm(dir,{recursive:true,force:true}); throw new Error("Code output destination closed"); }
       outputSpoolDirs.add(dir);
-      for (const [name,item] of missing) {
-        assertRoute();
-        // Pass a filesystem path instead of serializing megabytes through the
-        // browser binding / Playwright protocol as base64.
-        const file=path.join(dir,name);
-        await writeFile(file,await readCodeStream(chatId,item.runId,item.stream),{mode:0o600});
-        assertRoute();
-        const input=page.locator('form[data-chatgpt-composer]:visible input[type="file"][aria-label="Attach files" i], input[type="file"][aria-label="Attach files" i]:not(form input)').last();
-        if(!await input.count()) throw new Error("ChatGPT file upload input unavailable");
-        await input.setInputFiles(file);
-        await page.waitForFunction((filename)=>{
-          const editor=[...document.querySelectorAll<HTMLElement>('#prompt-textarea,[data-composer-markdown][contenteditable="true"]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
-          return [...(editor?.closest('[data-chatgpt-composer],form')?.querySelectorAll('button[aria-label^="Remove "]')||[])].some(e=>e.getAttribute('aria-label')==='Remove '+filename);
-        },name,{timeout:45000});
-        assertRoute();
+      // Prepare in bounded parallel batches, then submit all paths in one input change.
+      const files:string[]=[];
+      for(let i=0;i<missing.length;i+=4) {
+        files.push(...await Promise.all(missing.slice(i,i+4).map(async ([name,{run,streams}])=>{
+          assertRoute();
+          const file=path.join(dir,name);
+          const chunks:Buffer[]=[Buffer.from(`${run.language.toUpperCase()} ${streams.join(" + ")} (run ${run.finishedAt}, exit ${run.exitCode}, cwd ${run.cwd}):\nCommand:\n${run.code}\n`)];
+          for(const stream of streams){
+            chunks.push(Buffer.from(`\n--- ${stream} ---\n`),await readCodeStream(chatId,run.runId,stream));
+            if(run[stream].truncated)chunks.push(Buffer.from("\n[output truncated by capture limit]\n"));
+          }
+          chunks.push(Buffer.from(`\nexit [${run.exitCode}]\n`));
+          await writeFile(file,Buffer.concat(chunks),{mode:0o600});
+          return file;
+        })));
       }
+      assertRoute();
+      const input=page.locator('form[data-chatgpt-composer]:visible input[type="file"][aria-label="Attach files" i], input[type="file"][aria-label="Attach files" i]:not(form input)').last();
+      if(!await input.count()) throw new Error("ChatGPT file upload input unavailable");
+      await input.setInputFiles(files);
+      await page.waitForFunction((names)=>{
+        const editor=[...document.querySelectorAll<HTMLElement>('#prompt-textarea,[data-composer-markdown][contenteditable="true"]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
+        const scope=editor?.closest('[data-chatgpt-composer],form');
+        const labels=[...(scope?.querySelectorAll('button[aria-label^="Remove "]')||[])].map(e=>(e.getAttribute('aria-label')||'').slice(7).replace(/\(\d+(?:-\d+)?\)(?=\.txt$)/,""));
+        return names.every(name=>labels.includes(name));
+      },missing.map(([name])=>name),{timeout:45000});
     }
     assertRoute();
     return {text:inline.join("\n\n"),attachments:[...desired.keys()]};

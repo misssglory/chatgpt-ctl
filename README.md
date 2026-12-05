@@ -1594,3 +1594,10 @@ the watcher and reload the chat after updating. No schema migration is required.
 ### v0.1.109 — attachment lifetime and stream colors
 
 Retain private upload backing files until the browser context closes, rather than deleting them when a pending attachment card first appears. Abrupt termination may leave temporary directories in the system temp directory. Restore independent stdout/stderr and history tab colors and borders; the language color remains on the shared outer frame and code toolbar.
+
+### v0.1.110
+Combined per-run output reports with command and exit code, bounded concurrent preparation, batched native upload, filename normalization and attachment metadata/progress. Live upload not verified.
+
+### v0.1.111
+
+Output attachment cards now use green (stdout), red (stderr), or split green/red (combined) borders, with a black command preview instead of filename and O/E marks. Exit codes are independently colored. Native remove controls sit above the card overlay and remain clickable. Command previews are limited to 1024 characters for indexed runs; the attached report retains the complete source. Native upload progress remains visible.
