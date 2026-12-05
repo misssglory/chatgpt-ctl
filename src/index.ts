@@ -3920,7 +3920,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   type SavedCodeRun = {
     runId: string; chatId: string; blockKey?: string; language: "bash" | "sql" | "python"; cwd: string;
     code: string; exitCode: number; stdout: CodeStreamRecord; stderr: CodeStreamRecord;
-    includeStdout: boolean; includeStderr: boolean; finishedAt: string;
+    includeStdout: boolean; includeStderr: boolean; finishedAt: string; startedAt?: string;
     state: "pending" | "prepared";
   };
   const saveCodeRun = async (record: SavedCodeRun) => {
@@ -3977,7 +3977,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const rows = await sql`SELECT CASE WHEN block_key IS NULL THEN metadata ELSE metadata - 'code' END AS metadata FROM chat_code_runs WHERE chat_id=${chatId}::uuid ORDER BY finished_at,run_id`;
     return rows.map(row => row.metadata as SavedCodeRun)
       .map(record => ({ runId: record.runId, blockKey: record.blockKey ?? null, code: record.blockKey ? "" : record.code, language: record.language,
-        exitCode: record.exitCode, finishedAt: record.finishedAt,
+        exitCode: record.exitCode, finishedAt: record.finishedAt, startedAt: record.startedAt,
         includeStdout: record.includeStdout, includeStderr: record.includeStderr,
         stdout: { bytes: record.stdout.bytes, truncated: record.stdout.truncated },
         stderr: { bytes: record.stderr.bytes, truncated: record.stderr.truncated } }));

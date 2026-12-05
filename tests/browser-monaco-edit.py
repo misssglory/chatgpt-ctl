@@ -15,12 +15,17 @@ with sync_playwright() as p:
     assert generic.locator('[data-chatgpt-ctl-run]').count()==0
     assert generic.evaluate('(e)=>getComputedStyle(e).borderColor')=='rgb(102, 102, 102)'
     assert not bash.locator('.native-content').is_visible();assert not bash.locator('.empty').is_visible()
-    bash.locator('textarea').fill('echo edited');assert bash.locator('[data-ctl-copy-edited]').is_visible()
+    bash.locator('textarea').fill('echo edited');assert bash.locator('[data-ctl-copy-edited]').count()==0
+    page.evaluate('''()=>{window.copied=[];Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>copied.push(text)},configurable:true})}''')
+    bash.get_by_role('button',name='Copy code',exact=True).click();assert page.evaluate('copied.at(-1)')=='echo edited' 
     bash.locator('[data-chatgpt-ctl-run]').click();page.wait_for_function('runs.length===1');assert page.evaluate('runs[0].code')=='echo edited'
     assert bash.locator('code').text_content()=='echo original'
     page.wait_for_function('!document.querySelector("[data-chatgpt-ctl-run]").disabled')
+    assert bash.locator('.ctl-run-history').count()==1
+    assert 'exit [0]' in bash.locator('.ctl-run-history-nav button').inner_text()
+    assert bash.locator('.ctl-run-history').evaluate('(e)=>getComputedStyle(e).borderBottomWidth')=='0px'
     assert page.locator('.chatgpt-ctl-stream').evaluate('(e)=>getComputedStyle(e).borderBottomWidth')=='0px'
-    bash.locator('[data-chatgpt-ctl-edit]').click();assert bash.locator('textarea').input_value()=='echo original';assert not bash.locator('[data-ctl-copy-edited]').is_visible()
+    bash.locator('[data-chatgpt-ctl-edit]').click();assert bash.locator('textarea').input_value()=='echo original';assert bash.locator('[data-ctl-copy-edited]').count()==0;bash.get_by_role('button',name='Copy code',exact=True).click();assert page.evaluate('copied.at(-1)')=='echo original'
     python.locator('textarea').fill('print(42)');python.locator('[data-chatgpt-ctl-run]').click();page.wait_for_function('runs.length===2');assert page.evaluate('runs[1].code')=='print(42)'
     generic.locator('textarea').fill('{"a":2}');generic.locator('[data-chatgpt-ctl-edit]').click();assert generic.locator('textarea').input_value()=='{"a":1}'
     page2=browser.new_page();page2.set_content(html);page2.evaluate('(()=>{const location={href:"https://chatgpt.com/c/6b0ec74e-de40-83eb-8de6-086941872515",pathname:"/c/6b0ec74e-de40-83eb-8de6-086941872515"};'+src+'\ninstallCodeRunnerButtons({monaco:false,monaco_other:false});})()');assert page2.locator('[data-language=json]').get_attribute('data-ctl-renderer') is None;assert page2.locator('[data-language=bash]').get_attribute('data-ctl-renderer')=='native'

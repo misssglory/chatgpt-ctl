@@ -150,7 +150,13 @@ export function installBrowserHookHeader(theme = {}) {
       parts.push(`${progress.stage || 'hook'} ${duration(now-Date.parse(progress.stage_started_at))}`);
     } else if (progress?.status) {
       const end=Date.parse(progress.completed_at || '') || now;
-      parts.push(`${progress.status.toUpperCase()} ${duration(end-Date.parse(progress.started_at))} at ${clock(progress.completed_at)}`);
+      const elapsed=duration(end-Date.parse(progress.started_at));
+      if(progress.status==='completed') parts.push(`${elapsed} · exit [0] at ${clock(progress.completed_at)}`);
+      else {
+        const lastExit=(snapshot?.events||[]).filter(e=>e.run_started_at===progress.started_at && e.stage===progress.stage && e.label==='command exit').at(-1);
+        const observed=lastExit?.detail.match(/^exit \[(-?\d+)\]$/)?.[1];
+        parts.push(`${progress.status.toUpperCase()} ${elapsed}${progress.status==='failed' && observed && Number(observed)!==0 ? ` · last exit [${observed}]` : ''} at ${clock(progress.completed_at)}`);
+      }
     } else if (snapshot?.events?.length) parts.push(snapshot.events[snapshot.events.length-1].label);
     else parts.push(snapshot ? (snapshot.configured ? 'Hook: idle' : 'Hook: not configured') : 'Hook: checking…');
     updateTabTitle(parts); updateTabIcon(activeChat(),progress?.status);

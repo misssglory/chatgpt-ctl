@@ -1,3 +1,10 @@
+## v0.1.107 — Unified code/output frame and live Copy
+
+- Execution history is inside the language-colored code frame, with black output surfaces and no second outer border. Toolbar icons/buttons and output controls use the language accent; selected outputs retain explicit indicators and ANSI output colors remain intact.
+- The native Copy control reads the live Monaco model or local fallback editor, replacing the separate Copy edited button. Restore original and explicit Run retain their behavior.
+- History tabs display completion timestamp, duration and exit code. Older records lacking a start timestamp show an unknown duration. Running tabs update elapsed time. The Chromium hook title uses duration and a successful pipeline exit indicator instead of COMPLETED; failed/aborted runs remain explicit.
+- Existing custom output background settings remain supported; set `[appearance.code.output] background = "#000000"` if retaining an older config. No schema or dependency changes.
+
 ## v0.1.106 — Live editable Monaco and generic code blocks
 
 - Monaco is editable immediately. Run snapshots the live Monaco model at click time, with no Edit/Save transition. Changes are saved locally as the model changes; Restore original clears the local copy. Native fallback keeps Edit/Save/Reset/Cancel. Copy edited uses current model text. The original assistant code remains intact. Backend request failures also appear in stderr. Execution remains an explicit Run action and only Bash, SQL and Python are executable.
