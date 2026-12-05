@@ -26,10 +26,13 @@ export function normalizedChatTheme(raw = {}) {
   theme.composer_border_width = composer.border_width ?? theme.question_border_width;
   theme.code = { background: code.background ?? '#000000', bash_border: code.bash?.border ?? '#56d48b', sql_border: code.sql?.border ?? '#b78cff', python_border: code.python?.border ?? '#e5c34b', border_width: code.border_width ?? 1, output_background: code.output?.background ?? '#0c0c0c', selected: code.output?.selected ?? '#56d48b', active: code.output?.active ?? '#84bfff', stderr: code.output?.stderr ?? '#ff9b9b' };
   theme.code.monaco = code.monaco ?? true;
+  theme.code.monaco_other = code.other?.monaco ?? true;
+  theme.code.other_border = code.other?.border ?? '#666666';
+  if(typeof theme.code.monaco_other !== 'boolean')throw new Error('appearance.code.other.monaco must be boolean');
   if (typeof theme.code.monaco !== 'boolean') throw new Error('appearance.code.monaco must be boolean');
   theme.hook = { background: hook.header?.background ?? '#000000', log_background: log.background ?? '#000000', opacity: log.opacity ?? 0.78, blur: log.blur ?? 18, border_width: log.border_width ?? 1, idle: hook.status?.idle ?? '#73b5e0', running: hook.status?.running ?? '#c49c47', completed: hook.status?.completed ?? '#56d48b', failed: hook.status?.failed ?? '#b7545e', aborted: hook.status?.aborted ?? '#b78cff' };
   const checkColor = (name, value) => { if (typeof value !== 'string' || !HEX.test(value)) throw new Error(`appearance.${name} must be a #RRGGBB color`); };
-  for (const [k,v] of Object.entries(theme.code)) if (!['border_width','monaco'].includes(k)) checkColor(`code.${k}`,v);
+  for (const [k,v] of Object.entries(theme.code)) if (!['border_width','monaco','monaco_other'].includes(k)) checkColor(`code.${k}`,v);
   for (const [k,v] of Object.entries(theme.hook)) if (!['opacity','blur','border_width'].includes(k)) checkColor(`hook.${k}`,v);
   for (const k of ['composer_background','composer_border']) checkColor(k,theme[k]);
   for (const [name,value,max] of [['composer.border_width',theme.composer_border_width,8],['code.border_width',theme.code.border_width,8],['hook.log.border_width',theme.hook.border_width,8],['hook.log.opacity',theme.hook.opacity,1],['hook.log.blur',theme.hook.blur,64]]) {

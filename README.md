@@ -1,3 +1,22 @@
+## v0.1.106 — Live editable Monaco and generic code blocks
+
+- Monaco is editable immediately. Run snapshots the live Monaco model at click time, with no Edit/Save transition. Changes are saved locally as the model changes; Restore original clears the local copy. Native fallback keeps Edit/Save/Reset/Cancel. Copy edited uses current model text. The original assistant code remains intact. Backend request failures also appear in stderr. Execution remains an explicit Run action and only Bash, SQL and Python are executable.
+- `[appearance.code.other] monaco = true` enables Monaco for other fenced code blocks independently of `[appearance.code] monaco`. Other blocks have black backgrounds and a configurable grey `border = "#666666"`, and never get a Run button. Common additional lexical tokenizers are registered locally; unknown languages use plaintext. No new dependency or database migration.
+- Output history uses a single outer border, and hidden native code-content wrappers and empty spacers no longer take up room above Monaco.
+- Tests: `bun run test:browser-ui`, `python tests/browser-monaco-edit.py`, `python tests/browser-output-lazy.py`. Browser editing fixture uses a mocked Monaco API; run `bun run monaco:check` locally to verify real package bundling and tokenization.
+
+## v0.1.105 — Hook stage popup and manual run
+
+- Hook popup has an Overview and individual download, extract and numbered configured-stage tabs as stages are reached. Each stage displays actual command argv, working directory, exit status, duration, and separately labelled stdout/stderr. Browser download is an internal operation rather than a shell command. Outputs appear after each command exits, not as live streams. Existing bounded PostgreSQL trace limits apply; long output is truncated and older events may be evicted. Legacy untagged events remain in Overview and cannot be reliably assigned to stages.
+- Run hook uses the existing manual latest-ZIP endpoint via a main-frame, origin- and chat-scoped browser binding. The popup prevents duplicate runs and the endpoint rejects a busy chat for browser requests; existing CLI replacement semantics are unchanged. Long hook requests are exempt from the server idle timeout. No schema changes.
+- Offline UI test: `python tests/browser-hook-popup.py` (Playwright and Chromium required).
+
+## v0.1.104 — Monaco builder fallback and question ordering
+
+- Monaco remains enabled by default. Local `esbuild` (pinned to 0.25.5) is the preferred builder, with Bun.build as the fallback. Both embed CSS/font assets locally. `bun install` is required after updating. Nested AggregateError diagnostics, source locations and builder names are reported in watcher startup logs, the fallback edit tooltip and `bun run monaco:check`. Native code view stays available if both builders fail.
+- The question rail treats PostgreSQL sequence as fallback order because partially mounted virtualized windows can assign misleading local sequences. It accumulates observed question precedence, pins the observed first and last questions at the actual scroll boundaries, and preserves corrections across subsequent DB refreshes. Per-chat ordering evidence is stored in browser localStorage (UUIDs and ordering pairs only); PostgreSQL message history is not rewritten. A newly appended terminal question supersedes the old last marker. Unobserved sections still depend on indexed order until visited; no automatic historical scrolling is added.
+- Tests: `bun run test:browser-ui`, `python tests/browser-navigation-virtual.py`, `python tests/browser-navigation-order.py` (Python Playwright and Chromium required). The new fixture uses simulated origin storage to exercise fresh-document restoration offline. The actual Monaco/esbuild package build could not be tested in the offline development environment; run `bun run monaco:check` locally to verify it. No schema or config changes required.
+
 ## v0.1.97 — Hierarchical appearance and nonblocking open
 
 - `config.toml` groups UI overrides under `appearance.chat`, `layout`, `user_message`, `composer`, `code` (including `bash`, `sql`, `output`), and `hook` (including `header`, `log`, `status`). Old flat appearance keys are accepted; nested keys take precedence. Composer border defaults to the user-message border. As before, `appearance.enabled` controls transcript/composer customization; code and hook controls remain available independently. Restart watcher and reload pages to apply configuration.
@@ -1552,3 +1571,11 @@ CHROMIUM_PATH=/etc/profiles/per-user/mg/bin/chromium-regular bun run monaco:chec
 The diagnostic builds the actual local Monaco dependency, intercepts every browser
 request with a local HTML fixture, and verifies tokenization and editing. Restart
 the watcher and reload the chat after updating. No schema migration is required.
+
+## v0.1.103 — lazy code output previews and tab status
+
+- The browser restores saved execution metadata first, creates history panels in small asynchronous batches, and loads only the visible/open history stream. Other runs and stderr load on selection; loaded previews are cached in their mounted panels. PostgreSQL remains authoritative for full output and send selections.
+- A small progress label before the composer model/effort selector shows history restoration and output-preview loading. No full-page loading overlay. Preview rendering yields between 4 KiB chunks.
+- Chromium chat tabs receive a local generated status favicon: amber hook running, blue assistant generating, purple output loading/aborted, green hook completed, red hook failed, muted blue idle. Native favicon selection may depend on Chromium/site policy.
+- The question rail is owned by a body-level portal, aligned to currently visible native sidebar controls and free space. It no longer changes native flex layout. When there is insufficient free space it falls back to the chat edge.
+- No schema migration or new dependencies. Offline browser fixtures: `python tests/browser-output-lazy.py`, `python tests/browser-navigation-virtual.py` (requires Python Playwright and Chromium).

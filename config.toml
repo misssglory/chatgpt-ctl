@@ -1,4 +1,4 @@
-# chatgpt-history-watcher v0.1.102
+# chatgpt-history-watcher v0.1.106
 #
 # Login flow (same idea as fomo-trending-watcher):
 #   1. bun run login   → launches NORMAL Chromium with --user-data-dir=profile
@@ -70,6 +70,11 @@ border = "#b78cff"
 
 [appearance.code.python]
 border = "#e5c34b"
+
+[appearance.code.other]
+# Monaco for non-executable code blocks; no Run button.
+monaco = true
+border = "#666666"
 
 [appearance.code.output]
 background = "#0c0c0c"

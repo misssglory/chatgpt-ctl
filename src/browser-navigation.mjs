@@ -32,6 +32,16 @@ export function installChatNavigation(config) {
   window.__ctlNavigationInstalled=true;
   let tooltip=null, hovered=null;
   let chat='', known=[], mountedOrder=[], active='', panel=null, busy=false, revision=0, lastRender='', lastRoot=null, refreshing=false, historical=false;
+  let observedPairs=new Map(), firstObserved='', lastObserved='', orderSignature='', observedIds=new Set();
+  const evidenceKey=()=>`chatgpt-ctl:question-order:v1:${chat}`;
+  function restoreEvidence(){
+    observedPairs=new Map();firstObserved='';lastObserved='';orderSignature='';observedIds=new Set();
+    try{const saved=JSON.parse(localStorage.getItem(evidenceKey())||'null');if(!saved)return;
+      for(const pair of Array.isArray(saved.pairs)?saved.pairs.slice(-10000):[]){if(Array.isArray(pair)&&pair.length===2&&uuid(pair[0])===pair[0]&&uuid(pair[1])===pair[1]&&pair[0]!==pair[1])observedPairs.set(pair.join(':'),pair);}
+      firstObserved=uuid(saved.first);lastObserved=uuid(saved.last);
+    }catch{}
+  }
+  function saveEvidence(){try{localStorage.setItem(evidenceKey(),JSON.stringify({pairs:[...observedPairs.values()].slice(-10000),first:firstObserved,last:lastObserved}));}catch{}}
   const route=()=>config.origin && location.origin!==config.origin?'':location.pathname.match(/\/c\/([a-f0-9-]{36})(?:\/|$)/i)?.[1]?.toLowerCase()||'';
   const visible=el=>el.getClientRects().length && !el.closest('[inert], [data-app-shell-active-page="false"]') && getComputedStyle(el).visibility!=='hidden';
   const uuid=value=>String(value||'').match(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/i)?.[0]?.toLowerCase()||'';
@@ -52,18 +62,62 @@ export function installChatNavigation(config) {
     return [...map].map(([id,el])=>({id,el})).sort((a,b)=>a.el.getBoundingClientRect().top-b.el.getBoundingClientRect().top);
   }
   function merge(rows){
-    // Preserve known order and insert newly mounted messages relative to their neighbors.
-    const ids=[...new Set(known.map(x=>x.id))]; const local=rows.map(x=>x.id);
-    for(let i=0;i<local.length;i++) if(!ids.includes(local[i])){
-      const next=local.slice(i+1).find(id=>ids.includes(id));
-      const prev=local.slice(0,i).reverse().find(id=>ids.includes(id));
-      const at=next?ids.indexOf(next):prev?ids.indexOf(prev)+1:ids.length;
-      ids.splice(at,0,local[i]);
+    // Database sequence is only a fallback: the scraper assigns it within each
+    // mounted viewport, not across the whole virtualized conversation.
+    const local=[...new Set(rows.map(x=>x.id))];
+    for(const id of local)observedIds.add(id);
+    const ids=[...new Set([...known.map(x=>x.id),...observedIds])];
+    const idSet=new Set(ids);
+    let changed=false;
+    for(let i=1;i<local.length;i++){
+      const a=local[i-1],b=local[i],key=`${a}:${b}`,reverse=`${b}:${a}`;
+      if(observedPairs.delete(reverse))changed=true;
+      if(!observedPairs.has(key)){observedPairs.set(key,[a,b]);changed=true;}
     }
-    // A rescan may have assigned equal/stale sequence values to a mounted window.
-    // Use observed DOM order for those IDs without moving unobserved questions.
-    const localSet=new Set(local);let nextLocal=0;
-    return ids.map(id=>localSet.has(id)?local[nextLocal++]:id);
+    // Invalidate a previous endpoint when a newly mounted window proves it
+    // is no longer an endpoint (e.g. a user sent another question).
+    if(firstObserved&&local.indexOf(firstObserved)>0){firstObserved='';changed=true;}
+    if(lastObserved&&local.includes(lastObserved)&&local.at(-1)!==lastObserved){lastObserved='';changed=true;}
+    const s=scroller();
+    if(s&&local.length){
+      const overflow=s.scrollHeight-s.clientHeight;
+      const fullLocal=overflow<=2&&ids.every(id=>local.includes(id));
+      if(s.scrollTop<=2&&(overflow>2||fullLocal)&&firstObserved!==local[0]){firstObserved=local[0];changed=true;}
+      if(overflow-s.scrollTop<=2&&(overflow>2||fullLocal)&&lastObserved!==local.at(-1)){lastObserved=local.at(-1);changed=true;}
+      if(firstObserved&&firstObserved===lastObserved&&ids.length>1){
+        // A transient single-turn mount must not pin both ends of a long chat.
+        if(overflow-s.scrollTop<=2&&s.scrollTop>2)firstObserved='';else lastObserved='';changed=true;
+      }
+    }
+    while(observedPairs.size>10000){observedPairs.delete(observedPairs.keys().next().value);changed=true;}
+    if(changed)saveEvidence();
+    const signature=JSON.stringify(ids);
+    if(!changed&&signature===orderSignature)return mountedOrder;
+    orderSignature=signature;
+    // Observed adjacency constraints survive remounts and database refreshes.
+    // Newest evidence wins when a branch edit creates incompatible edges.
+    const graph=new Map(ids.map(id=>[id,new Set()]));
+    const incoming=new Map(ids.map(id=>[id,0]));
+    const first=idSet.has(firstObserved)?firstObserved:'';
+    const last=idSet.has(lastObserved)?lastObserved:'';
+    function reaches(start,target){
+      const stack=[start],seen=new Set();
+      while(stack.length){const id=stack.pop();if(id===target)return true;if(seen.has(id))continue;seen.add(id);for(const next of graph.get(id)||[])stack.push(next);}
+      return false;
+    }
+    for(const [a,b] of [...observedPairs.values()].reverse()){
+      if(!idSet.has(a)||!idSet.has(b)||a===last||b===first||reaches(b,a))continue;
+      if(!graph.get(a).has(b)){graph.get(a).add(b);incoming.set(b,incoming.get(b)+1);}
+    }
+    const pending=new Set(ids),ordered=[];
+    // Stable topological ordering: retain DB order when no DOM evidence exists.
+    while(pending.size){
+      let id=first&&pending.has(first)?first:ids.find(x=>pending.has(x)&&x!==last&&incoming.get(x)===0);
+      if(!id)id=last&&pending.size===1&&pending.has(last)?last:ids.find(x=>pending.has(x)&&incoming.get(x)===0);
+      if(!id)id=pending.values().next().value;
+      pending.delete(id);ordered.push(id);for(const next of graph.get(id))incoming.set(next,incoming.get(next)-1);
+    }
+    return ordered;
   }
   const line=()=>{const r=scroller()?.getBoundingClientRect();return Math.max(0,r?.top||0)+Math.min(96,(r?.height||innerHeight)*.2);};
   function current(rows){
@@ -72,7 +126,7 @@ export function installChatNavigation(config) {
     // At the terminal viewport a short final answer may not allow its question
     // to reach the reading anchor. Prefer the actual last visible question.
     if(s&&s.scrollTop>1&&s.scrollHeight-s.clientHeight-s.scrollTop<=2){
-      const last=rows.find(x=>x.id===mountedOrder.at(-1));
+      const last=rows.at(-1);
       if(last&&last.el.getBoundingClientRect().top<s.getBoundingClientRect().bottom)return last.id;
     }
     const turns=[];
@@ -105,7 +159,7 @@ export function installChatNavigation(config) {
     tooltip.style.top=`${Math.max(4,Math.min(innerHeight-tooltip.offsetHeight-4,r.top+(r.height-tooltip.offsetHeight)/2))}px`;
     requestAnimationFrame(()=>{if(hovered===button && button.isConnected)tooltip.dataset.visible='true';});
   }
-  function reset(){const next=route();if(next===chat)return;hidePreview();chat=next;revision++;historical=false;window.__ctlQuestionNavigationHistory=false;known=[];mountedOrder=[];active='';busy=false;lastRender='';panel?.remove();panel=null;}
+  function reset(){const next=route();if(next===chat)return;hidePreview();chat=next;revision++;historical=false;window.__ctlQuestionNavigationHistory=false;known=[];mountedOrder=[];active='';busy=false;lastRender='';panel?.remove();panel=null;restoreEvidence();}
   async function refresh(){
     reset();const id=chat;if(refreshing||!id || typeof window.__ctlNavigationMessages!=='function')return;refreshing=true;
     try{const rows=await window.__ctlNavigationMessages(id);if(chat===id&&route()===id&&Array.isArray(rows)){known=rows;render();}}catch{}finally{refreshing=false;}
@@ -116,12 +170,25 @@ export function installChatNavigation(config) {
     const s=scroller();if(!busy&&s&&s.scrollHeight-s.clientHeight-s.scrollTop<=250)historical=false;
     window.__ctlQuestionNavigationHistory=busy||historical;
     if(!config.rail){hidePreview();panel?.remove();panel=null;return;}
-    const sidebar=config.side==='left'?Array.from(document.querySelectorAll('nav[data-app-navigation-rail="true"], nav[aria-label="App navigation"]')).find(visible):null;
-    const host=sidebar||document.body; if(!host)return;
-    if(!panel?.isConnected||lastRoot!==host){panel?.remove();panel=document.createElement('div');panel.setAttribute('role','navigation');panel.id='ctl-question-rail';panel.dataset.chatgptCtlLocalUi='';panel.setAttribute('aria-label','User question navigation');panel.title='Question order based on indexed history and mounted messages';if(sidebar&&sidebar.lastElementChild)sidebar.insertBefore(panel,sidebar.lastElementChild);else host.append(panel);lastRoot=host;lastRender='';}
-    const r=scroller().getBoundingClientRect();panel.dataset.docked=String(!!sidebar);
-    if(sidebar){panel.style.left='';panel.style.right='';panel.style.top='';panel.style.maxHeight=`${Math.max(30,Math.min(sidebar.clientHeight*.45,sidebar.clientHeight-80))}px`;}
-    else{panel.style[config.side]=`${Math.max(3,config.side==='right'?innerWidth-r.right+3:r.left+3)}px`;panel.style.top=`${Math.max(70,r.top+60)}px`;panel.style.maxHeight=`${Math.max(60,r.bottom-Math.max(70,r.top+60)-110)}px`;}
+    // Keep ownership outside React's navigation tree. Its native items can be
+    // removed/replaced during rail transitions, leaving injected flex children overlapping.
+    const sidebar=config.side==='left'?Array.from(document.querySelectorAll('nav[data-app-navigation-rail="true"], nav[aria-label="App navigation"]')).find(el=>{if(!visible(el))return false;const r=el.getBoundingClientRect();return r.width>0&&r.height>0&&r.right>0&&r.left<innerWidth;}):null;
+    const host=document.body;if(!host)return;
+    if(!panel?.isConnected||lastRoot!==host){panel?.remove();panel=document.createElement('div');panel.setAttribute('role','navigation');panel.id='ctl-question-rail';panel.dataset.chatgptCtlLocalUi='';panel.setAttribute('aria-label','User question navigation');panel.title='Question order based on indexed history and mounted messages';host.append(panel);lastRoot=host;lastRender='';}
+    const r=scroller().getBoundingClientRect();panel.dataset.docked='false';
+    panel.style.left='';panel.style.right='';
+    let docked=false;
+    if(sidebar){
+      const nr=sidebar.getBoundingClientRect();
+      const footer=sidebar.lastElementChild;const fr=footer?.getBoundingClientRect();
+      const footerTop=fr&&fr.height>0&&footer!==sidebar.firstElementChild?fr.top:nr.bottom;
+      const controls=Array.from(sidebar.querySelectorAll('button,a,[role="button"]')).filter(el=>visible(el)&&!footer?.contains(el)).map(el=>el.getBoundingClientRect()).filter(x=>x.bottom>nr.top&&x.top<footerTop&&x.right>nr.left&&x.left<nr.right);
+      // Use actual visible control rectangles, not the full-height scrolling area.
+      let top=Math.max(nr.top+8,...controls.map(x=>Math.min(x.bottom,footerTop)+8));
+      const bottom=Math.min(nr.bottom,footerTop,innerHeight)-8;
+      if(bottom-top>=48){panel.style.left=`${nr.left+(nr.width-22)/2}px`;panel.style.top=`${top}px`;panel.style.maxHeight=`${bottom-top}px`;docked=true;}
+    }
+    if(!docked){panel.style[config.side]=`${Math.max(3,config.side==='right'?innerWidth-r.right+3:r.left+3)}px`;panel.style.top=`${Math.max(70,r.top+60)}px`;panel.style.maxHeight=`${Math.max(60,r.bottom-Math.max(70,r.top+60)-110)}px`;}
     const pos=mountedOrder.indexOf(active);
     const signature=JSON.stringify(mountedOrder);const countText=`${pos<0?'–':pos+1}/${mountedOrder.length}`;
     if(signature===lastRender){
@@ -165,8 +232,8 @@ export function installChatNavigation(config) {
       if(panel&&token===revision)panel.title=!found?'Question unavailable in the loaded conversation':'';
     }finally{if(token===revision){busy=false;render();}}
   }
-  const style=document.createElement('style');style.textContent=`#ctl-question-rail{position:fixed;z-index:35;width:22px;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:auto;font:9px monospace;color:${config.muted};} #ctl-question-rail .ctl-rail-count{white-space:nowrap;background:#000b;border-radius:4px;padding:2px;pointer-events:none} #ctl-question-rail .ctl-rail-track{position:relative;display:flex;flex-direction:column;align-items:center;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;min-height:0;width:22px;background:none;} #ctl-question-rail .ctl-rail-dot{flex:none;position:relative;width:20px;height:18px;background:linear-gradient(${config.muted},${config.muted}) center/1px 100% no-repeat;border:0;padding:0;cursor:pointer;display:grid;place-items:center;} #ctl-question-rail .ctl-rail-dot::after{content:'';width:5px;height:5px;border-radius:50%;background:${config.muted};border:1px solid #000;} #ctl-question-rail .ctl-rail-dot[data-active=true]::after{width:5px;height:5px;background:${config.color};border:1px solid #000;} #ctl-question-rail .ctl-rail-dot:focus-visible{outline:1px solid ${config.color};}`;
-  style.textContent+=` nav:has(> #ctl-question-rail[data-docked=true]) > :not(#ctl-question-rail):not(:last-child){flex-grow:0!important;} nav:has(> #ctl-question-rail[data-docked=true]) > :last-child:not(#ctl-question-rail){margin-top:auto!important;} #ctl-question-rail[data-docked=true]{pointer-events:auto!important;position:relative;inset:auto;flex:0 1 auto;min-height:0;width:100%;margin-block:2px;align-self:center;z-index:20;} #ctl-question-rail .ctl-rail-dot{height:22px;width:22px;pointer-events:auto!important;touch-action:manipulation;} #ctl-question-rail .ctl-rail-dot:first-child{background-size:1px 50%;background-position:center bottom;} #ctl-question-rail .ctl-rail-dot:last-child{background-size:1px 50%;background-position:center top;} #ctl-question-rail .ctl-rail-dot:only-child{background:none;} #ctl-question-rail .ctl-rail-dot::after{transition:width .18s ease,height .18s ease,background .18s ease;} #ctl-question-rail .ctl-rail-dot::before{content:'';position:absolute;inset:2px;border:1.5px solid ${config.color};border-radius:50%;background:transparent;opacity:0;transform:scale(.45);transition:opacity .18s,transform .24s;} #ctl-question-rail .ctl-rail-dot[data-active=true]::before{opacity:1;transform:scale(.78);} #ctl-question-rail .ctl-rail-dot:is(:hover,:focus-visible,[data-hover=true])::before{opacity:1;transform:scale(1);} @media(prefers-reduced-motion:reduce){#ctl-question-rail .ctl-rail-dot::before,#ctl-question-rail .ctl-rail-dot::after{transition:none;}}`;
+  const style=document.createElement('style');style.textContent=`#ctl-question-rail{position:fixed;z-index:45;width:22px;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:auto;font:9px monospace;color:${config.muted};} #ctl-question-rail .ctl-rail-count{white-space:nowrap;background:#000b;border-radius:4px;padding:2px;pointer-events:none} #ctl-question-rail .ctl-rail-track{position:relative;display:flex;flex-direction:column;align-items:center;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;min-height:0;width:22px;background:none;} #ctl-question-rail .ctl-rail-dot{flex:none;position:relative;width:20px;height:18px;background:linear-gradient(${config.muted},${config.muted}) center/1px 100% no-repeat;border:0;padding:0;cursor:pointer;display:grid;place-items:center;} #ctl-question-rail .ctl-rail-dot::after{content:'';width:5px;height:5px;border-radius:50%;background:${config.muted};border:1px solid #000;} #ctl-question-rail .ctl-rail-dot[data-active=true]::after{width:5px;height:5px;background:${config.color};border:1px solid #000;} #ctl-question-rail .ctl-rail-dot:focus-visible{outline:1px solid ${config.color};}`;
+  style.textContent+=` #ctl-question-rail .ctl-rail-dot{height:22px;width:22px;pointer-events:auto!important;touch-action:manipulation;} #ctl-question-rail .ctl-rail-dot:first-child{background-size:1px 50%;background-position:center bottom;} #ctl-question-rail .ctl-rail-dot:last-child{background-size:1px 50%;background-position:center top;} #ctl-question-rail .ctl-rail-dot:only-child{background:none;} #ctl-question-rail .ctl-rail-dot::after{transition:width .18s ease,height .18s ease,background .18s ease;} #ctl-question-rail .ctl-rail-dot::before{content:'';position:absolute;inset:2px;border:1.5px solid ${config.color};border-radius:50%;background:transparent;opacity:0;transform:scale(.45);transition:opacity .18s,transform .24s;} #ctl-question-rail .ctl-rail-dot[data-active=true]::before{opacity:1;transform:scale(.78);} #ctl-question-rail .ctl-rail-dot:is(:hover,:focus-visible,[data-hover=true])::before{opacity:1;transform:scale(1);} @media(prefers-reduced-motion:reduce){#ctl-question-rail .ctl-rail-dot::before,#ctl-question-rail .ctl-rail-dot::after{transition:none;}}`;
   style.textContent+=` #ctl-question-preview{position:fixed;z-index:2147483640;box-sizing:border-box;pointer-events:none;padding:12px 14px;border:1px solid ${config.color};border-radius:10px;background:linear-gradient(145deg,#ffffff0c,transparent 65%),rgba(0,0,0,.78);backdrop-filter:blur(18px) saturate(135%);box-shadow:0 6px 24px #0008,inset 0 1px 0 #ffffff15;color:#eee;font:12px/1.5 monospace;opacity:0;visibility:hidden;transform:translateX(8px) scale(.97);transition:opacity .16s ease,transform .2s ease,visibility .2s;} #ctl-question-preview[data-side=left]{transform:translateX(-8px) scale(.97);} #ctl-question-preview[data-visible=true]{opacity:1;visibility:visible;transform:translateX(0) scale(1);} #ctl-question-preview .ctl-preview-title{color:${config.color};font-weight:bold;margin-bottom:6px;} #ctl-question-preview .ctl-preview-text{white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:12;-webkit-box-orient:vertical;overflow:hidden;} @media(prefers-reduced-motion:reduce){#ctl-question-preview{transition:none;transform:none!important;}}`;
   // Capture local marker clicks before native sidebar handlers can consume them.
   window.addEventListener('click',event=>{const dot=event.target instanceof Element?event.target.closest('#ctl-question-rail .ctl-rail-dot'):null;if(!dot)return;const id=dot.dataset.questionId;if(!id)return;event.preventDefault();event.stopImmediatePropagation();hidePreview();void navigate('target',id);},true);

@@ -263,7 +263,7 @@ type HookProgress = {
 };
 // Live maps are backed by PostgreSQL; the automatic ZIP eligibility cursor remains separate.
 // A bounded per-chat event timeline is shared by the /hook/status API and ctl watch.
-type HookTraceEvent = { at: string; label: string; detail: string; elapsed_ms?: number };
+type HookTraceEvent = { at: string; label: string; detail: string; elapsed_ms?: number; stage?: string; run_started_at?: string };
 const hookProgressByChat = new Map<string, HookProgress>();
 const hookTraceByChat = new Map<string, HookTraceEvent[]>();
 const hookArchiveByChat = new Map<string, HookArchiveStatus>();
@@ -329,7 +329,9 @@ const MAX_HOOK_TRACE_CHARS = 30_000;
 const MAX_HOOK_TRACE_TOTAL_CHARS = 180_000;
 function recordHookTrace(chatId: string, label: string, detail = "", elapsedMs?: number): void {
   const events = hookTraceByChat.get(chatId) ?? [];
+  const progress = hookProgressByChat.get(chatId);
   events.push({ at: new Date().toISOString(), label,
+    ...(progress && (progress.status === "running" || /^hook (completed|failed|aborted)$/.test(label)) ? { stage: progress.stage, run_started_at: progress.started_at } : {}),
     detail: detail.slice(0, MAX_HOOK_TRACE_CHARS),
     ...(elapsedMs === undefined ? {} : { elapsed_ms: Math.max(0, Math.round(elapsedMs)) }) });
   if (events.length > MAX_HOOK_TRACE_EVENTS) events.splice(0, events.length - MAX_HOOK_TRACE_EVENTS);
@@ -3399,11 +3401,29 @@ async function runHookForZip(
   configPath: string,
   hookSignal?: AbortSignal,
 ) {
+  // Record the exact argv and cwd before execution, and both streams after exit.
+  async function stageCommand(cmd: string[], cwd?: string, stdin?: string, timeout?: number, signal = hookSignal) {
+    const started = performance.now();
+    recordHookTrace(chatId, "command", `${JSON.stringify(cmd)}\ncwd: ${cwd ?? process.cwd()}`);
+    try {
+      const result = await commandOutput(cmd, cwd, stdin, timeout, signal);
+      recordHookTrace(chatId, "command exit", `exit [${result.code}]`, performance.now() - started);
+      for (const stream of ["stdout", "stderr"] as const) {
+        const value = result[stream];
+        if (value) recordHookTrace(chatId, stream, value.length > MAX_HOOK_TRACE_CHARS ? `[truncated; showing tail]\n${value.slice(-(MAX_HOOK_TRACE_CHARS-40))}` : value);
+      }
+      return result;
+    } catch (error) {
+      recordHookTrace(chatId, "command error", String(error), performance.now() - started);
+      throw error;
+    }
+  }
   assertHookActive(hookSignal);
   const projectDir = resolveFromConfig(configPath, hook.folder);
   await rememberHookArchive(path.join(projectDir, ".chatgpt-ctl-downloads"), chatId, archive);
   await mkdir(projectDir, { recursive: true });
-  const listing = await commandOutput(["unzip", "-Z1", archive], undefined, undefined, undefined, hookSignal);
+  setHookStage(chatId, "extract", path.basename(archive));
+  const listing = await stageCommand(["unzip", "-Z1", archive], undefined, undefined, undefined, hookSignal);
   if (listing.code !== 0) throw new Error(`cannot list ZIP entries: ${listing.stderr}`);
   const entries = listing.stdout.split("\n").map((x) => x.trim()).filter(Boolean);
   if (!entries.length) throw new Error("ZIP archive is empty");
@@ -3428,11 +3448,10 @@ async function runHookForZip(
     .filter(Boolean);
   const stagedFiles = [...new Set(stagedPaths.filter((entry) => !entry.endsWith("/") && entry !== "."))];
   const extractStarted = performance.now();
-  setHookStage(chatId, "extract", path.basename(archive));
   log.info(`[hook] extract START chat=${chatId} archive=${path.basename(archive)} destination=${projectDir} child_folder=${hook.child_folder || "."} zip_entries=${entries.length} flattened_root=${flattenRoot ? singleRoot : "none"}`);
   const staging = await mkdtemp(path.join(projectDir, ".chatgpt-ctl-hook-unzip-"));
   try {
-    const extract = await commandOutput(["unzip", "-o", "-q", archive, "-d", staging], undefined, undefined, undefined, hookSignal);
+    const extract = await stageCommand(["unzip", "-o", "-q", archive, "-d", staging], undefined, undefined, undefined, hookSignal);
     if (extract.code !== 0) throw new Error(`ZIP extraction failed: ${extract.stderr}`);
     const extractedRoot = flattenRoot && singleRoot ? path.join(staging, singleRoot) : staging;
     const toHash = [
@@ -3495,7 +3514,7 @@ async function runHookForZip(
   async function stageArchiveFiles(): Promise<string[]> {
     assertHookActive(hookSignal);
     if (!pathspecs.length) return [];
-    const ls = await commandOutput(
+    const ls = await stageCommand(
       ["git", "-C", projectDir, "ls-files", "--cached", "--others", "--exclude-standard", "--full-name", "-z", "--", ...pathspecs],
       undefined, "", // Preserve NUL-separated output.
     );
@@ -3505,7 +3524,7 @@ async function runHookForZip(
     const skipped = archiveFiles.filter((name) => !allowedSet.has(name));
     if (skipped.length) log.info(`[hook] skipped ${skipped.length} ignored or untracked-in-nested-repo file(s): ${skipped.join(", ")}`);
     if (allowed.length) {
-      const result = await commandOutput(["git", "-C", projectDir, "add", "-A", "--", ...allowed.map((name) => `:(literal)${name}`)]);
+      const result = await stageCommand(["git", "-C", projectDir, "add", "-A", "--", ...allowed.map((name) => `:(literal)${name}`)]);
       if (result.code !== 0) throw new Error(`git add failed: ${result.stderr || result.stdout}`);
     }
     log.info(`[hook] git-add staged eligible archive paths=${allowed.length} chat=${chatId}`);
@@ -3541,10 +3560,8 @@ async function runHookForZip(
         ? ["nix", "develop", buildDir, "-c", "sh", "-lc", shellCommand]
         : ["sh", "-lc", shellCommand];
       log.info(`[hook] command START chat=${chatId} stage=${label} nix_flake=${useNixFlake} command=${JSON.stringify(command)} archive=${path.basename(archive)}`);
-      const result = await commandOutput(command, buildDir, undefined, undefined, hookSignal);
+      const result = await stageCommand(command, buildDir, undefined, undefined, hookSignal);
       recordHookTrace(chatId, "hook command finished", `${label} exit [${result.code}]`, performance.now() - started);
-      if (result.stdout || result.stderr) recordHookTrace(chatId, "hook command output",
-        `${result.stdout ? `stdout:\n${result.stdout.slice(-40_000)}` : ""}${result.stderr ? `\nstderr:\n${result.stderr.slice(-40_000)}` : ""}`);
       log.info(`[hook] command FINISHED chat=${chatId} stage=${label} exit=${result.code} duration_ms=${Math.round(performance.now() - started)}${result.stderr ? ` stderr=${result.stderr.slice(-1000)}` : ""}`);
       assertHookActive(hookSignal);
       if (result.code !== 0) {
@@ -3583,7 +3600,7 @@ async function runHookForZip(
       eligiblePaths = await stageArchiveFiles();
     } else if (stage.type === "git-commit") {
       // Commit the index, not --only pathspecs: custom stages may stage files.
-      const diff = await commandOutput(["git", "-C", projectDir, "diff", "--cached", "--quiet"]);
+      const diff = await stageCommand(["git", "-C", projectDir, "diff", "--cached", "--quiet"]);
       if (diff.code === 0) {
         recordHookTrace(chatId, "hook stage skipped", `${label}: no staged changes`);
         log.info(`[hook] stage SKIP chat=${chatId} stage=${label} (no staged changes)`);
@@ -3592,11 +3609,11 @@ async function runHookForZip(
       if (diff.code !== 1) throw new Error(`git diff --cached failed: ${diff.stderr}`);
       const mdPaths = (eligiblePaths || archiveFiles).filter((name) => name.toLowerCase().endsWith(".md"));
       const mdDiff = mdPaths.length
-        ? await commandOutput(["git", "-C", projectDir, "diff", "--cached", "--", ...mdPaths.map((name) => `:(literal)${name}`)])
+        ? await stageCommand(["git", "-C", projectDir, "diff", "--cached", "--", ...mdPaths.map((name) => `:(literal)${name}`)])
         : { code: 0, stdout: "", stderr: "" };
       if (mdDiff.code !== 0) throw new Error(`git diff markdown failed: ${mdDiff.stderr}`);
       const message = (mdDiff.stdout || "Auto update").slice(0, 18000);
-      const commit = await commandOutput(["git", "-C", projectDir, "commit", "-m", message]);
+      const commit = await stageCommand(["git", "-C", projectDir, "commit", "-m", message]);
       if (commit.code !== 0) throw new Error(`git commit failed: ${commit.stderr || commit.stdout}`);
       log.info(`[hook] git commit created chat=${chatId}`);
     }
@@ -3862,6 +3879,18 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   if (hotkeyEnabled && (!/^[a-z0-9]$/.test(hotkeyKey) || keys.slice(0, -1).some(key => !allowedModifiers.has(key)))) {
     throw new Error(`Invalid snapshots.hotkey '${snapshotShortcut}' (example: Alt+Shift+H)`);
   }
+  await runtime.context.exposeBinding("__chatgptCtlRunHook", async (source, requested: string) => {
+    const page = source.page;
+    const chatId = normalizeUuid(page.url());
+    if (!chatId || chatId !== requested || page.isClosed() || source.frame !== page.mainFrame() || new URL(page.url()).origin !== new URL(cfg.chatgpt.url).origin) throw new Error("Hook target unavailable");
+    const response = await fetch(`http://${CONTROL_HOST}:${CONTROL_PORT}/hook/run`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({chat_id: chatId, reject_running: true})
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || `Hook request failed (${response.status})`);
+    return result;
+  });
   await runtime.context.exposeBinding("__chatgptWatcherSaveHtmlSnapshot", async (source) => {
     const page = source.page;
     if (page.isClosed() || focus.restoring) return;
@@ -3945,7 +3974,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   await runtime.context.exposeBinding("__chatgptCtlListCodeOutputs", async (source) => {
     const chatId = normalizeUuid(source.page.url());
     if (!chatId || source.page.isClosed() || source.frame!==source.page.mainFrame() || new URL(source.page.url()).origin!==new URL(cfg.chatgpt.url).origin) return [];
-    const rows = await sql`SELECT metadata FROM chat_code_runs WHERE chat_id=${chatId}::uuid ORDER BY finished_at,run_id`;
+    const rows = await sql`SELECT CASE WHEN block_key IS NULL THEN metadata ELSE metadata - 'code' END AS metadata FROM chat_code_runs WHERE chat_id=${chatId}::uuid ORDER BY finished_at,run_id`;
     return rows.map(row => row.metadata as SavedCodeRun)
       .map(record => ({ runId: record.runId, blockKey: record.blockKey ?? null, code: record.blockKey ? "" : record.code, language: record.language,
         exitCode: record.exitCode, finishedAt: record.finishedAt,
@@ -3955,9 +3984,9 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   });
   await runtime.context.exposeBinding("__chatgptCtlReadCodeOutputPreview", async (source, runId: string, stream: string) => {
     const chatId = normalizeUuid(source.page.url());
-    const record = chatId && source.frame===source.page.mainFrame() && new URL(source.page.url()).origin===new URL(cfg.chatgpt.url).origin ? await loadCodeRun(chatId, runId) : undefined;
-    if (!chatId || !record || record.chatId !== chatId ||
-        (stream !== "stdout" && stream !== "stderr")) throw new Error("Output unavailable");
+    if (!chatId || source.page.isClosed() || source.frame!==source.page.mainFrame() || new URL(source.page.url()).origin!==new URL(cfg.chatgpt.url).origin ||
+        typeof runId !== "string" || (stream !== "stdout" && stream !== "stderr")) throw new Error("Output unavailable");
+    // readCodeStream already scopes the query by chat UUID and run ID.
     return (await readCodeStream(chatId, runId, stream as "stdout" | "stderr", true)).toString("utf8");
   });
   await runtime.context.exposeBinding("__chatgptCtlSetCodeOutputSelection", async (source, runId: string, stream: string, checked: boolean) => {
@@ -4163,7 +4192,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   const uiTheme = normalizedChatTheme(cfg.appearance);
   const codeTheme = {...uiTheme.code, font_family:uiTheme.font_family};
   let monacoScript: string | undefined;
-  if (uiTheme.code.monaco) {
+  if (uiTheme.code.monaco || uiTheme.code.monaco_other) {
     try { monacoScript = await monacoBrowserScript(); await runtime.context.addInitScript({content:monacoScript}); log.info(`[monaco] local browser bundle ready (${monacoScript.length} characters)`); }
     catch (error) {
       const message = String(error);
@@ -4583,8 +4612,9 @@ function startControlServer(
   const server = Bun.serve({
     hostname: CONTROL_HOST,
     port: CONTROL_PORT,
-    async fetch(request) {
+    async fetch(request, server) {
       const url = new URL(request.url);
+      if (url.pathname === "/hook/run") server.timeout(request, 0);
       const opened = openConversationPages(runtimes);
       if (request.method === "GET" && url.pathname === "/hook/status") {
         const chatId = normalizeUuid(url.searchParams.get("chat_id") || "");
@@ -4629,7 +4659,7 @@ function startControlServer(
       if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
       try {
         const body = await request.json().catch(() => ({})) as {
-          chat_id?: string; message_id?: string; chat?: string; directory?: string; extract_to?: string; identity?: string;
+          reject_running?: boolean; chat_id?: string; message_id?: string; chat?: string; directory?: string; extract_to?: string; identity?: string;
           text?: string; files?: string[]; new_chat?: boolean; continue_from?: string; draft?: boolean; zip_followup?: boolean; zip_retries?: number; wait?: string; browser_name?: string; project?: string; project_id?: string; project_order?: number;
         };
         if (url.pathname === "/project/default") {
@@ -5163,6 +5193,7 @@ function startControlServer(
           if (!hook) return Response.json({ error: `no hook configured for ${chatId}` }, { status: 404 });
           // Manual hook run replaces an ongoing automatic or manual hook.
           const previous = sendGate.runningHooks.get(chatId);
+          if (previous && body.reject_running) return Response.json({error: "Hook already running"}, {status:409});
           if (previous) {
             log.warn(`[hook] replacing running hook chat=${chatId}; cancelling previous execution`);
             previous.controller.abort();

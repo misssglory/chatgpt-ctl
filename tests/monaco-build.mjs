@@ -1,0 +1,10 @@
+import assert from 'node:assert/strict';
+import {describeMonacoBuildError,buildMonacoWithFallback} from '../src/monaco-build.mjs';
+const error=new AggregateError([Object.assign(new Error('Cannot resolve shell.js'),{position:{file:'entry.mjs',line:2,column:3}}),new AggregateError([new Error('Font loader failed')],'CSS failed')],'Bundle failed');
+assert.match(describeMonacoBuildError(error),/entry.mjs:2:3: Cannot resolve shell.js/);
+assert.match(describeMonacoBuildError(error),/Font loader failed/);
+assert.match(describeMonacoBuildError({errors:[{text:'missing file',location:{file:'x.js',line:1,column:0},notes:[{text:'install package'}]}]}),/install package/);
+const result=await buildMonacoWithFallback([['primary',async()=>{throw error;}],['fallback',async()=>({source:'js',css:'css'})]]);
+assert.equal(result.builder,'fallback');assert.match(result.failures[0],/Font loader failed/);
+await assert.rejects(buildMonacoWithFallback([['primary',async()=>{throw error;}],['fallback',async()=>({source:'js',css:''})]]),/Font loader failed[\s\S]*fallback: CSS bundle missing/);
+console.log('Monaco nested diagnostics, alternate bundler and failure checks passed');

@@ -8,9 +8,31 @@ export function installBrowserHookHeader(theme = {}) {
   let snapshotChat = "";
   let expanded = false;
   let pane = null;
+  let selectedStage = "overview";
+  let popupChat = "";
+  let popupRun = "";
+  let popupSignature = "";
+  let manualPending = new Set();
+  let manualErrors = new Map();
   let nativeTitle = document.title;
   let lastDecoratedTitle = '';
   let titleChat = activeChat();
+  let tabIconState = '';
+  function updateTabIcon(chat, hook) {
+    const id='ctl-chat-status-icon';
+    let link=document.getElementById(id);
+    if(!chat){link?.remove();tabIconState='';return;}
+    const generating=Array.from(document.querySelectorAll('button[data-testid="stop-button"], button[data-composer-navigation-target="stop"], button[aria-label^="Stop" i]')).some(b=>b.getClientRects().length&&!b.closest('[inert], [data-app-shell-active-page="false"]')&&getComputedStyle(b).visibility!=='hidden'&&(b.matches('[data-testid="stop-button"], [data-composer-navigation-target="stop"]')||/^stop(?:$| generating| generation| streaming| response| responding| answer)/i.test(b.getAttribute('aria-label')||'')));
+    const state=hook==='running'?'running':generating?'generating':g.__ctlOutputLoading?'loading':hook==='failed'||hook==='aborted'?hook:hook==='completed'?'completed':'idle';
+    if(tabIconState===state&&link?.isConnected)return;
+    const colors={running:theme.running||'#c49c47',generating:'#84bfff',loading:'#b78cff',failed:theme.failed||'#b7545e',aborted:theme.aborted||'#b78cff',completed:theme.completed||'#56d48b',idle:theme.idle||'#73b5e0'};
+    const canvas=document.createElement('canvas');canvas.width=32;canvas.height=32;
+    const ctx=canvas.getContext('2d');if(!ctx)return;
+    ctx.fillStyle='#080808';ctx.beginPath();ctx.roundRect(0,0,32,32,7);ctx.fill();ctx.strokeStyle=colors[state];ctx.lineWidth=3;ctx.beginPath();ctx.arc(16,16,11,0,Math.PI*2);ctx.stroke();
+    ctx.fillStyle=colors[state];ctx.beginPath();ctx.arc(16,16,5,0,Math.PI*2);ctx.fill();
+    if(!link){link=document.createElement('link');link.id=id;link.rel='icon';link.type='image/png';link.sizes='32x32';}
+    link.href=canvas.toDataURL('image/png');link.dataset.status=state;document.head?.append(link);tabIconState=state;
+  }
   function updateTabTitle(parts) {
     const chat = activeChat();
     if (document.title !== lastDecoratedTitle) nativeTitle = document.title;
@@ -47,6 +69,14 @@ export function installBrowserHookHeader(theme = {}) {
     #chatgpt-ctl-hook-log[data-status="completed"] { --ctl-log-border:${theme.completed ?? "#56d48b"}; }
     #chatgpt-ctl-hook-log[data-status="aborted"] { --ctl-log-border:${theme.aborted ?? "#b78cff"}; }
     #chatgpt-ctl-hook-header[data-status="aborted"] .ctl-hook-summary { border-color:${theme.aborted ?? "#b78cff"}; color:#cbaaff; }
+    #chatgpt-ctl-hook-log .ctl-hook-actions { display:flex; align-items:center; gap:8px; justify-content:space-between; flex-wrap:wrap; }
+    #chatgpt-ctl-hook-log button { border:1px solid #555; border-radius:5px; background:#0009; color:inherit; padding:4px 8px; cursor:pointer; font:inherit; }
+    #chatgpt-ctl-hook-log button:disabled { opacity:.5; cursor:default; }
+    #chatgpt-ctl-hook-log button[aria-selected="true"] { border-color:var(--ctl-log-border); color:#fff; background:#ffffff12; }
+    #chatgpt-ctl-hook-log .ctl-hook-tabs { display:flex; gap:5px; flex-wrap:wrap; padding:8px 0 2px; }
+    #chatgpt-ctl-hook-log pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:4px 0 9px; font:inherit; }
+    #chatgpt-ctl-hook-log .ctl-hook-command { color:#b9d8fc; border:1px solid #414a55; padding:7px; border-radius:5px; background:#0008; }
+    #chatgpt-ctl-hook-log .ctl-hook-stderr { color:#ff9b9b; }
     #chatgpt-ctl-hook-log .ctl-hook-log-line { margin:2px 0; }
     #chatgpt-ctl-hook-log .ctl-hook-log-time { color:#81909b; }
   `;
@@ -104,7 +134,7 @@ export function installBrowserHookHeader(theme = {}) {
   function render() {
     if (!activeChat()) {
       document.getElementById('chatgpt-ctl-hook-header')?.remove();
-      pane?.remove(); pane = null; updateTabTitle([]); return;
+      pane?.remove(); pane = null; updateTabTitle([]); updateTabIcon(''); return;
     }
     const root = mount();
     const now=Date.now();
@@ -123,23 +153,75 @@ export function installBrowserHookHeader(theme = {}) {
       parts.push(`${progress.status.toUpperCase()} ${duration(end-Date.parse(progress.started_at))} at ${clock(progress.completed_at)}`);
     } else if (snapshot?.events?.length) parts.push(snapshot.events[snapshot.events.length-1].label);
     else parts.push(snapshot ? (snapshot.configured ? 'Hook: idle' : 'Hook: not configured') : 'Hook: checking…');
-    updateTabTitle(parts);
+    updateTabTitle(parts); updateTabIcon(activeChat(),progress?.status);
     if (!root) return;
     const summary=root.querySelector('.ctl-hook-text'); if(summary && summary.textContent !== parts.join(' · ')) summary.textContent=parts.join(' · ');
     const button=root.querySelector('.ctl-hook-summary');
     if(button) { button.setAttribute('aria-expanded',String(expanded)); button.title = parts.join(' · ') + '\nClick to expand hook lifecycle logs'; }
-    if (!expanded) { pane?.remove(); pane=null; return; }
+    if (!expanded) { pane?.remove(); pane=null; popupSignature=""; return; }
     if (!pane || !pane.isConnected) { pane=document.createElement('div'); pane.id='chatgpt-ctl-hook-log'; pane.className='ctl-hook-log'; document.body.append(pane); }
     pane.dataset.status = progress?.status || "idle";
     positionLog(root);
-    const events=snapshot?.events || [];
-    const lines=events.map(e=>{ const time=e.at ? new Date(e.at).toLocaleTimeString() : ''; const d=e.detail || ''; return `${time}  ${e.label}${e.elapsed_ms != null ? ` (${duration(e.elapsed_ms)})` : ''}${d ? `\n  ${d}` : ''}`; });
-    const head=`Hook logs · ${snapshot?.stats?.lines ?? 0} L · ${snapshot?.stats?.words ?? 0} W · ${progress ? duration((progress.completed_at ? Date.parse(progress.completed_at) : now)-Date.parse(progress.started_at)) : '0s'}`;
-    const oldScroll=pane.scrollTop; const wasNearBottom=pane.scrollHeight-pane.scrollTop-pane.clientHeight<45;
+    const chat = activeChat();
+    const run = progress?.started_at || "";
+    if (popupChat !== chat || popupRun !== run) {
+      selectedStage = "overview"; popupChat = chat; popupRun = run; popupSignature = "";
+    }
+    const events = snapshot?.events || [];
+    // Legacy persisted events remain visible in Overview; only new events
+    // carry unambiguous run/stage identity. Never mix output from older runs.
+    const current = events.filter(e => run && e.run_started_at === run);
+    const stages = [...new Set([...(run ? ["download"] : []), ...current.map(e=>e.stage).filter(Boolean), ...(progress?.stage ? [progress.stage] : [])])];
+    if (selectedStage !== "overview" && !stages.includes(selectedStage)) selectedStage = "overview";
+    const pending = manualPending.has(chat);
+    const signature = JSON.stringify([snapshot, selectedStage, pending, manualErrors.get(chat)]);
+    if (popupSignature === signature && pane.childElementCount) return;
+    popupSignature = signature;
+    const oldScroll=pane.scrollTop;
+    const wasNearBottom=pane.scrollHeight-pane.scrollTop-pane.clientHeight<45;
     pane.replaceChildren();
-    const h=document.createElement('div'); h.className='ctl-hook-log-head'; h.textContent=head; pane.append(h);
-    const content=document.createElement('div'); content.textContent=lines.join('\n') || 'No hook events yet'; pane.append(content);
-    pane.scrollTop=wasNearBottom ? pane.scrollHeight : oldScroll;
+    const h=document.createElement('div'); h.className='ctl-hook-log-head';
+    const actions=document.createElement('div'); actions.className='ctl-hook-actions';
+    const heading=document.createElement('span'); heading.textContent=`Hook logs · ${snapshot?.stats?.lines ?? 0} L · ${snapshot?.stats?.words ?? 0} W`;
+    const runButton=document.createElement('button'); runButton.type='button';
+    runButton.textContent=pending?'Starting / running…':'▶ Run hook';
+    runButton.disabled=pending || progress?.status==='running' || !snapshot?.configured || typeof g.__chatgptCtlRunHook!=='function';
+    runButton.title=snapshot?.configured?'Run the configured hook on the latest assistant ZIP':'No hook configured for this chat';
+    runButton.addEventListener('click',async()=>{
+      if(activeChat()!==chat || manualPending.has(chat) || runButton.disabled)return;
+      manualPending.add(chat);manualErrors.delete(chat);render();
+      try { await g.__chatgptCtlRunHook(chat); }
+      catch(error){manualErrors.set(chat,String(error));}
+      finally {manualPending.delete(chat);render();}
+    });
+    actions.append(heading,runButton);h.append(actions);
+    if(manualErrors.has(chat)){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=manualErrors.get(chat);h.append(err);}
+    const tabs=document.createElement('div');tabs.className='ctl-hook-tabs';tabs.setAttribute('role','tablist');
+    for(const stage of ['overview',...stages]){
+      const tab=document.createElement('button');tab.type='button';tab.setAttribute('role','tab');tab.setAttribute('aria-selected',String(stage===selectedStage));
+      const rows=current.filter(e=>e.stage===stage);
+      const last=rows.at(-1);
+      const terminal=rows.findLast(e=>/^hook (stage completed|stage skipped|failed|aborted|completed)$/.test(e.label));
+      const state=stage==='overview'?'':terminal?.label.includes('skipped')?' · skipped':terminal?.label.includes('failed')?' · failed':terminal?.label.includes('aborted')?' · aborted':terminal?' · ✓':progress?.stage===stage&&progress.status==='running'?' · running':stage==='download'&&rows.some(e=>e.label==='ZIP downloaded')?' · ✓':'';
+      tab.textContent=(stage==='overview'?'Overview':stage)+state;
+      if(last)tab.title=new Date(last.at).toLocaleString();
+      tab.addEventListener('click',()=>{selectedStage=stage;popupSignature='';render();if(pane)pane.scrollTop=0;});tabs.append(tab);
+    }
+    h.append(tabs);pane.append(h);
+    const content=document.createElement('div');content.setAttribute('role','tabpanel');
+    const shown=selectedStage==='overview'?events.filter(e=>!['stdout','stderr','command','hook command output'].includes(e.label)):current.filter(e=>e.stage===selectedStage);
+    if(!shown.length)content.textContent=selectedStage==='overview'?'No hook events yet':'No recorded output for this stage';
+    for(const e of shown){
+      const row=document.createElement('div');row.className='ctl-hook-log-line';
+      const label=document.createElement('div');label.className='ctl-hook-log-time';
+      label.textContent=`${clock(e.at)}  ${e.label}${e.elapsed_ms!=null?` (${duration(e.elapsed_ms)})`:''}`;row.append(label);
+      if(e.detail){const detail=document.createElement('pre');detail.textContent=e.detail;if(e.label==='command')detail.className='ctl-hook-command';if(e.label==='stderr'||e.label==='command error')detail.className='ctl-hook-stderr';row.append(detail);}
+      content.append(row);
+    }
+    if(selectedStage==='overview'&&events.some(e=>!e.run_started_at&&e.label==='hook command output')){
+      for(const e of events.filter(e=>!e.run_started_at&&e.label==='hook command output')){const old=document.createElement('pre');old.textContent=`Legacy output ${clock(e.at)}\n${e.detail}`;content.append(old);}
+    }
+    pane.append(content);pane.scrollTop=wasNearBottom?pane.scrollHeight:oldScroll;
   }
   g.__chatgptCtlHookHeaderUpdate = function(chatId, data) {
     if (activeChat()!==chatId) return;

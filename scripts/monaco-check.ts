@@ -18,7 +18,7 @@ try {
     w.__ctlLoadMonaco?.();
     if (!w.__ctlMonaco) throw new Error(w.__ctlMonacoError || 'Monaco did not load');
     const m=w.__ctlMonaco;
-    const cases=[['shell','echo "hello"'],['sql','SELECT 1;'],['python','print(42)']];
+    const cases=[['shell','echo "hello"'],['sql','SELECT 1;'],['python','print(42)'],['javascript','const x = 1;'],['rust','fn main() {}'],['json','{"x": 1}'],['toml','enabled = true']];
     return cases.map(([language,code])=>{
       const model=m.editor.createModel(code,language);
       const editor=m.editor.create(document.querySelector('#editor'),{model,theme:'ctl-black',minimap:{enabled:false}});

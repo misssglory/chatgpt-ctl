@@ -18,3 +18,9 @@ assert.throws(()=>normalizedChatTheme({code:{python:{border:'yellow'}}}));
 assert.equal(normalizedChatTheme().code.monaco,true);
 assert.equal(normalizedChatTheme({code:{monaco:false}}).code.monaco,false);
 assert.throws(()=>normalizedChatTheme({code:{monaco:'true'}}),/monaco must be boolean/);
+
+assert.equal(normalizedChatTheme().code.monaco_other,true);
+assert.equal(normalizedChatTheme({code:{monaco:false}}).code.monaco_other,true);
+assert.equal(normalizedChatTheme({code:{other:{monaco:false,border:'#123456'}}}).code.other_border,'#123456');
+assert.equal(normalizedChatTheme({code:{other:{monaco:false}}}).code.monaco,true);
+assert.throws(()=>normalizedChatTheme({code:{other:{monaco:'true'}}}),/other.monaco must be boolean/);
