@@ -3972,6 +3972,14 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     'includeStderr', CASE WHEN COALESCE((r.metadata->>'manualStderr')::boolean,false) THEN COALESCE((r.metadata->>'includeStderr')::boolean,false) ELSE false END)
   FROM ranked WHERE r.run_id=ranked.run_id AND ranked.position>1
     AND ((r.metadata->>'includeStdout')::boolean OR (r.metadata->>'includeStderr')::boolean)`;
+  // Chromium File objects can read from disk after setInputFiles returns and
+  // after the native attachment card appears. Keep backing files until the
+  // browser context closes, including failed or cancelled uploads.
+  const outputSpoolDirs = new Set<string>();
+  runtime.context.once("close", () => {
+    for (const dir of outputSpoolDirs) void rm(dir, {recursive:true,force:true}).catch(error => log.warn(`[code-output] spool cleanup: ${formatError(error)}`));
+    outputSpoolDirs.clear();
+  });
   const activeCodeRunIds = new Set<string>();
   await runtime.context.exposeBinding("__chatgptCtlListCodeOutputs", async (source) => {
     const chatId = normalizeUuid(source.page.url());
@@ -4045,10 +4053,12 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         button?.click();
       },`Remove ${name}`);
     }
-    const dir = await mkdtemp(path.join(os.tmpdir(),"ctl-output-"));
-    try {
-      for (const [name,item] of desired) {
-        if (existing.includes(name)) continue;
+    const missing = [...desired].filter(([name]) => !existing.includes(name));
+    if (missing.length) {
+      const dir = await mkdtemp(path.join(os.tmpdir(),"ctl-output-"));
+      if (page.isClosed()) { await rm(dir,{recursive:true,force:true}); throw new Error("Code output destination closed"); }
+      outputSpoolDirs.add(dir);
+      for (const [name,item] of missing) {
         assertRoute();
         // Pass a filesystem path instead of serializing megabytes through the
         // browser binding / Playwright protocol as base64.
@@ -4064,7 +4074,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         },name,{timeout:45000});
         assertRoute();
       }
-    } finally {await rm(dir,{recursive:true,force:true});}
+    }
     assertRoute();
     return {text:inline.join("\n\n"),attachments:[...desired.keys()]};
   });

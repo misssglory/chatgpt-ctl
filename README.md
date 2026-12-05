@@ -1590,3 +1590,7 @@ the watcher and reload the chat after updating. No schema migration is required.
 ### v0.1.108 — selected output attachments
 
 `[outputs] always_attach_files = true` uses separate stdout/stderr text files, including small outputs. Empty streams are omitted. `prepare_on_selection = true` reconciles native composer attachments asynchronously after run completion or selection changes. `open_previews = false` makes clicking a recognized run attachment navigate to the source block; enable it to allow Alt/Ctrl-click to open the native preview. Unrelated attachments are untouched. Files use the existing run-ID filenames and PostgreSQL metadata. Uploads use temporary private disk files rather than large inline editor inserts or buffer payloads. Native upload completion remains dependent on ChatGPT. Source navigation searches mounted blocks and virtualized history; legacy attachments without matching run metadata are unchanged.
+
+### v0.1.109 — attachment lifetime and stream colors
+
+Retain private upload backing files until the browser context closes, rather than deleting them when a pending attachment card first appears. Abrupt termination may leave temporary directories in the system temp directory. Restore independent stdout/stderr and history tab colors and borders; the language color remains on the shared outer frame and code toolbar.

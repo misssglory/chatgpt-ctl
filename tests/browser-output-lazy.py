@@ -16,6 +16,12 @@ with sync_playwright() as p:
     page.wait_for_function("document.querySelector('.chatgpt-ctl-stream:not([hidden]) pre:not([hidden])').textContent.includes('r3 stdout')")
     assert '0.0s · exit [0]' in page.locator('.ctl-run-history-nav button').last.inner_text()
     assert page.evaluate('calls')==[['r3','stdout']],page.evaluate('calls')
+    # Active stream border is independent of the Bash outer frame; stderr stays red.
+    style=lambda selector,prop: page.locator('.chatgpt-ctl-stream:not([hidden]) '+selector).evaluate('(e,p)=>getComputedStyle(e)[p]',prop)
+    assert style('.stream-tab[data-stream=stdout]','borderTopColor')=='rgb(132, 191, 255)'
+    assert style('.stream-tab[data-stream=stderr]','color')=='rgb(255, 155, 155)'
+    assert style('.stream-tab[data-stream=stdout]','color')=='rgb(255, 255, 255)'
+
     page.locator('.chatgpt-ctl-stream:not([hidden]) .stream-tab[data-stream=stderr]').click()
     page.wait_for_function("document.querySelector('.chatgpt-ctl-stream:not([hidden]) pre:not([hidden])').textContent.includes('r3 stderr')")
     page.locator('.ctl-run-history-nav button').first.click()

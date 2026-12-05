@@ -96,12 +96,9 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-code-language] .ctl-run-history :is(details,pre) {box-shadow:none!important;border-bottom:0!important;}
       [data-ctl-code-language] [data-code-block-controls] button, [data-ctl-code-language] [data-code-block-controls] button svg, [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls]) svg, [data-ctl-code-language] .ctl-fallback-toolbar {color:var(--ctl-code-border)!important;}
       [data-ctl-code-language] [data-code-block-controls] button svg use {color:inherit;}
-      [data-ctl-code-language] .ctl-run-history button {color:var(--ctl-code-border)!important;}
-      [data-ctl-code-language] .ctl-run-history button[aria-selected="true"] {border-color:var(--ctl-code-border);box-shadow:inset 0 0 0 1px var(--ctl-code-border);}
       .ctl-run-history-nav button[data-included="true"]::after {content:" ✓";color:${theme.selected ?? "#56d48b"};}
-      [data-ctl-code-language] .ctl-run-history .stream-share[aria-pressed="true"] {border-color:${theme.selected ?? "#56d48b"};box-shadow:inset 0 0 0 1px ${theme.selected ?? "#56d48b"};}
       .ctl-run-history [hidden] {display:none!important;}
-      .chatgpt-ctl-stream .stream-tab[data-included="true"] {box-shadow:inset 0 -2px ${theme.selected ?? "#56d48b"};color:${theme.selected ?? "#56d48b"};}
+      .chatgpt-ctl-stream .stream-tab[data-included="true"] {box-shadow:inset 0 -2px ${theme.selected ?? "#56d48b"};}
       @keyframes chatgpt-ctl-run-spin { to { transform: rotate(360deg); } }
       @keyframes chatgpt-ctl-share-selected { 0% { transform:scale(.88); } 70% { transform:scale(1.09); } 100% { transform:scale(1); } }
       [data-chatgpt-ctl-run] { display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;padding:2px 5px;border:1px solid currentColor;border-radius:6px;cursor:pointer;font:inherit;line-height:1; }
