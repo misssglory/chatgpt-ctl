@@ -1,3 +1,16 @@
+## v0.1.115 — Unlimited code execution and manual Stop
+
+- Removed automatic code execution and persistent shell startup/command deadlines. Hook and browser navigation timeouts remain unchanged.
+- Play becomes a clickable Stop square while executing. Session runs retain the waiting animation with a stop square; queued cancellation skips only that request. Stopping an active session closes its shell, retains partial capture and requires restarting the session; subsequent queued requests cannot run in the closed environment.
+- Independent execution cancellation targets its process group (SIGTERM, then SIGKILL after two seconds if still running). Captured output and exit metadata remain in history.
+- Composer activity shows running code count independently of attachment loading. Native favicon candidates are temporarily disabled in controlled conversations so the custom status icon can take priority.
+- Offline checks: `node tests/persistent-shell.mjs`, `python tests/browser-code-stop.py`, `python tests/browser-monaco-edit.py`, `npm run test:browser-ui`.
+
+## v0.1.114 — Focused code execution shortcut
+
+- Ctrl+Enter runs the focused Bash, SQL or Python block using the active persistent shell (FIFO), or the ordinary independent runner if no session is active. Uses current Monaco source. Ignores repeated keydown, other modifiers, IME composition, composer, output history, non-executable blocks and unsaved legacy editors. A busy session button does not fall back to independent execution.
+- No dependencies, configuration or database changes.
+
 ## v0.1.107 — Unified code/output frame and live Copy
 
 - Execution history is inside the language-colored code frame, with black output surfaces and no second outer border. Toolbar icons/buttons and output controls use the language accent; selected outputs retain explicit indicators and ANSI output colors remain intact.
@@ -1606,7 +1619,7 @@ Output attachment cards now use green (stdout), red (stderr), or split green/red
 
 The hook popup has borderless Play and shell toggle controls. The latter uses the build-stage Nix override or hook-wide default, starting one Bash process per chat in its configured working directory (optionally under `nix develop`). The session run button on executable blocks queues work in that process; normal Play continues using independent wcc invocations. Bash is sourced, Python runs as a child interpreter, and SQL uses wcc within the existing shell. Environment variables, shell functions and cwd survive Bash runs. Shell session output is captured in temporary files and displayed at completion, not streamed while running. The 120-second command timeout closes the session; queued commands fail if it closes. Sessions are noninteractive and do not survive watcher restarts. A sourced command can change shell behavior or exit the session; no TTY or stdin interaction is provided. Output capture retains the existing database size limit, but temporary files may grow during execution. Combined attachment borders use a continuous green-to-red gradient. Run `node tests/persistent-shell.mjs` for a real Bash regression and `python tests/browser-monaco-edit.py` for mocked browser execution routing.
 
-### v0.1.113 — execution attachment presentation
+### v0.1.114 — execution attachment presentation
 
 - Hide native document labels and icons on recognized execution cards in drafts and history.
 - Use configured monospace font and source language color for execution timestamps; retain independent exit-code and stream colors.

@@ -9,7 +9,7 @@ export function installCodeRunnerButtons(theme = {}) {
   w.__chatgptCtlCodeRunnerInstalled = true;
 
   const shellState=()=>w.__ctlShellState?.url===location.href?w.__ctlShellState:null;
-  const refreshShellButton=root=>{const b=root.querySelector('[data-ctl-session-run]');if(!b)return;const state=shellState();b.hidden=!state?.active&&!b.disabled;if(!b.disabled){const glyph=state?.nix?'❄':'$_';if(b.textContent!==glyph)b.textContent=glyph;b.title=`Run in persistent ${state?.nix?'Nix':'Bash'} session (FIFO)`;}};
+  const refreshShellButton=root=>{const b=root.querySelector('[data-ctl-session-run]');if(!b)return;const state=shellState();b.hidden=!state?.active&&!b.dataset.ctlRunning;if(!b.dataset.ctlRunning){const glyph=state?.nix?'❄':'$_';if(b.textContent!==glyph)b.textContent=glyph;b.title=`Run in persistent ${state?.nix?'Nix':'Bash'} session (FIFO; Ctrl+Enter)`;}};
   const originalCodeOf = root => root.querySelector('pre code, [data-code-block-content] code, .chatgpt-code-scrollport code, :scope > code, code[class*="language-"]');
   const canonicalLanguage = raw => /^(bash|sh|shell|zsh)$/i.test(raw) ? 'bash' : /^sql$/i.test(raw) ? 'sql' : /^(python|py|python3)$/i.test(raw) ? 'python' : null;
   const languageLabel = root => {
@@ -129,6 +129,8 @@ export function installCodeRunnerButtons(theme = {}) {
       @keyframes chatgpt-ctl-share-selected { 0% { transform:scale(.88); } 70% { transform:scale(1.09); } 100% { transform:scale(1); } }
       [data-chatgpt-ctl-run] { display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;padding:2px 5px;border:1px solid currentColor;border-radius:6px;cursor:pointer;font:inherit;line-height:1; }
       [data-chatgpt-ctl-run]:disabled { opacity:.7;cursor:progress; }
+      [data-ctl-session-run][data-ctl-running] {position:relative;display:inline-flex;align-items:center;justify-content:center;}
+      .ctl-session-stop {position:absolute;font-size:8px;line-height:1;}
       .chatgpt-ctl-run-spinner { width:13px;height:13px;display:inline-block;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:chatgpt-ctl-run-spin .7s linear infinite; }
       [data-chatgpt-ctl-run-status] { font:inherit;font-size:12px;white-space:nowrap;opacity:.92;font-variant-numeric:tabular-nums; }
       .chatgpt-ctl-stream { margin:8px 0 12px;border:1px solid #444;border-radius:8px;background:${theme.output_background ?? "#000000"};color:#ddd;overflow:hidden; }
@@ -226,10 +228,14 @@ export function installCodeRunnerButtons(theme = {}) {
     const form=el?.closest('[data-chatgpt-composer], form');
     const picker=form?.querySelector('button[aria-label="Select ChatGPT model"], button[data-testid="model-switcher-dropdown-button"], button[aria-label*="thinking effort" i], button[aria-label*="reasoning effort" i]');
     let badge=document.getElementById('ctl-output-progress');
-    if(!restoreStatus.label||!picker){badge?.remove();return;}
+    const running=[...activeRuns.values()].filter(r=>r.pageUrl===location.href).length;
+    w.__ctlCodeRunning=running;
+    const activity=running?`Running code ${running}`:'';
+    w.__ctlOutputLoading=Boolean(restoreStatus.label&&!restoreStatus.error);
+    if((!restoreStatus.label&&!activity)||!picker){badge?.remove();return;}
     if(!badge){badge=document.createElement('span');badge.id='ctl-output-progress';badge.dataset.chatgptCtlLocalUi='';badge.setAttribute('role','status');badge.setAttribute('aria-live','polite');}
     if(badge.nextElementSibling!==picker)picker.before(badge);
-    const text=restoreStatus.label+(restoreStatus.total?` ${restoreStatus.done}/${restoreStatus.total}`:'');
+    const text=[activity,restoreStatus.label+(restoreStatus.total?` ${restoreStatus.done}/${restoreStatus.total}`:'')].filter(Boolean).join(' · ');
     if(badge.textContent!==text)badge.textContent=text;
     badge.dataset.error=String(restoreStatus.error);badge.title='CTL saved execution output: '+text;
   }
@@ -750,7 +756,7 @@ export function installCodeRunnerButtons(theme = {}) {
       btn.type = 'button';
       btn.dataset.chatgptCtlRun = lang;
       btn.setAttribute('aria-label', `Run ${lang.toUpperCase()} with wcc`);
-      btn.title = `Execute ${lang.toUpperCase()} via wcc -t ${lang === 'python' ? 'bash (Python wrapper)' : lang} -o using this chat hook; append output to draft`;
+      btn.title = `Execute ${lang.toUpperCase()} via wcc -t ${lang === 'python' ? 'bash (Python wrapper)' : lang} -o using this chat hook; append output to draft (Ctrl+Enter when no persistent shell is active)`;
       btn.textContent = '▶';
       edit.dataset.chatgptCtlLocalUi='true';btn.dataset.chatgptCtlLocalUi='true';
       const status = document.createElement('span');
@@ -761,23 +767,30 @@ export function installCodeRunnerButtons(theme = {}) {
       const run=async (event, btn, session=false) => {
         event.preventDefault();
         event.stopPropagation();
+        if (btn.dataset.ctlRunning) {
+          if(btn.disabled)return;
+          btn.disabled=true;btn.title='Stopping execution';
+          try {if(!await w.__chatgptCtlStopCodeBlock({runId:btn.dataset.ctlRunning,pageUrl:location.href}))throw new Error('Run not found');}
+          catch(error){btn.title=String(error);btn.disabled=false;}
+          return;
+        }
         if (btn.disabled) return;
         const code = originalCodeOf(root);
         if (!code) { btn.title = 'Code content not found'; return; }
         if (editorPanel) { window.alert('Save or cancel the open editor before running.'); return; }
         const source = editors.get(monacoView)?.model.getValue() ?? getEditedCode(root, lang);
         if (!source.trim()) return;
-        btn.disabled = true;
         const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2)}`;
         const live = makeStreamPanel(root);
         live.historyTab.textContent = `${new Date().toLocaleString()} · ${session?'queued / running':'running'}`;
-        activeRuns.set(runId, live);
+        live.pageUrl=location.href;activeRuns.set(runId, live);btn.dataset.ctlRunning=runId;renderRestoreProgress();
         btn.replaceChildren();
         const spinner = document.createElement('span');
         spinner.className = 'chatgpt-ctl-run-spinner';
         spinner.setAttribute('aria-hidden', 'true');
-        btn.appendChild(spinner);
-        btn.setAttribute('aria-label', `Running ${lang.toUpperCase()}`);
+        if(session){btn.appendChild(spinner);const square=document.createElement('span');square.className='ctl-session-stop';square.textContent='■';btn.appendChild(square);}else btn.textContent="■";
+        btn.title=session?"Stop session execution (closes active shell)":"Stop execution";
+        btn.setAttribute('aria-label', `Stop code execution (${lang.toUpperCase()})`);
         const startedAt = new Date();
         const started = performance.now();
         const updateRunning = () => {
@@ -789,27 +802,28 @@ export function installCodeRunnerButtons(theme = {}) {
         const ticker = setInterval(updateRunning, 200);
         let exit = null;
         let failed = false;
+        let cancelled = false;
         try {
           const exec = w.__chatgptCtlRunCodeBlock;
           if (typeof exec !== 'function') throw new Error('Watcher code runner unavailable');
           const result = await exec({ language: lang, code: source, pageUrl: location.href, runId, blockKey:blockKey(root,lang), session });
           if (!result || !result.streams) throw new Error('Invalid runner result');
-          exit = Number(result.exit_code);
+          exit = Number(result.exit_code);cancelled=Boolean(result.cancelled);
           runViews.set(runId,live);
           bindRunSelection(runId,live,true,true);
           // Store live checkbox elements, not their current values: a user can
           // opt in/out at any time before the next submission.
           btn.title = 'Select stdout/stderr; selected output is included with the next message';
         } catch (error) {
-          failed = true;
+          cancelled=btn.disabled&&btn.title==='Stopping execution';failed = !cancelled;
           btn.title = String(error);
           live.summary.title = String(error);
           w.__chatgptCtlCodeRunnerChunk(runId,'stderr',`\n[ctl runner] ${String(error)}\n`);
           live.stderr.tab.click();
         } finally {
-          activeRuns.delete(runId);
-          live.summary.textContent = `Live output · ${failed ? 'error' : 'finished'}`;
-          live.historyTab.textContent = `${new Date().toLocaleString()} · ${formatElapsed(performance.now()-started)} · exit [${failed || !Number.isInteger(exit) ? 'ERR' : exit}]`; live.historyTab.title=`Started ${startedAt.toLocaleString()} · ${formatElapsed(performance.now()-started)}`;
+          activeRuns.delete(runId);delete btn.dataset.ctlRunning;renderRestoreProgress();
+          live.summary.textContent = `Live output · ${cancelled?'cancelled':failed ? 'error' : 'finished'}`;
+          live.historyTab.textContent = `${new Date().toLocaleString()} · ${formatElapsed(performance.now()-started)} · exit [${cancelled&&!Number.isInteger(exit)?'STOP':failed || !Number.isInteger(exit) ? 'ERR' : exit}]`; live.historyTab.title=`Started ${startedAt.toLocaleString()} · ${formatElapsed(performance.now()-started)}`;
           invalidateHistory();
           scheduleDraft();
           void refreshSelections();
@@ -818,7 +832,7 @@ export function installCodeRunnerButtons(theme = {}) {
           const completedAt = formatClock(new Date());
           // Distinguish command failure from transport/editor failure. Nonzero
           // exit codes are reported faithfully instead of being called errors.
-          const exitLabel = failed || !Number.isInteger(exit) ? 'ERR' : String(exit);
+          const exitLabel = cancelled&&!Number.isInteger(exit)?'STOP':failed || !Number.isInteger(exit) ? 'ERR' : String(exit);
           const success = !failed && exit === 0;
           status.textContent = `${completedAt} · ${elapsed} `;
           const code = document.createElement('strong');
@@ -826,6 +840,7 @@ export function installCodeRunnerButtons(theme = {}) {
           code.style.color = success ? '#56d48b' : '#ff6874';
           status.appendChild(code);
           btn.replaceChildren(document.createTextNode('▶'));
+          btn.title=`Execute ${lang.toUpperCase()} via wcc (Ctrl+Enter)`;
           btn.setAttribute('aria-label', `Run ${lang.toUpperCase()} with wcc`);
           btn.disabled = false;
           if(session){btn.setAttribute('aria-label','Run in persistent shell');refreshShellButton(root);}
@@ -946,6 +961,23 @@ export function installCodeRunnerButtons(theme = {}) {
     setTimeout(() => { scheduled = false; if(lastUrl!==location.href){lastUrl=location.href;lastRestore=0;metadataAt=0;pendingPreviews.clear();draftSignature='';preparedSelection=null;draftExpected=[];draftError='';jumpRevision++;w.__ctlOutputNavigationActive=false;w.__ctlOutputNavigationSearching=false;showRestoreProgress('');} decorate();decorateAttachments();renderRestoreProgress();if(w.__ctlOutputNavigationActive&&!w.__ctlOutputNavigationSearching){const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'))||document.scrollingElement;if(thread&&thread.scrollHeight-thread.clientHeight-thread.scrollTop<250)w.__ctlOutputNavigationActive=false;} if(Date.now()-lastRestore>1000){lastRestore=Date.now();void restorePending();} },80);
   };
   const observer = new MutationObserver(records=>{if(records.some(r=>!r.target.closest?.('[data-chatgpt-ctl-local-ui]')&&!(r.addedNodes.length&&Array.from(r.addedNodes).every(n=>n instanceof Element&&n.matches('[data-chatgpt-ctl-local-ui]')))))schedule();});
+  // Capture before Monaco/native editor keybindings; never select a block by
+  // hover or stale focus. Reuse the same buttons as explicit mouse execution.
+  window.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || !event.ctrlKey || event.shiftKey || event.altKey || event.metaKey || event.isComposing || event.keyCode === 229) return;
+    if (!/\/c\/[0-9a-f-]{36}/i.test(location.pathname)) return;
+    const target = event.target;
+    if (!(target instanceof Element) || composer()?.contains(target)) return;
+    const root = target.closest('[data-ctl-executable="true"]');
+    if (!root || !activeRoots().includes(root)) return;
+    // Do not execute from an output history control or the legacy unsaved editor.
+    if (target.closest('.ctl-run-history, .chatgpt-ctl-editor')) return;
+    const button = root.querySelector(shellState()?.active ? '[data-ctl-session-run]' : '[data-chatgpt-ctl-run]');
+    if (!button) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!event.repeat && !button.disabled && !button.dataset.ctlRunning) button.click();
+  }, true);
   const init = () => {
     observer.observe(document.documentElement, { childList: true, subtree: true });
     decorate();void restorePending();setInterval(schedule,2000);

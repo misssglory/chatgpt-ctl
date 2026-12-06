@@ -4006,6 +4006,13 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     outputSpoolDirs.clear();
   });
   const activeCodeRunIds = new Set<string>();
+  const codeStops = new Map<string,{chatId:string; page:Page; abort:AbortController}>();
+  runtime.context.once("close",()=>{for(const entry of codeStops.values())entry.abort.abort();});
+  await runtime.context.exposeBinding("__chatgptCtlStopCodeBlock",async (source, request:{runId:string;pageUrl:string})=>{
+    const entry=codeStops.get(request.runId);
+    if(!entry || entry.page!==source.page || entry.chatId!==normalizeUuid(source.page.url()) || source.frame!==source.page.mainFrame() || request.pageUrl!==source.page.url()) return false;
+    entry.abort.abort();return true;
+  });
   await runtime.context.exposeBinding("__chatgptCtlListCodeOutputs", async (source) => {
     const chatId = normalizeUuid(source.page.url());
     if (!chatId || source.page.isClosed() || source.frame!==source.page.mainFrame() || new URL(source.page.url()).origin!==new URL(cfg.chatgpt.url).origin) return [];
@@ -4148,7 +4155,11 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       throw new Error("Empty or excessively large code block");
     const selectedShell = request.session ? shells.get(chatId) : undefined;
     if(request.session && !selectedShell?.alive)throw new Error("Persistent shell is not active");
+    if(codeStops.has(request.runId))throw new Error("Duplicate code-run identifier");
+    const abort=new AbortController();
+    codeStops.set(request.runId,{chatId,page,abort});
     const execute = async () => {
+    if(abort.signal.aborted)throw new Error("Queued execution cancelled");
     const hook = await loadChatHook(sql, chatId);
     if (!hook) throw new Error(`No chat hook configured for ${chatId}`);
     const projectDir = path.resolve(resolveFromConfig(configPath, hook.folder));
@@ -4164,16 +4175,17 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     log.info(`[code-runner] START chat=${chatId} lang=${request.language} cwd=${cwd} nix_flake=${useNixFlake} bytes=${Buffer.byteLength(request.code)}`);
     if (typeof request.blockKey !== "string" || request.blockKey.length > 512 || !request.blockKey) throw new Error("Invalid block key");
     if (activeCodeRunIds.has(request.runId) || await loadCodeRun(chatId, request.runId)) throw new Error("Duplicate code-run identifier");
+    if(abort.signal.aborted)throw new Error("Execution cancelled before start");
     activeCodeRunIds.add(request.runId);
     let startedAt = new Date().toISOString();
-    const abort = new AbortController();
-    const timeout = request.session ? undefined : setTimeout(() => abort.abort(), 120_000);
+
     const isolated = process.platform === "linux";
     const proc = request.session ? null : Bun.spawn(isolated ? ["setsid", ...args] : args, {
       cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe",
       env: { ...process.env, FORCE_COLOR: "1", CLICOLOR_FORCE: "1" },
     });
-    const stop = () => {if(proc)stopHookProcess(proc);};
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {if(proc){stopHookProcess(proc);killTimer=setTimeout(()=>{try{if(isolated)process.kill(-proc.pid,"SIGKILL");else proc.kill("SIGKILL");}catch{}},2000);}else selectedShell?.close();};
     abort.signal.addEventListener("abort", stop, { once: true });
     // Deliver chunks to the exact browser block that initiated execution.
     // An ordinary terminal may suppress colors when pipes are used; FORCE_COLOR
@@ -4227,7 +4239,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         if(!shell?.alive)throw new Error("Persistent shell is not active");
         let marker=`CTL_SQL_${request.runId}`;
         while(execution.source.split(/\r?\n/).includes(marker))marker+="_";
-        const result=await shell.run(execution.language==="sql" ? `wcc -t sql -o --stream <<'${marker}'\n${execution.source}\n${marker}\n` : execution.source);
+        const result=await shell.run(execution.language==="sql" ? `wcc -t sql -o --stream <<'${marker}'\n${execution.source}\n${marker}\n` : execution.source, abort.signal);
         cwd=result.cwd;startedAt=result.startedAt;
         const stream=(data:Uint8Array)=>new ReadableStream<Uint8Array>({start(controller){controller.enqueue(data);controller.close();}});
         [out,err]=await Promise.all([drain(stream(result.stdout),"stdout"),drain(stream(result.stderr),"stderr")]);code=result.code;
@@ -4243,7 +4255,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       const {data: errData, ...errMeta} = err;
       const metadata = {runId:request.runId,chatId,blockKey:request.blockKey,language:request.language,cwd,
         code:request.code,exitCode:code,stdout:outMeta,stderr:errMeta,includeStdout:true,includeStderr:true,
-        startedAt,finishedAt,state:"pending",session:!!request.session,timedOut:abort.signal.aborted};
+        startedAt,finishedAt,state:"pending",session:!!request.session,timedOut:false,cancelled:abort.signal.aborted};
       await sql.begin(async tx => {
         await tx`SELECT pg_advisory_xact_lock(hashtextextended(${chatId + ':' + request.blockKey},0))`;
         await tx`UPDATE chat_code_runs SET metadata=metadata || jsonb_build_object(
@@ -4254,24 +4266,35 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
           VALUES(${request.runId},${chatId}::uuid,${request.blockKey},${finishedAt}::timestamptz,${tx.json(metadata)},${outData!},${errData!})`;
       });
       log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${code} stdout_bytes=${out.bytes} stderr_bytes=${err.bytes}`);
-      return { exit_code: code, cwd, nix_flake: selectedShell?.nix ?? useNixFlake, streams: {stdout: {bytes:out.bytes,truncated:out.truncated},stderr:{bytes:err.bytes,truncated:err.truncated}} };
+      return { exit_code: code, cancelled:abort.signal.aborted, cwd, nix_flake: selectedShell?.nix ?? useNixFlake, streams: {stdout: {bytes:out.bytes,truncated:out.truncated},stderr:{bytes:err.bytes,truncated:err.truncated}} };
     } finally {
       activeCodeRunIds.delete(request.runId);
-      if(timeout)clearTimeout(timeout);
+      if(killTimer)clearTimeout(killTimer);
       abort.signal.removeEventListener("abort", stop);
-      if (abort.signal.aborted) stop();
+
     }
     };
-    if(!selectedShell)return execute();
+    try {
+    if(!selectedShell)return await execute();
     const shell=selectedShell;
     shellCounts.set(shell,(shellCounts.get(shell)??0)+1);
+    let entered=false;
     const task=(shellQueues.get(shell)??Promise.resolve()).then(()=>{
+      if(abort.signal.aborted)throw new Error("Queued execution cancelled");
+      entered=true;
       if(!shell.alive)throw new Error("Persistent shell closed before queued execution");
       if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed before queued execution");
       return execute();
     });
     shellQueues.set(shell,task.catch(()=>{}));
-    try{return await task;}finally{shellCounts.set(shell,Math.max(0,(shellCounts.get(shell)??1)-1));}
+    // Cancel a waiting request immediately without disturbing its predecessors.
+    let rejectWaiting!: (error:Error)=>void;
+    const waiting=new Promise<never>((_,reject)=>{rejectWaiting=reject;});
+    const cancelWaiting=()=>{if(!entered)rejectWaiting(new Error("Queued execution cancelled"));};
+    abort.signal.addEventListener("abort",cancelWaiting,{once:true});
+    if(abort.signal.aborted)cancelWaiting();
+    try{return await Promise.race([task,waiting]);}finally{abort.signal.removeEventListener("abort",cancelWaiting);shellCounts.set(shell,Math.max(0,(shellCounts.get(shell)??1)-1));}
+    } finally {codeStops.delete(request.runId);activeCodeRunIds.delete(request.runId);}
   });
   const navigation = {...normalizedNavigation(cfg.appearance?.navigation, cfg.snapshots?.hotkey), origin:new URL(cfg.chatgpt.url).origin};
   await runtime.context.exposeBinding("__ctlNavigationMessages", async (source, requested: string) => {

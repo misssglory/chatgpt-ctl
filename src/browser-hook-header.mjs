@@ -23,16 +23,17 @@ export function installBrowserHookHeader(theme = {}) {
   function updateTabIcon(chat, hook) {
     const id='ctl-chat-status-icon';
     let link=document.getElementById(id);
-    if(!chat){link?.remove();tabIconState='';return;}
+    if(!chat){link?.remove();for(const old of document.querySelectorAll('link[data-ctl-original-icon]')){old.rel=old.dataset.ctlOriginalIcon;delete old.dataset.ctlOriginalIcon;}tabIconState='';return;}
+    for(const old of document.querySelectorAll('link[rel~="icon"]'))if(old!==link){old.dataset.ctlOriginalIcon=old.rel;old.rel='ctl-inactive-icon';}
     const generating=Array.from(document.querySelectorAll('button[data-testid="stop-button"], button[data-composer-navigation-target="stop"], button[aria-label^="Stop" i]')).some(b=>b.getClientRects().length&&!b.closest('[inert], [data-app-shell-active-page="false"]')&&getComputedStyle(b).visibility!=='hidden'&&(b.matches('[data-testid="stop-button"], [data-composer-navigation-target="stop"]')||/^stop(?:$| generating| generation| streaming| response| responding| answer)/i.test(b.getAttribute('aria-label')||'')));
-    const state=hook==='running'?'running':generating?'generating':g.__ctlOutputLoading?'loading':hook==='failed'||hook==='aborted'?hook:hook==='completed'?'completed':'idle';
+    const state=hook==='running'?'running':g.__ctlCodeRunning?'running':generating?'generating':g.__ctlOutputLoading?'loading':hook==='failed'||hook==='aborted'?hook:hook==='completed'?'completed':'idle';
     if(tabIconState===state&&link?.isConnected)return;
     const colors={running:theme.running||'#c49c47',generating:'#84bfff',loading:'#b78cff',failed:theme.failed||'#b7545e',aborted:theme.aborted||'#b78cff',completed:theme.completed||'#56d48b',idle:theme.idle||'#73b5e0'};
     const canvas=document.createElement('canvas');canvas.width=32;canvas.height=32;
     const ctx=canvas.getContext('2d');if(!ctx)return;
     ctx.fillStyle='#080808';ctx.beginPath();ctx.roundRect(0,0,32,32,7);ctx.fill();ctx.strokeStyle=colors[state];ctx.lineWidth=3;ctx.beginPath();ctx.arc(16,16,11,0,Math.PI*2);ctx.stroke();
     ctx.fillStyle=colors[state];ctx.beginPath();ctx.arc(16,16,5,0,Math.PI*2);ctx.fill();
-    if(!link){link=document.createElement('link');link.id=id;link.rel='icon';link.type='image/png';link.sizes='32x32';}
+    if(!link){link=document.createElement('link');link.id=id;link.rel='icon';link.type='image/png';link.setAttribute('sizes','32x32');}
     link.href=canvas.toDataURL('image/png');link.dataset.status=state;document.head?.append(link);tabIconState=state;
   }
   function updateTabTitle(parts) {
