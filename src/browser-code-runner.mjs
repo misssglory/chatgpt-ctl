@@ -4,9 +4,12 @@
  */
 export function installCodeRunnerButtons(theme = {}) {
   const w = window;
+  const uiMono = `${JSON.stringify(theme.font_family || 'JetBrainsMono Nerd Font')}, "JetBrains Mono", monospace`;
   if (w.__chatgptCtlCodeRunnerInstalled) return;
   w.__chatgptCtlCodeRunnerInstalled = true;
 
+  const shellState=()=>w.__ctlShellState?.url===location.href?w.__ctlShellState:null;
+  const refreshShellButton=root=>{const b=root.querySelector('[data-ctl-session-run]');if(!b)return;const state=shellState();b.hidden=!state?.active&&!b.disabled;if(!b.disabled){const glyph=state?.nix?'❄':'$_';if(b.textContent!==glyph)b.textContent=glyph;b.title=`Run in persistent ${state?.nix?'Nix':'Bash'} session (FIFO)`;}};
   const originalCodeOf = root => root.querySelector('pre code, [data-code-block-content] code, .chatgpt-code-scrollport code, :scope > code, code[class*="language-"]');
   const canonicalLanguage = raw => /^(bash|sh|shell|zsh)$/i.test(raw) ? 'bash' : /^sql$/i.test(raw) ? 'sql' : /^(python|py|python3)$/i.test(raw) ? 'python' : null;
   const languageLabel = root => {
@@ -102,10 +105,23 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-output-attachment] {position:relative!important;isolation:isolate;background:#000!important;box-sizing:border-box;border:1px solid transparent!important;}
       [data-ctl-output-stream="stdout"] {border-color:#56d48b!important;}
       [data-ctl-output-stream="stderr"] {border-color:#ff9b9b!important;}
-      [data-ctl-output-stream="output"] {background:linear-gradient(#000,#000) padding-box,linear-gradient(135deg,#56d48b 0%,#56d48b 45%,#ff9b9b 55%,#ff9b9b 100%) border-box!important;}
-      .ctl-attachment-native-hidden {visibility:hidden!important;}
-      .ctl-attachment-meta {position:absolute;inset:1px;display:flex;flex-direction:column;gap:4px;padding:8px 7px 5px;overflow:hidden;border-radius:inherit;background:#000;pointer-events:none;z-index:1;font:11px/1.3 monospace;color:#ddd;box-sizing:border-box;}
-      .ctl-attachment-time {flex:none;white-space:nowrap;font-size:10px;padding-right:10px;}
+      [data-ctl-output-stream="output"] {background:linear-gradient(#000,#000) padding-box,linear-gradient(135deg,#56d48b 0%,#ff9b9b 100%) border-box!important;}
+      [data-ctl-output-attachment] {transition:border-color .25s ease,background-color .25s ease;}
+      [data-code-block-controls] button:is([data-chatgpt-ctl-run],[data-chatgpt-ctl-edit],[data-ctl-session-run]) {transition:color .18s ease,background-color .18s ease;}
+      [data-ctl-code-language] [data-code-block-controls] button:is([data-chatgpt-ctl-run],[data-chatgpt-ctl-edit],[data-ctl-session-run]):hover:not(:disabled) {color:#fff!important;background:color-mix(in srgb,var(--ctl-code-border) 18%,transparent)!important;}
+      [data-code-block-controls] [data-ctl-session-run] {height:var(--ctl-native-button-size,36px);min-width:var(--ctl-native-button-size,36px);padding:0 6px;border:0;border-radius:999px;background:transparent;align-self:center;box-sizing:border-box;font-size:16px;flex-shrink:0;}
+      [data-code-block-controls] [data-ctl-session-run][hidden] {display:none!important;}
+      .chatgpt-ctl-stream button:hover:not(:disabled), .ctl-run-history-nav button:hover:not(:disabled) {color:#fff;border-color:${theme.active ?? '#84bfff'};}
+      [data-ctl-output-attachment] > .ctl-attachment-native-hidden {visibility:hidden!important;}
+      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] > .ctl-attachment-native-hidden {display:none!important;}
+      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] {min-height:110px;}
+      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] > .ctl-attachment-meta {visibility:visible!important;}
+      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] > button[aria-label]:not([aria-label^="Remove "]) {color:transparent!important;}
+      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] > button[aria-label]:not([aria-label^="Remove "]) > * {visibility:hidden!important;}
+      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] svg.text-file-document {display:none!important;}
+      [data-ctl-code-language] .ctl-run-history-nav button, [data-ctl-code-language] [data-chatgpt-ctl-run-status] {font-family:${uiMono}!important;color:var(--ctl-code-border)!important;}
+      .ctl-attachment-meta {position:absolute;inset:1px;display:flex;flex-direction:column;gap:4px;padding:8px 7px 5px;overflow:hidden;border-radius:inherit;background:#000;pointer-events:none;z-index:1;font:11px/1.3 ${uiMono};color:#ddd;box-sizing:border-box;}
+      .ctl-attachment-time {flex:none;white-space:nowrap;font-size:10px;padding-right:10px;color:var(--ctl-attachment-language-color,#666666);font-family:${uiMono}!important;}
       .ctl-attachment-command {flex:1;min-height:0;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere;}
       [data-ctl-output-attachment] > button[aria-label]:not([aria-label^="Remove "]) {z-index:2;background:transparent!important;}
       .ctl-attachment-remove {z-index:5!important;pointer-events:auto!important;opacity:1!important;}
@@ -360,15 +376,21 @@ export function installCodeRunnerButtons(theme = {}) {
       surface.dataset.ctlOutputAttachment='true';
       const {run,stream}=info;
       surface.dataset.ctlOutputStream=stream;
-      const native=surface!==card;
-      if(native){for(const child of surface.children){if(!child.matches('button,.ctl-attachment-meta')&&!child.querySelector('[role="progressbar"]'))child.classList.add('ctl-attachment-native-hidden');else child.classList.remove('ctl-attachment-native-hidden');}}
+      const languageColor = ({bash:theme.bash_border ?? '#56d48b',sql:theme.sql_border ?? '#b78cff',python:theme.python_border ?? '#e5c34b'})[run.language] ?? theme.other_border ?? '#666666';
+      surface.style.setProperty('--ctl-attachment-language-color',languageColor);
+      const busy=!!surface.querySelector('[role="progressbar"],[aria-busy="true"],[role="alert"]');
+      surface.dataset.ctlAttachmentReady=String(!busy);
+      for(const child of surface.children){
+        const preserve=child.matches('button,.ctl-attachment-meta,[role="progressbar"],[role="alert"]')||child.querySelector('button,[role="progressbar"],[role="alert"]');
+        child.classList.toggle('ctl-attachment-native-hidden',!busy&&!preserve);
+      }
       let meta=surface.querySelector(':scope > .ctl-attachment-meta');
       if(!meta){meta=document.createElement('span');meta.className='ctl-attachment-meta';meta.dataset.chatgptCtlLocalUi='';surface.append(meta);}
       const command=String(run.commandPreview||run.code||'Command unavailable');
       const stamp=formatClock(new Date(run.finishedAt));const exit=run.exitCode;
       const key=JSON.stringify([stream,stamp,exit,command]);
       if(meta.dataset.key!==key){meta.dataset.key=key;meta.replaceChildren();const line=document.createElement('span');line.className='ctl-attachment-time';line.append(document.createTextNode(stamp+' · '));const status=document.createElement('span');status.textContent=`[${exit??'?'}]`;status.style.color=exit==null?'#aaa':exit===0?'#56d48b':'#ff9b9b';line.append(status);const preview=document.createElement('span');preview.className='ctl-attachment-command';preview.textContent=command;meta.append(line,preview);}
-      meta.style.visibility=surface.querySelector('[role="progressbar"]')?'hidden':'visible';
+      meta.style.visibility=busy?'hidden':'visible';
       for(const remove of card.querySelectorAll('button[aria-label^="Remove "]'))remove.classList.add('ctl-attachment-remove');
     }
   }
@@ -572,7 +594,7 @@ export function installCodeRunnerButtons(theme = {}) {
         header.append(name,controls);root.prepend(header);
       }
       if (!controls) continue;
-      if (controls.querySelector('[data-chatgpt-ctl-edit]')) {root.__ctlRefreshMonaco?.();root.__ctlRendererStatus?.();continue;}
+      if (controls.querySelector('[data-chatgpt-ctl-edit]')) {root.__ctlRefreshMonaco?.();root.__ctlRendererStatus?.();refreshShellButton(root);continue;}
       const edit = document.createElement('button');
       edit.type = 'button';
       edit.dataset.chatgptCtlEdit = lang;
@@ -735,7 +757,8 @@ export function installCodeRunnerButtons(theme = {}) {
       status.dataset.chatgptCtlRunStatus = lang;
       status.setAttribute('aria-live', 'polite');
       
-      btn.addEventListener('click', async (event) => {
+      const sessionBtn=document.createElement('button');sessionBtn.type='button';sessionBtn.dataset.ctlSessionRun=lang;sessionBtn.dataset.chatgptCtlLocalUi='true';sessionBtn.setAttribute('aria-label','Run in persistent shell');sessionBtn.hidden=true;
+      const run=async (event, btn, session=false) => {
         event.preventDefault();
         event.stopPropagation();
         if (btn.disabled) return;
@@ -747,7 +770,7 @@ export function installCodeRunnerButtons(theme = {}) {
         btn.disabled = true;
         const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2)}`;
         const live = makeStreamPanel(root);
-        live.historyTab.textContent = `${new Date().toLocaleString()} · running`;
+        live.historyTab.textContent = `${new Date().toLocaleString()} · ${session?'queued / running':'running'}`;
         activeRuns.set(runId, live);
         btn.replaceChildren();
         const spinner = document.createElement('span');
@@ -760,7 +783,7 @@ export function installCodeRunnerButtons(theme = {}) {
         const updateRunning = () => {
           status.textContent = `Started ${formatClock(startedAt)} · ${formatElapsed(performance.now() - started)}`;
           status.style.color = '';
-          live.historyTab.textContent = `${formatClock(startedAt)} · ${formatElapsed(performance.now()-started)} · running`;
+          live.historyTab.textContent = `${formatClock(startedAt)} · ${formatElapsed(performance.now()-started)} · ${session?'queued / running':'running'}`;
         };
         updateRunning();
         const ticker = setInterval(updateRunning, 200);
@@ -769,7 +792,7 @@ export function installCodeRunnerButtons(theme = {}) {
         try {
           const exec = w.__chatgptCtlRunCodeBlock;
           if (typeof exec !== 'function') throw new Error('Watcher code runner unavailable');
-          const result = await exec({ language: lang, code: source, pageUrl: location.href, runId, blockKey:blockKey(root,lang) });
+          const result = await exec({ language: lang, code: source, pageUrl: location.href, runId, blockKey:blockKey(root,lang), session });
           if (!result || !result.streams) throw new Error('Invalid runner result');
           exit = Number(result.exit_code);
           runViews.set(runId,live);
@@ -805,12 +828,16 @@ export function installCodeRunnerButtons(theme = {}) {
           btn.replaceChildren(document.createTextNode('▶'));
           btn.setAttribute('aria-label', `Run ${lang.toUpperCase()} with wcc`);
           btn.disabled = false;
+          if(session){btn.setAttribute('aria-label','Run in persistent shell');refreshShellButton(root);}
         }
-      });
+      };
+      btn.addEventListener('click',event=>void run(event,btn));
+      sessionBtn.addEventListener('click',event=>void run(event,sessionBtn,true));
       const native = controls.querySelector('button:not([data-chatgpt-ctl-run]):not([data-chatgpt-ctl-edit])');
-      if(native) { controls.style.setProperty("--ctl-native-button-size", `${native.offsetHeight || 36}px`); for (const b of [edit, btn]) b.className = native.className; }
+      if(native) { controls.style.setProperty("--ctl-native-button-size", `${native.offsetHeight || 36}px`); for (const b of [edit, btn, sessionBtn]) b.className = native.className; }
       controls.appendChild(edit);
       controls.appendChild(btn);
+      controls.appendChild(sessionBtn);refreshShellButton(root);
       controls.appendChild(status);
     }
   };

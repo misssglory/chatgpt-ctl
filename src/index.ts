@@ -1,3 +1,4 @@
+import { PersistentShell } from "./persistent-shell.mjs";
 import { codeExecution } from "./code-execution.mjs";
 /**
  * chatgpt-history-watcher
@@ -3881,6 +3882,30 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   if (hotkeyEnabled && (!/^[a-z0-9]$/.test(hotkeyKey) || keys.slice(0, -1).some(key => !allowedModifiers.has(key)))) {
     throw new Error(`Invalid snapshots.hotkey '${snapshotShortcut}' (example: Alt+Shift+H)`);
   }
+  const shells = new Map<string, PersistentShell>();
+  const shellQueues = new WeakMap<PersistentShell, Promise<unknown>>();
+  const shellCounts = new WeakMap<PersistentShell, number>();
+  runtime.context.once("close",()=>{for(const shell of shells.values())shell.close();shells.clear();});
+  await runtime.context.exposeBinding("__chatgptCtlShell", async (source, action: string) => {
+    const page=source.page, chatId=normalizeUuid(page.url());
+    if(!chatId || page.isClosed() || source.frame!==page.mainFrame() || new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin) throw new Error("Invalid shell target");
+    const hook=await loadChatHook(sql,chatId);
+    const nix=hook?.stages.find(stage=>stage.type==="build")?.nix_flake ?? hook?.nix_flake ?? false;
+    if(action==="toggle") {
+      const existing=shells.get(chatId);
+      if(existing?.alive){existing.close();shells.delete(chatId);}
+      else {
+        if(!hook)throw new Error("No hook configured");
+        const project=path.resolve(resolveFromConfig(configPath,hook.folder)), cwd=path.resolve(project,hook.child_folder||".");
+        const relative=path.relative(project,cwd);
+        if(relative.startsWith("..")||path.isAbsolute(relative)||!(await stat(cwd)).isDirectory())throw new Error("Invalid hook directory");
+        const shell=new PersistentShell(cwd,nix);shells.set(chatId,shell);
+        await shell.ready;
+      }
+    }
+    const shell=shells.get(chatId);
+    return {active:!!shell?.alive && shell.initialized,nix:shell?.alive?shell.nix:nix,pending:shell? shellCounts.get(shell)??0 : 0,configured:!!hook};
+  });
   await runtime.context.exposeBinding("__chatgptCtlRunHook", async (source, requested: string) => {
     const page = source.page;
     const chatId = normalizeUuid(page.url());
@@ -4111,7 +4136,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   // UI execution is explicitly triggered by clicking a Run button. Never
   // execute assistant-supplied code merely because it was rendered or scraped.
   await runtime.context.exposeBinding("__chatgptCtlRunCodeBlock", async (source, request: {
-    language: "bash" | "sql" | "python"; code: string; pageUrl: string; runId: string; blockKey?: string;
+    language: "bash" | "sql" | "python"; code: string; pageUrl: string; runId: string; blockKey?: string; session?: boolean;
   }) => {
     const page = source.page;
     const chatId = normalizeUuid(page.url());
@@ -4121,10 +4146,13 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(request.runId)) throw new Error("Invalid code-run identifier");
     if (typeof request.code !== "string" || !request.code.trim() || request.code.length > 200_000)
       throw new Error("Empty or excessively large code block");
+    const selectedShell = request.session ? shells.get(chatId) : undefined;
+    if(request.session && !selectedShell?.alive)throw new Error("Persistent shell is not active");
+    const execute = async () => {
     const hook = await loadChatHook(sql, chatId);
     if (!hook) throw new Error(`No chat hook configured for ${chatId}`);
     const projectDir = path.resolve(resolveFromConfig(configPath, hook.folder));
-    const cwd = path.resolve(projectDir, hook.child_folder || ".");
+    let cwd = path.resolve(projectDir, hook.child_folder || ".");
     const relative = path.relative(projectDir, cwd);
     if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("Hook child_folder escapes project folder");
     if (!(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error(`Hook working directory not found: ${cwd}`);
@@ -4137,15 +4165,15 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if (typeof request.blockKey !== "string" || request.blockKey.length > 512 || !request.blockKey) throw new Error("Invalid block key");
     if (activeCodeRunIds.has(request.runId) || await loadCodeRun(chatId, request.runId)) throw new Error("Duplicate code-run identifier");
     activeCodeRunIds.add(request.runId);
-    const startedAt = new Date().toISOString();
+    let startedAt = new Date().toISOString();
     const abort = new AbortController();
-    const timeout = setTimeout(() => abort.abort(), 120_000);
+    const timeout = request.session ? undefined : setTimeout(() => abort.abort(), 120_000);
     const isolated = process.platform === "linux";
-    const proc = Bun.spawn(isolated ? ["setsid", ...args] : args, {
+    const proc = request.session ? null : Bun.spawn(isolated ? ["setsid", ...args] : args, {
       cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe",
       env: { ...process.env, FORCE_COLOR: "1", CLICOLOR_FORCE: "1" },
     });
-    const stop = () => stopHookProcess(proc);
+    const stop = () => {if(proc)stopHookProcess(proc);};
     abort.signal.addEventListener("abort", stop, { once: true });
     // Deliver chunks to the exact browser block that initiated execution.
     // An ordinary terminal may suppress colors when pipes are used; FORCE_COLOR
@@ -4193,22 +4221,29 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       return { data: Buffer.concat(chunks), bytes, captured, truncated };
     };
     try {
-      // Begin reading both pipes before awaiting stdin to prevent deadlocks.
-      const stdout = drain(proc.stdout, "stdout");
-      const stderr = drain(proc.stderr, "stderr");
-      const write = (async () => {
-        if (!proc.stdin) throw new Error("Code runner stdin unavailable");
-        try { await proc.stdin.write(execution.source); } catch(error) { log.warn(`[code-runner] stdin: ${formatError(error)}`); } finally { proc.stdin.end(); }
-      })();
-      const [out, err] = await Promise.all([stdout, stderr, write]).then(values => [values[0], values[1]]);
-      const code = await proc.exited;
+      let out: CodeStreamRecord, err: CodeStreamRecord, code: number;
+      if(request.session){
+        const shell=selectedShell;
+        if(!shell?.alive)throw new Error("Persistent shell is not active");
+        let marker=`CTL_SQL_${request.runId}`;
+        while(execution.source.split(/\r?\n/).includes(marker))marker+="_";
+        const result=await shell.run(execution.language==="sql" ? `wcc -t sql -o --stream <<'${marker}'\n${execution.source}\n${marker}\n` : execution.source);
+        cwd=result.cwd;startedAt=result.startedAt;
+        const stream=(data:Uint8Array)=>new ReadableStream<Uint8Array>({start(controller){controller.enqueue(data);controller.close();}});
+        [out,err]=await Promise.all([drain(stream(result.stdout),"stdout"),drain(stream(result.stderr),"stderr")]);code=result.code;
+      }else{
+        if(!proc)throw new Error("Runner unavailable");
+        const stdout=drain(proc.stdout,"stdout"), stderr=drain(proc.stderr,"stderr");
+        const write=(async()=>{try{await proc.stdin.write(execution.source);}catch(error){log.warn(`[code-runner] stdin: ${formatError(error)}`);}finally{proc.stdin.end();}})();
+        [out,err]=await Promise.all([stdout,stderr,write]).then(values=>[values[0],values[1]]);code=await proc.exited;
+      }
       // Commit the new run and clear the previous automatic selections together.
       const finishedAt = new Date().toISOString();
       const {data: outData, ...outMeta} = out;
       const {data: errData, ...errMeta} = err;
       const metadata = {runId:request.runId,chatId,blockKey:request.blockKey,language:request.language,cwd,
         code:request.code,exitCode:code,stdout:outMeta,stderr:errMeta,includeStdout:true,includeStderr:true,
-        startedAt,finishedAt,state:"pending",timedOut:abort.signal.aborted};
+        startedAt,finishedAt,state:"pending",session:!!request.session,timedOut:abort.signal.aborted};
       await sql.begin(async tx => {
         await tx`SELECT pg_advisory_xact_lock(hashtextextended(${chatId + ':' + request.blockKey},0))`;
         await tx`UPDATE chat_code_runs SET metadata=metadata || jsonb_build_object(
@@ -4219,13 +4254,24 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
           VALUES(${request.runId},${chatId}::uuid,${request.blockKey},${finishedAt}::timestamptz,${tx.json(metadata)},${outData!},${errData!})`;
       });
       log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${code} stdout_bytes=${out.bytes} stderr_bytes=${err.bytes}`);
-      return { exit_code: code, cwd, nix_flake: useNixFlake, streams: {stdout: {bytes:out.bytes,truncated:out.truncated},stderr:{bytes:err.bytes,truncated:err.truncated}} };
+      return { exit_code: code, cwd, nix_flake: selectedShell?.nix ?? useNixFlake, streams: {stdout: {bytes:out.bytes,truncated:out.truncated},stderr:{bytes:err.bytes,truncated:err.truncated}} };
     } finally {
       activeCodeRunIds.delete(request.runId);
-      clearTimeout(timeout);
+      if(timeout)clearTimeout(timeout);
       abort.signal.removeEventListener("abort", stop);
       if (abort.signal.aborted) stop();
     }
+    };
+    if(!selectedShell)return execute();
+    const shell=selectedShell;
+    shellCounts.set(shell,(shellCounts.get(shell)??0)+1);
+    const task=(shellQueues.get(shell)??Promise.resolve()).then(()=>{
+      if(!shell.alive)throw new Error("Persistent shell closed before queued execution");
+      if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed before queued execution");
+      return execute();
+    });
+    shellQueues.set(shell,task.catch(()=>{}));
+    try{return await task;}finally{shellCounts.set(shell,Math.max(0,(shellCounts.get(shell)??1)-1));}
   });
   const navigation = {...normalizedNavigation(cfg.appearance?.navigation, cfg.snapshots?.hotkey), origin:new URL(cfg.chatgpt.url).origin};
   await runtime.context.exposeBinding("__ctlNavigationMessages", async (source, requested: string) => {

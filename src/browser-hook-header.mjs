@@ -12,6 +12,8 @@ export function installBrowserHookHeader(theme = {}) {
   let popupChat = "";
   let popupRun = "";
   let popupSignature = "";
+  let shellPending=false,shellError='',shellPolling=false;
+  async function pollShell(){if(shellPolling||typeof g.__chatgptCtlShell!=='function'||!activeChat())return;shellPolling=true;const url=location.href;try{const state=await g.__chatgptCtlShell('status');if(location.href===url){g.__ctlShellState={...state,url};render();}}catch{}finally{shellPolling=false;}}
   let manualPending = new Set();
   let manualErrors = new Map();
   let nativeTitle = document.title;
@@ -71,6 +73,10 @@ export function installBrowserHookHeader(theme = {}) {
     #chatgpt-ctl-hook-header[data-status="aborted"] .ctl-hook-summary { border-color:${theme.aborted ?? "#b78cff"}; color:#cbaaff; }
     #chatgpt-ctl-hook-log .ctl-hook-actions { display:flex; align-items:center; gap:8px; justify-content:space-between; flex-wrap:wrap; }
     #chatgpt-ctl-hook-log button { border:1px solid #555; border-radius:5px; background:#0009; color:inherit; padding:4px 8px; cursor:pointer; font:inherit; }
+    #chatgpt-ctl-hook-log button.ctl-hook-icon {border:0;background:transparent;color:#aaa;font-size:17px;padding:3px 7px;transition:color .18s ease;}
+    #chatgpt-ctl-hook-log button.ctl-hook-icon:hover:not(:disabled) {color:#56d48b;}
+    #chatgpt-ctl-hook-log button.ctl-hook-icon[data-active="true"] {color:#56d48b;}
+    #chatgpt-ctl-hook-log button:not(.ctl-hook-icon):hover:not(:disabled) {color:#fff;border-color:#84bfff;}
     #chatgpt-ctl-hook-log button:disabled { opacity:.5; cursor:default; }
     #chatgpt-ctl-hook-log button[aria-selected="true"] { border-color:var(--ctl-log-border); color:#fff; background:#ffffff12; }
     #chatgpt-ctl-hook-log .ctl-hook-tabs { display:flex; gap:5px; flex-wrap:wrap; padding:8px 0 2px; }
@@ -180,7 +186,8 @@ export function installBrowserHookHeader(theme = {}) {
     const stages = [...new Set([...(run ? ["download"] : []), ...current.map(e=>e.stage).filter(Boolean), ...(progress?.stage ? [progress.stage] : [])])];
     if (selectedStage !== "overview" && !stages.includes(selectedStage)) selectedStage = "overview";
     const pending = manualPending.has(chat);
-    const signature = JSON.stringify([snapshot, selectedStage, pending, manualErrors.get(chat)]);
+    const shell=g.__ctlShellState?.url===location.href?g.__ctlShellState:null;
+    const signature = JSON.stringify([snapshot, selectedStage, pending, manualErrors.get(chat),shell,shellPending,shellError]);
     if (popupSignature === signature && pane.childElementCount) return;
     popupSignature = signature;
     const oldScroll=pane.scrollTop;
@@ -190,7 +197,7 @@ export function installBrowserHookHeader(theme = {}) {
     const actions=document.createElement('div'); actions.className='ctl-hook-actions';
     const heading=document.createElement('span'); heading.textContent=`Hook logs · ${snapshot?.stats?.lines ?? 0} L · ${snapshot?.stats?.words ?? 0} W`;
     const runButton=document.createElement('button'); runButton.type='button';
-    runButton.textContent=pending?'Starting / running…':'▶ Run hook';
+    runButton.className='ctl-hook-icon';runButton.textContent=pending?'◌':'▶';runButton.setAttribute('aria-label','Run hook');
     runButton.disabled=pending || progress?.status==='running' || !snapshot?.configured || typeof g.__chatgptCtlRunHook!=='function';
     runButton.title=snapshot?.configured?'Run the configured hook on the latest assistant ZIP':'No hook configured for this chat';
     runButton.addEventListener('click',async()=>{
@@ -200,7 +207,10 @@ export function installBrowserHookHeader(theme = {}) {
       catch(error){manualErrors.set(chat,String(error));}
       finally {manualPending.delete(chat);render();}
     });
-    actions.append(heading,runButton);h.append(actions);
+    const session=document.createElement('button');session.type='button';session.className='ctl-hook-icon';session.dataset.active=String(!!shell?.active);session.textContent=shellPending?'◌':shell?.nix?'❄':'$_';session.disabled=shellPending||!shell?.configured;session.title=shell?.active?`Stop ${shell.nix?'Nix':'Bash'} session (${shell.pending} queued/running)`:`Start persistent ${shell?.nix?'Nix':'Bash'} session`;session.setAttribute('aria-label',session.title);
+    session.onclick=async()=>{if(shellPending)return;const url=location.href;shellPending=true;shellError='';render();try{const state=await g.__chatgptCtlShell('toggle');if(location.href===url)g.__ctlShellState={...state,url};}catch(e){shellError=String(e);}finally{shellPending=false;render();}};
+    const buttons=document.createElement('span');buttons.append(runButton,session);actions.append(heading,buttons);h.append(actions);
+    if(shellError){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=shellError;h.append(err);}
     if(manualErrors.has(chat)){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=manualErrors.get(chat);h.append(err);}
     const tabs=document.createElement('div');tabs.className='ctl-hook-tabs';tabs.setAttribute('role','tablist');
     for(const stage of ['overview',...stages]){
@@ -235,7 +245,7 @@ export function installBrowserHookHeader(theme = {}) {
   };
   const observer=new MutationObserver(() => { const root=document.getElementById('chatgpt-ctl-hook-header'); if (activeChat() && (!root?.isConnected || root.parentElement!==findToolbar())) render(); });
   observer.observe(document.documentElement,{childList:true,subtree:true});
-  setInterval(render, 1000);
+  setInterval(render, 1000);setInterval(()=>void pollShell(),1500);void pollShell();
   window.addEventListener('resize', () => { if (expanded) render(); });
   render();
 }

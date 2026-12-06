@@ -1601,3 +1601,12 @@ Combined per-run output reports with command and exit code, bounded concurrent p
 ### v0.1.111
 
 Output attachment cards now use green (stdout), red (stderr), or split green/red (combined) borders, with a black command preview instead of filename and O/E marks. Exit codes are independently colored. Native remove controls sit above the card overlay and remain clickable. Command previews are limited to 1024 characters for indexed runs; the attached report retains the complete source. Native upload progress remains visible.
+
+### v0.1.112 — persistent shell sessions
+
+The hook popup has borderless Play and shell toggle controls. The latter uses the build-stage Nix override or hook-wide default, starting one Bash process per chat in its configured working directory (optionally under `nix develop`). The session run button on executable blocks queues work in that process; normal Play continues using independent wcc invocations. Bash is sourced, Python runs as a child interpreter, and SQL uses wcc within the existing shell. Environment variables, shell functions and cwd survive Bash runs. Shell session output is captured in temporary files and displayed at completion, not streamed while running. The 120-second command timeout closes the session; queued commands fail if it closes. Sessions are noninteractive and do not survive watcher restarts. A sourced command can change shell behavior or exit the session; no TTY or stdin interaction is provided. Output capture retains the existing database size limit, but temporary files may grow during execution. Combined attachment borders use a continuous green-to-red gradient. Run `node tests/persistent-shell.mjs` for a real Bash regression and `python tests/browser-monaco-edit.py` for mocked browser execution routing.
+
+### v0.1.113 — execution attachment presentation
+
+- Hide native document labels and icons on recognized execution cards in drafts and history.
+- Use configured monospace font and source language color for execution timestamps; retain independent exit-code and stream colors.

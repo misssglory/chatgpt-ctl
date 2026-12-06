@@ -14,6 +14,6 @@ with sync_playwright() as p:
  page.evaluate('([id,data])=>window.__chatgptCtlHookHeaderUpdate(id,data)',[chat,state]);page.locator('.ctl-hook-summary').click()
  page.get_by_role('tab',name='1/2 custom',exact=False).click();panel=page.get_by_role('tabpanel');assert 'ONE' in panel.inner_text() and 'TWO' not in panel.inner_text() and 'OLD RUN' not in panel.inner_text();assert 'echo one' in panel.inner_text()
  page.get_by_role('tab',name='2/2 build',exact=False).click();assert 'TWO' in panel.inner_text() and 'warning' in panel.inner_text() and 'wcc build -o' in panel.inner_text();page.wait_for_timeout(1200);assert 'TWO' in panel.inner_text()
- page.get_by_role('button',name='Run hook').click();assert page.get_by_role('button',name='Starting / running…').is_disabled();page.wait_for_timeout(350);assert page.evaluate('calls')==[chat]
+ page.get_by_role('button',name='Run hook').click();assert page.get_by_role('button',name='Run hook').is_disabled();page.wait_for_timeout(350);assert page.evaluate('calls')==[chat]
  state['progress']['status']='running';page.evaluate('([id,data])=>window.__chatgptCtlHookHeaderUpdate(id,data)',[chat,state]);assert page.get_by_role('button',name='Run hook').is_disabled();b.close()
  print('stage isolation, actual command display, stderr, retained tab, manual run and running guard passed')

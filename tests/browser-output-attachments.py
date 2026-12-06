@@ -11,6 +11,15 @@ with sync_playwright() as p:
  page.evaluate('(()=>{const location='+json.dumps({'href':url,'pathname':'/c/'+chat,'origin':'https://chatgpt.com'})+';'+source+'\ninstallCodeRunnerButtons({monaco:false,always_attach_files:true,prepare_on_selection:true,open_previews:false});})()')
  page.wait_for_selector('button[aria-label="run_test-output.txt"]');page.wait_for_selector('.ctl-attachment-meta');assert page.locator('.ctl-attachment-meta').first.inner_text().find('echo test')>=0
  assert page.locator('[data-ctl-output-stream=output]').count()==1
+ # Historical resource card uses the button's parent, rather than a composer surface.
+ page.evaluate("""()=>{const host=document.createElement('div');host.id='historical';host.innerHTML='<span class="group/resource-card" style="display:inline-block;width:240px"><button aria-label="run_test-output.txt" aria-busy="false"></button><span style="position:relative;z-index:10"><svg class="text-file-document"></svg><span title="run_test-output.txt">run_test-output.txt</span><span>Document</span></span></span><span id="ordinary"><button aria-label="ordinary.txt"></button><span>Document</span></span>';document.querySelector('main').append(host);} """)
+ page.wait_for_selector('#historical .ctl-attachment-meta')
+ assert page.locator('#historical .ctl-attachment-native-hidden').evaluate('(e)=>getComputedStyle(e).display')=='none'
+ assert page.locator('#historical .ctl-attachment-time').evaluate('(e)=>getComputedStyle(e).color')=='rgb(86, 212, 139)'
+ assert 'JetBrainsMono Nerd Font' in page.locator('#historical .ctl-attachment-time').evaluate('(e)=>getComputedStyle(e).fontFamily')
+ assert page.locator('#ordinary span').is_visible()
+ assert page.locator('.ctl-run-history-nav button').first.evaluate('(e)=>getComputedStyle(e).color')=='rgb(86, 212, 139)'
+ page.locator('#historical').evaluate('(e)=>e.remove()')
  assert page.locator('.ctl-attachment-time span').evaluate('(e)=>getComputedStyle(e).color')=='rgb(86, 212, 139)'
  assert page.locator('button[aria-label="Remove run_test-output.txt"]').evaluate('(e)=>{const r=e.getBoundingClientRect();return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))}')
  page.locator('button[aria-label="run_test-output.txt"]').click();page.wait_for_timeout(250);assert not page.evaluate('Boolean(window.preview)')
