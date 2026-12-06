@@ -1,3 +1,4 @@
+import { recoverHookProgress } from "./hook-state-recovery.mjs";
 import { PersistentShell } from "./persistent-shell.mjs";
 import { codeExecution } from "./code-execution.mjs";
 /**
@@ -311,9 +312,14 @@ async function restoreHookStates(sql: Sql): Promise<void> {
   hookStateSql = sql;
   for (const row of rows) {
     const id = String(row.chat_id);
-    if (row.progress) hookProgressByChat.set(id, row.progress as HookProgress);
+    if (row.progress) {
+      const original = row.progress as HookProgress;
+      const recovered = recoverHookProgress(original, Array.isArray(row.events) ? row.events : []) as HookProgress;
+      hookProgressByChat.set(id, recovered);
+    }
     if (row.latest_zip) hookArchiveByChat.set(id, row.latest_zip as HookArchiveStatus);
     if (Array.isArray(row.events)) hookTraceByChat.set(id, row.events as HookTraceEvent[]);
+    if (row.progress && hookProgressByChat.get(id)?.status !== row.progress.status) await persistHookState(id);
     // Never claim a process from an earlier watcher is still being monitored.
     if (hookProgressByChat.get(id)?.status === "running") {
       finishHookProgress(id, "aborted", "Watcher restarted before hook completion was recorded");
@@ -3624,6 +3630,11 @@ async function runHookForZip(
     recordHookTrace(chatId, "hook stage completed", label, performance.now() - started);
     log.info(`[hook] stage FINISHED chat=${chatId} stage=${label} duration_ms=${Math.round(performance.now() - started)}`);
   }
+  // Persist success at the pipeline boundary, before caller bookkeeping or shutdown.
+  assertHookActive(hookSignal);
+  finishHookProgress(chatId, "completed");
+  await hookStateWrites.get(chatId);
+  if (hookStateDirty.has(chatId)) await persistHookState(chatId);
 }
 
 /**
@@ -3905,6 +3916,23 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     }
     const shell=shells.get(chatId);
     return {active:!!shell?.alive && shell.initialized,nix:shell?.alive?shell.nix:nix,pending:shell? shellCounts.get(shell)??0 : 0,configured:!!hook};
+  });
+  // Explicit terminal submissions share the code-block FIFO and shell environment.
+  await runtime.context.exposeBinding("__chatgptCtlShellCommand", async (source, request: {pageUrl:string;code:string}) => {
+    const page=source.page, chatId=normalizeUuid(page.url());
+    if(!chatId || page.isClosed() || source.frame!==page.mainFrame() || new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin || request.pageUrl!==page.url()) throw new Error("Invalid terminal target");
+    if(typeof request.code!=="string" || !request.code.trim() || request.code.length>200000) throw new Error("Empty or excessively large terminal command");
+    const shell=shells.get(chatId);
+    if(!shell?.alive || !shell.initialized) throw new Error("Persistent shell is not active");
+    shellCounts.set(shell,(shellCounts.get(shell)??0)+1);
+    const task=(shellQueues.get(shell)??Promise.resolve()).then(async()=>{
+      if(!shell.alive || page.isClosed() || page.url()!==request.pageUrl) throw new Error("Terminal target changed before execution");
+      const result=await shell.run(request.code);
+      const preview=(data:Buffer)=>data.subarray(0,160000).toString("utf8")+(data.length>160000?"\n[terminal preview truncated]":"");
+      return {code:result.code,cwd:result.cwd,stdout:preview(result.stdout),stderr:preview(result.stderr)};
+    });
+    shellQueues.set(shell,task.catch(()=>{}));
+    try{return await task;}finally{shellCounts.set(shell,Math.max(0,(shellCounts.get(shell)??1)-1));}
   });
   await runtime.context.exposeBinding("__chatgptCtlRunHook", async (source, requested: string) => {
     const page = source.page;
@@ -4636,7 +4664,7 @@ function startControlServer(
   };
   // ZIP-follow-up requests are fire-and-forget after the original /send has
   // succeeded. They use the same pane/gate as regular ctl sends, never a new
-  // browser context. Configuration persists per chat, including the default 2.
+  // browser context. Retries are opt-in per send.
   const zipFollowupJobs = new Map<string, { startedAt: number; remaining: number; status: string }>();
   const ensureZipFollowupTable = async () => {
     await sql`CREATE TABLE IF NOT EXISTS chat_send_zip_settings (
@@ -5207,8 +5235,7 @@ function startControlServer(
               await sql`INSERT INTO chat_send_zip_settings(chat_id,retries) VALUES(${acquiredChatId}::uuid,${body.zip_retries})
                 ON CONFLICT(chat_id) DO UPDATE SET retries=EXCLUDED.retries,updated_at=now()`;
             }
-            const saved=await sql`SELECT retries FROM chat_send_zip_settings WHERE chat_id=${acquiredChatId}::uuid`;
-            const limit=Number(saved[0]?.retries ?? 2);
+            const limit=body.zip_retries ?? 0;
             void (async () => {
               try {
                 let userId: string | undefined;
@@ -5737,6 +5764,7 @@ async function watch(cfg: Config, configPath: string) {
       log.error(`[watch] failed to save open-chat session: ${formatError(error)}`);
     }
     for (const [chatId, execution] of runningHooks) {
+      if (hookProgressByChat.get(chatId)?.status !== "running") continue;
       execution.controller.abort();
       finishHookProgress(chatId, "aborted", "Watcher stopped before hook completion");
     }
@@ -6256,6 +6284,7 @@ async function watch(cfg: Config, configPath: string) {
       log.error(`[watch] failed to save open-chat session: ${formatError(saveError)}`);
     }
     for (const [chatId, execution] of runningHooks) {
+      if (hookProgressByChat.get(chatId)?.status !== "running") continue;
       execution.controller.abort();
       finishHookProgress(chatId, "aborted", "Watcher stopped before hook completion");
     }

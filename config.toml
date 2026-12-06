@@ -1,4 +1,4 @@
-# chatgpt-history-watcher v0.1.115
+# chatgpt-history-watcher v0.1.117
 #
 # Login flow (same idea as fomo-trending-watcher):
 #   1. bun run login   → launches NORMAL Chromium with --user-data-dir=profile
@@ -37,6 +37,8 @@ selector_timeout_ms = 20000
 # Colors use #RRGGBB. Font family must be installed locally (fc-list | rg JetBrains).
 [appearance]
 enabled = true
+# Subtle mouse-following highlight on chat surfaces.
+cursor_glow = true
 
 [appearance.chat]
 background = "#000000"

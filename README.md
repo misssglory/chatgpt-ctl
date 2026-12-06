@@ -1,3 +1,7 @@
+## v0.1.116 — Best-effort UI update
+
+Full-width square composer, transparent favicon, persistent-shell terminal tab, animated Send and single deferred draft. ZIP retries default to zero when omitted. Multi-message queue, browser ZIP requirements and historical rail metadata are not implemented in this release.
+
 ## v0.1.115 — Unlimited code execution and manual Stop
 
 - Removed automatic code execution and persistent shell startup/command deadlines. Hook and browser navigation timeouts remain unchanged.
@@ -1623,3 +1627,9 @@ The hook popup has borderless Play and shell toggle controls. The latter uses th
 
 - Hide native document labels and icons on recognized execution cards in drafts and history.
 - Use configured monospace font and source language color for execution timestamps; retain independent exit-code and stream colors.
+
+### v0.1.117
+
+- Flush composer against the bottom edge; remove native footer spacer. Composer Stop uses a transparent background and the native action accent.
+- `[appearance] cursor_glow = true` (default): clipped, mouse-following highlight for composer, question bubbles, code blocks and custom popups. Set `false` to disable. Respects reduced-motion preference.
+- Persist successful hook completion at the pipeline boundary; recover terminal status from matching run trace evidence after restart. An interrupted run with no terminal evidence is still marked aborted.

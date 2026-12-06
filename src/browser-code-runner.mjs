@@ -86,6 +86,16 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-code-language="bash"] {--ctl-code-border:${theme.bash_border ?? "#56d48b"};}
       [data-ctl-code-language="sql"] {--ctl-code-border:${theme.sql_border ?? "#b78cff"};}
       [data-ctl-code-language="python"] {--ctl-code-border:${theme.python_border ?? "#e5c34b"};}
+      [data-ctl-stop-style] {background:transparent!important;box-shadow:none!important;border:0!important;color:var(--color-background-composer-primary,var(--color-text-accent,#84bfff))!important;transition:color .2s ease;}
+      [data-ctl-stop-style] svg {color:inherit!important;}
+      [data-ctl-stop-style]:hover {color:#ffd54a!important;}
+      [data-ctl-send-style], [data-ctl-wait-send] {background:transparent!important;box-shadow:none!important;border:0!important;color:var(--color-text-accent,var(--color-accent,#84bfff))!important;transition:color .2s ease,transform .2s ease;}
+      [data-ctl-send-style] svg,[data-ctl-wait-send] svg {color:inherit!important;}
+      [data-ctl-wait-send] {display:inline-flex;align-items:center;justify-content:center;flex:none;width:36px;height:36px;cursor:pointer;}
+      [data-ctl-send-style]:hover:not(:disabled),[data-ctl-wait-send]:hover:not(:disabled) {color:#ffd54a!important;animation:ctl-send-hover .65s ease-in-out infinite alternate;}
+      [data-ctl-wait-send][aria-pressed="true"] {color:#ffd54a!important;}
+      @keyframes ctl-send-hover {from{transform:translateY(0)}to{transform:translateY(-3px)}}
+      @media(prefers-reduced-motion:reduce){[data-ctl-send-style]:hover,[data-ctl-wait-send]:hover{animation:none!important;}}
       #ctl-output-progress {display:inline-flex;align-items:center;gap:5px;flex:none;white-space:nowrap;font:11px monospace;color:${theme.active ?? "#84bfff"};padding-inline:4px;}
       #ctl-output-progress:not([data-error="true"])::before {content:'';width:9px;height:9px;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;animation:chatgpt-ctl-run-spin .8s linear infinite;}
       #ctl-output-progress[data-error="true"] {color:${theme.stderr ?? "#ff9b9b"};}
@@ -336,6 +346,34 @@ export function installCodeRunnerButtons(theme = {}) {
   const flushPending=async()=>{clearTimeout(draftTimer);if(flushing)await flushing;await reconcileDraft(true);};
   w.__chatgptCtlFlushPendingCodeOutputs=flushPending;
   const sendSelector='button[data-testid="send-button"], button[aria-label="Send message" i], button[aria-label="Send" i], button[data-composer-navigation-target="send"]';
+  const stopSelector='button[data-testid="stop-button"],button[data-composer-navigation-target="stop"],button[aria-label="Stop generating" i],button[aria-label="Stop streaming" i],button[aria-label="Stop response" i],button[aria-label="Stop" i]';
+  const visibleControl=b=>b.getClientRects().length&&!b.closest('[inert],[data-app-shell-active-page="false"]')&&getComputedStyle(b).visibility!=='hidden';
+  let delayed=null, idleSince=0;
+  function updateDelayedSend(){
+    const scope=draftScope(),editor=composer();
+    if(delayed&&(delayed.url!==location.href||!scope||!editor)){delayed=null;idleSince=0;}
+    for(const old of document.querySelectorAll('[data-ctl-wait-send]'))if(!scope?.contains(old))old.remove();
+    if(!scope)return;
+    const send=[...scope.querySelectorAll(sendSelector)].find(visibleControl);
+    const stop=[...scope.querySelectorAll(stopSelector)].find(visibleControl);
+    if(send){send.dataset.ctlSendStyle='';delete send.dataset.ctlStopStyle;}
+    if(stop){stop.dataset.ctlStopStyle='';delete stop.dataset.ctlSendStyle;}
+    const anchor=send||stop;
+    let wait=scope.querySelector('[data-ctl-wait-send]');
+    if(!anchor){wait?.remove();idleSince=0;return;}
+    if(!wait){wait=document.createElement('button');wait.type='button';wait.dataset.ctlWaitSend='';wait.dataset.chatgptCtlLocalUi='';wait.innerHTML='<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="12" r="8"/><path d="M11 7v5l3 2M17 5l4-3m0 0v5m0-5h-5"/></svg>';wait.onclick=()=>{if(delayed){delayed=null;idleSince=0;}else if(composer()?.textContent?.trim()||draftScope()?.querySelector('button[aria-label^="Remove "]')){delayed={url:location.href};idleSince=0;}updateDelayedSend();};}
+    if(wait.nextElementSibling!==anchor)anchor.before(wait);
+    wait.setAttribute('aria-pressed',String(!!delayed));wait.setAttribute('aria-label',delayed?'Cancel queued message':'Send after current response');wait.title=delayed?'Cancel queued message (draft remains editable)':'Send after current response finishes';
+    if(!delayed)return;
+    if(!editor.textContent?.trim()&&!scope.querySelector('button[aria-label^="Remove "]')){delayed=null;idleSince=0;return;}
+    if(stop||!send||send.disabled||send.getAttribute('aria-disabled')==='true'||sending||draftBusy){idleSince=0;return;}
+    if(!idleSince){idleSince=Date.now();return;}
+    if(Date.now()-idleSince<800)return;
+    delayed=null;idleSince=0;wait.setAttribute('aria-pressed','false');send.click();
+  }
+  // Manual sending always cancels a queued send, avoiding duplicate submission.
+  document.addEventListener('click',e=>{if(e.target?.closest?.(sendSelector)&&draftScope()?.contains(e.target)){delayed=null;idleSince=0;}},true);
+  document.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.isComposing&&composer()?.contains(e.target)){delayed=null;idleSince=0;}},true);
   let replaying=false;
   const userIds=()=>new Set([...document.querySelectorAll('[data-conversation-role="user"], [data-message-author-role="user"]')].map(e=>e.closest('[data-turn-key],[data-message-id],[data-chatgpt-search-unit-key]')?.getAttribute('data-turn-key')||e.closest('[data-message-id]')?.getAttribute('data-message-id')||e.getAttribute('data-chatgpt-search-unit-key')||e.closest('[data-chatgpt-search-message-ids]')?.getAttribute('data-chatgpt-search-message-ids')).filter(Boolean));
   async function submitWithOutputs(){
@@ -980,7 +1018,7 @@ export function installCodeRunnerButtons(theme = {}) {
   }, true);
   const init = () => {
     observer.observe(document.documentElement, { childList: true, subtree: true });
-    decorate();void restorePending();setInterval(schedule,2000);
+    decorate();void restorePending();setInterval(schedule,2000);updateDelayedSend();setInterval(updateDelayedSend,300);
     let scrollTimer;
     document.addEventListener('scroll',event=>{if(event.target?.closest?.('[data-chatgpt-ctl-local-ui]'))return;clearTimeout(scrollTimer);scrollTimer=setTimeout(()=>{if(!restoring)void restorePending();},180);},{capture:true,passive:true});
   };

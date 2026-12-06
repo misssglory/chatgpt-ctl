@@ -11,6 +11,7 @@ export function normalizedChatTheme(raw = {}) {
   const log = hook.log ?? {};
   const theme = {
     enabled: raw.enabled ?? false,
+    cursor_glow: raw.cursor_glow ?? true,
     background: chat.background ?? raw.background ?? '#000000',
     question_background: user.background ?? raw.question_background ?? '#000000',
     question_border: user.border ?? raw.question_border ?? '#923943',
@@ -38,6 +39,7 @@ export function normalizedChatTheme(raw = {}) {
   for (const [name,value,max] of [['composer.border_width',theme.composer_border_width,8],['code.border_width',theme.code.border_width,8],['hook.log.border_width',theme.hook.border_width,8],['hook.log.opacity',theme.hook.opacity,1],['hook.log.blur',theme.hook.blur,64]]) {
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > max) throw new Error(`appearance.${name} must be 0..${max}`);
   }
+  if (typeof theme.cursor_glow !== 'boolean') throw new Error('appearance.cursor_glow must be boolean');
   if (typeof theme.enabled !== 'boolean') throw new Error('appearance.enabled must be boolean');
   for (const key of ['background', 'question_background', 'question_border']) {
     if (typeof theme[key] !== 'string' || !HEX.test(theme[key]))
@@ -103,11 +105,38 @@ main form [data-composer-surface-variant],
 main form [class*="bg-token-bg-primary"]:has(#prompt-textarea) {
   background: linear-gradient(155deg, rgba(255,255,255,.065), transparent 55%), color-mix(in srgb, ${options.composer_background} ${options.composer_opacity * 100}%, transparent) !important;
   border: ${options.composer_border_width}px solid ${options.composer_border} !important;
-  border-radius: 18px !important;
+  border-radius: 0 !important;
+  width: 100% !important;
+  max-width: 100% !important;
   backdrop-filter: blur(${options.composer_blur}px) saturate(135%) !important;
   box-shadow: inset 0 1px 0 rgba(255,255,255,.09), 0 5px 22px rgba(0,0,0,.3) !important;
   box-sizing: border-box !important;
 }
+${options.full_width ? `
+main[data-app-shell-main-surface] [data-pip-obstacle="thread-footer"] {padding-inline:0!important;}
+main[data-app-shell-main-surface] [data-chatgpt-composer],
+main[data-app-shell-main-surface] [data-chatgpt-composer] [data-composer-surface-variant] {width:100%!important;max-width:100%!important;margin-inline:0!important;}
+` : ''}
+/* The native footer reserves space below the composer via its pseudo-element. */
+main[data-app-shell-main-surface] [data-thread-scroll-footer="true"] {
+  --thread-composer-bottom-inset: 0px !important;
+  padding-bottom: 0 !important;
+  margin-bottom: 0 !important;
+}
+main[data-app-shell-main-surface] [data-thread-scroll-footer="true"]::after {
+  content: none !important;
+  height: 0 !important;
+  display: none !important;
+}
+main[data-app-shell-main-surface] :is(.thread-composer-column,[data-pip-obstacle="thread-footer"],[data-chatgpt-composer]) {
+  padding-bottom: 0 !important;
+  margin-bottom: 0 !important;
+}
+${options.cursor_glow ? `
+:root { --ctl-cursor-glow-enabled: 1; }
+[data-ctl-cursor-glow] {position:fixed;inset:0;pointer-events:none;z-index:2147483645;display:none;background:radial-gradient(circle 180px at var(--ctl-glow-x) var(--ctl-glow-y),color-mix(in srgb,var(--ctl-glow-color) 20%,transparent),transparent 100%);}
+@media (prefers-reduced-motion: reduce) {[data-ctl-cursor-glow] {display:none!important;}}
+` : ''}
 /* Override the native surface tokens and its overlay layers in both mounted chat layouts. */
 main [data-composer-surface-variant] {
   --color-background-composer-surface: transparent !important;
@@ -154,5 +183,27 @@ export function installChatTheme(css) {
     if (style.textContent !== css) style.textContent = css;
   };
   apply();
+  // Single viewport overlay, clipped to the hovered surface. Native opaque
+  // Monaco layers cannot obscure it; pointer events never hit the overlay.
+  if (!window.__ctlCursorGlowInstalled) {
+    window.__ctlCursorGlowInstalled = true;
+    let glow, frame = 0, target, x = 0, y = 0;
+    const selector = '[data-ctl-code-language], [data-user-message-bubble="true"], .bubble-vBnidZ, [data-composer-surface-variant], [class*="ComposerLayoutRoot-"], #chatgpt-ctl-hook-log, #ctl-question-preview, #ctl-message-queue';
+    const hide = () => {target = null; if (glow) glow.style.display = 'none';};
+    const render = () => {
+      frame = 0;
+      if (!target?.isConnected || !document.body || !getComputedStyle(document.documentElement).getPropertyValue('--ctl-cursor-glow-enabled').trim()) {hide();return;}
+      const r = target.getBoundingClientRect();
+      if (x < r.left || x > r.right || y < r.top || y > r.bottom) {hide();return;}
+      if (!glow?.isConnected) {glow=document.createElement('div');glow.dataset.ctlCursorGlow='';glow.dataset.chatgptCtlLocalUi='';glow.setAttribute('aria-hidden','true');document.body.append(glow);}
+      const style=getComputedStyle(target);
+      const color=style.getPropertyValue('--ctl-code-border').trim() || style.getPropertyValue('--ctl-log-border').trim() || style.borderTopColor || '#923943';
+      glow.style.setProperty('--ctl-glow-x',`${x}px`);glow.style.setProperty('--ctl-glow-y',`${y}px`);glow.style.setProperty('--ctl-glow-color',color);
+      glow.style.clipPath=`inset(${Math.max(0,r.top)}px ${Math.max(0,innerWidth-r.right)}px ${Math.max(0,innerHeight-r.bottom)}px ${Math.max(0,r.left)}px round ${style.borderTopLeftRadius})`;
+      glow.style.display='block';
+    };
+    document.addEventListener('pointermove',event=>{x=event.clientX;y=event.clientY;target=event.target?.closest?.(selector);if(!frame)frame=requestAnimationFrame(render);},{passive:true});
+    document.addEventListener('pointerleave',hide);window.addEventListener('blur',hide);document.addEventListener('scroll',hide,true);
+  }
   if (!document.head) document.addEventListener('DOMContentLoaded', apply, { once: true });
 }

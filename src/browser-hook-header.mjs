@@ -13,6 +13,22 @@ export function installBrowserHookHeader(theme = {}) {
   let popupRun = "";
   let popupSignature = "";
   let shellPending=false,shellError='',shellPolling=false;
+  const terminals=new Map();
+  const terminalFor=chat=>{if(!terminals.has(chat))terminals.set(chat,{draft:'',lines:[],pending:0,revision:0,history:[],cursor:0});return terminals.get(chat);};
+  function terminalPanel(chat,shell){
+    const state=terminalFor(chat), panel=document.createElement('div');panel.className='ctl-terminal';
+    const output=document.createElement('div');output.className='ctl-terminal-output';output.setAttribute('role','log');
+    for(const entry of state.lines){const line=document.createElement('pre');line.className=entry.kind;line.textContent=entry.text;output.append(line);}
+    if(!state.lines.length)output.textContent='Persistent '+(shell.nix?'Nix':'Bash')+' session ready.';
+    const form=document.createElement('form');const input=document.createElement('textarea');input.className='ctl-terminal-input';input.rows=2;input.placeholder='Shell command (Enter to run; Shift+Enter for newline)';input.setAttribute('aria-label','Terminal command');input.value=state.draft;
+    input.oninput=()=>{state.draft=input.value;};
+    const submit=document.createElement('button');submit.type='submit';submit.className='ctl-hook-icon';submit.textContent='▶';submit.setAttribute('aria-label','Run terminal command');submit.disabled=typeof g.__chatgptCtlShellCommand!=='function';
+    const pending=document.createElement('span');pending.textContent=state.pending?state.pending+' queued / running':'';
+    const append=(kind,text)=>{if(text)state.lines.push({kind,text});while(state.lines.length>100)state.lines.shift();state.revision++;};
+    form.onsubmit=async e=>{e.preventDefault();const code=input.value;if(!code.trim()||submit.disabled||activeChat()!==chat)return;const url=location.href;state.draft='';input.value='';state.history.push(code);if(state.history.length>100)state.history.shift();state.cursor=state.history.length;state.pending++;append('ctl-hook-command','$ '+code);popupSignature='';render();try{const result=await g.__chatgptCtlShellCommand({pageUrl:url,code});append('ctl-terminal-stdout',result.stdout);append('ctl-hook-stderr',result.stderr);append(result.code===0?'ctl-terminal-success':'ctl-hook-stderr','exit ['+result.code+'] · '+result.cwd);}catch(error){append('ctl-hook-stderr',String(error));}finally{state.pending--;state.revision++;popupSignature='';render();}};
+    input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();e.stopPropagation();form.requestSubmit();}else if((e.key==='ArrowUp'||e.key==='ArrowDown')&&!e.shiftKey&&!input.value.includes('\n')&&state.history.length){e.preventDefault();state.cursor=Math.max(0,Math.min(state.history.length,state.cursor+(e.key==='ArrowUp'?-1:1)));input.value=state.history[state.cursor]||'';state.draft=input.value;}};
+    form.append(input,submit,pending);panel.append(output,form);return panel;
+  }
   async function pollShell(){if(shellPolling||typeof g.__chatgptCtlShell!=='function'||!activeChat())return;shellPolling=true;const url=location.href;try{const state=await g.__chatgptCtlShell('status');if(location.href===url){g.__ctlShellState={...state,url};render();}}catch{}finally{shellPolling=false;}}
   let manualPending = new Set();
   let manualErrors = new Map();
@@ -31,7 +47,7 @@ export function installBrowserHookHeader(theme = {}) {
     const colors={running:theme.running||'#c49c47',generating:'#84bfff',loading:'#b78cff',failed:theme.failed||'#b7545e',aborted:theme.aborted||'#b78cff',completed:theme.completed||'#56d48b',idle:theme.idle||'#73b5e0'};
     const canvas=document.createElement('canvas');canvas.width=32;canvas.height=32;
     const ctx=canvas.getContext('2d');if(!ctx)return;
-    ctx.fillStyle='#080808';ctx.beginPath();ctx.roundRect(0,0,32,32,7);ctx.fill();ctx.strokeStyle=colors[state];ctx.lineWidth=3;ctx.beginPath();ctx.arc(16,16,11,0,Math.PI*2);ctx.stroke();
+    ctx.clearRect(0,0,32,32);ctx.strokeStyle=colors[state];ctx.lineWidth=3;ctx.beginPath();ctx.arc(16,16,11,0,Math.PI*2);ctx.stroke();
     ctx.fillStyle=colors[state];ctx.beginPath();ctx.arc(16,16,5,0,Math.PI*2);ctx.fill();
     if(!link){link=document.createElement('link');link.id=id;link.rel='icon';link.type='image/png';link.setAttribute('sizes','32x32');}
     link.href=canvas.toDataURL('image/png');link.dataset.status=state;document.head?.append(link);tabIconState=state;
@@ -85,6 +101,11 @@ export function installBrowserHookHeader(theme = {}) {
     #chatgpt-ctl-hook-log .ctl-hook-command { color:#b9d8fc; border:1px solid #414a55; padding:7px; border-radius:5px; background:#0008; }
     #chatgpt-ctl-hook-log .ctl-hook-stderr { color:#ff9b9b; }
     #chatgpt-ctl-hook-log .ctl-hook-log-line { margin:2px 0; }
+    #chatgpt-ctl-hook-log .ctl-terminal {font:12px/1.45 "JetBrainsMono Nerd Font","JetBrains Mono",monospace;background:#000;}
+    #chatgpt-ctl-hook-log .ctl-terminal-output {min-height:80px;max-height:28vh;overflow:auto;padding:6px;white-space:pre-wrap;overflow-wrap:anywhere;}
+    #chatgpt-ctl-hook-log .ctl-terminal form {display:flex;align-items:center;gap:6px;padding:6px;border-top:1px solid #444;}
+    #chatgpt-ctl-hook-log .ctl-terminal-input {flex:1;min-width:0;background:#000;color:#ddd;border:1px solid #555;border-radius:4px;padding:6px;font:inherit;resize:vertical;}
+    #chatgpt-ctl-hook-log .ctl-terminal-success {color:#56d48b;}
     #chatgpt-ctl-hook-log .ctl-hook-log-time { color:#81909b; }
   `;
   (document.head || document.documentElement).append(style);
@@ -178,21 +199,24 @@ export function installBrowserHookHeader(theme = {}) {
     const chat = activeChat();
     const run = progress?.started_at || "";
     if (popupChat !== chat || popupRun !== run) {
-      selectedStage = "overview"; popupChat = chat; popupRun = run; popupSignature = "";
+      if(popupChat!==chat||selectedStage!=="terminal")selectedStage = "overview"; popupChat = chat; popupRun = run; popupSignature = "";
     }
     const events = snapshot?.events || [];
     // Legacy persisted events remain visible in Overview; only new events
     // carry unambiguous run/stage identity. Never mix output from older runs.
     const current = events.filter(e => run && e.run_started_at === run);
     const stages = [...new Set([...(run ? ["download"] : []), ...current.map(e=>e.stage).filter(Boolean), ...(progress?.stage ? [progress.stage] : [])])];
-    if (selectedStage !== "overview" && !stages.includes(selectedStage)) selectedStage = "overview";
     const pending = manualPending.has(chat);
     const shell=g.__ctlShellState?.url===location.href?g.__ctlShellState:null;
-    const signature = JSON.stringify([snapshot, selectedStage, pending, manualErrors.get(chat),shell,shellPending,shellError]);
+    if(shell?.active)stages.push('terminal');
+    if (selectedStage !== "overview" && !stages.includes(selectedStage)) selectedStage = "overview";
+    const signature = JSON.stringify([snapshot, selectedStage, pending, manualErrors.get(chat),shell,shellPending,shellError,selectedStage==='terminal'?terminalFor(chat).revision:0]);
     if (popupSignature === signature && pane.childElementCount) return;
     popupSignature = signature;
     const oldScroll=pane.scrollTop;
     const wasNearBottom=pane.scrollHeight-pane.scrollTop-pane.clientHeight<45;
+    const focused=pane.querySelector('.ctl-terminal-input')===document.activeElement;
+    const oldInput=pane.querySelector('.ctl-terminal-input');const selection=focused?[oldInput.selectionStart,oldInput.selectionEnd]:null;
     pane.replaceChildren();
     const h=document.createElement('div'); h.className='ctl-hook-log-head';
     const actions=document.createElement('div'); actions.className='ctl-hook-actions';
@@ -209,7 +233,7 @@ export function installBrowserHookHeader(theme = {}) {
       finally {manualPending.delete(chat);render();}
     });
     const session=document.createElement('button');session.type='button';session.className='ctl-hook-icon';session.dataset.active=String(!!shell?.active);session.textContent=shellPending?'◌':shell?.nix?'❄':'$_';session.disabled=shellPending||!shell?.configured;session.title=shell?.active?`Stop ${shell.nix?'Nix':'Bash'} session (${shell.pending} queued/running)`:`Start persistent ${shell?.nix?'Nix':'Bash'} session`;session.setAttribute('aria-label',session.title);
-    session.onclick=async()=>{if(shellPending)return;const url=location.href;shellPending=true;shellError='';render();try{const state=await g.__chatgptCtlShell('toggle');if(location.href===url)g.__ctlShellState={...state,url};}catch(e){shellError=String(e);}finally{shellPending=false;render();}};
+    session.onclick=async()=>{if(shellPending)return;const url=location.href;shellPending=true;shellError='';render();try{const state=await g.__chatgptCtlShell('toggle');if(location.href===url){g.__ctlShellState={...state,url};if(state.active){terminals.delete(chat);selectedStage='terminal';}}}catch(e){shellError=String(e);}finally{shellPending=false;render();}};
     const buttons=document.createElement('span');buttons.append(runButton,session);actions.append(heading,buttons);h.append(actions);
     if(shellError){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=shellError;h.append(err);}
     if(manualErrors.has(chat)){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=manualErrors.get(chat);h.append(err);}
@@ -220,12 +244,13 @@ export function installBrowserHookHeader(theme = {}) {
       const last=rows.at(-1);
       const terminal=rows.findLast(e=>/^hook (stage completed|stage skipped|failed|aborted|completed)$/.test(e.label));
       const state=stage==='overview'?'':terminal?.label.includes('skipped')?' · skipped':terminal?.label.includes('failed')?' · failed':terminal?.label.includes('aborted')?' · aborted':terminal?' · ✓':progress?.stage===stage&&progress.status==='running'?' · running':stage==='download'&&rows.some(e=>e.label==='ZIP downloaded')?' · ✓':'';
-      tab.textContent=(stage==='overview'?'Overview':stage)+state;
+      tab.textContent=(stage==='overview'?'Overview':stage==='terminal'?'Terminal':stage)+state;
       if(last)tab.title=new Date(last.at).toLocaleString();
       tab.addEventListener('click',()=>{selectedStage=stage;popupSignature='';render();if(pane)pane.scrollTop=0;});tabs.append(tab);
     }
     h.append(tabs);pane.append(h);
     const content=document.createElement('div');content.setAttribute('role','tabpanel');
+    if(selectedStage==='terminal'&&shell?.active){content.append(terminalPanel(chat,shell));pane.append(content);const out=content.querySelector('.ctl-terminal-output');out.scrollTop=out.scrollHeight;if(focused){const input=content.querySelector('textarea');input.focus({preventScroll:true});if(selection)input.setSelectionRange(...selection);}return;}
     const shown=selectedStage==='overview'?events.filter(e=>!['stdout','stderr','command','hook command output'].includes(e.label)):current.filter(e=>e.stage===selectedStage);
     if(!shown.length)content.textContent=selectedStage==='overview'?'No hook events yet':'No recorded output for this stage';
     for(const e of shown){

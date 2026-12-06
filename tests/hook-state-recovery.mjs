@@ -1,0 +1,10 @@
+import assert from 'node:assert/strict';
+import {recoverHookProgress} from '../src/hook-state-recovery.mjs';
+const p={status:'running',started_at:'a',stage:'build'};
+const e={label:'hook completed',run_started_at:'a',at:'b'};
+assert.equal(recoverHookProgress(p,[e]).status,'completed');
+assert.equal(recoverHookProgress(p,[{...e,run_started_at:'old'}]).status,'running');
+assert.equal(recoverHookProgress({...p,status:'aborted',error:'Watcher restarted before hook completion was recorded'},[e]).status,'completed');
+assert.equal(recoverHookProgress({...p,status:'aborted',error:'operator cancelled'},[e]).status,'aborted');
+assert.equal(recoverHookProgress({...p,status:'completed'},[]).status,'completed');
+console.log('hook recovery tests passed');
