@@ -30,3 +30,8 @@ assert.throws(()=>normalizedChatTheme({cursor_glow:'yes'}),/cursor_glow must be 
 assert.match(chatThemeCss({enabled:true}),/--ctl-cursor-glow-enabled: 1/);
 assert.doesNotMatch(chatThemeCss({enabled:true,cursor_glow:false}),/--ctl-cursor-glow-enabled/);
 assert.match(chatThemeCss({enabled:true}),/--thread-composer-bottom-inset: 0px/);
+
+assert.equal(normalizedChatTheme().question_border,'#ffffff');
+assert.equal(normalizedChatTheme().question_text_accent,false);
+assert.equal(normalizedChatTheme({user_message:{text_accent:true}}).question_text_accent,true);
+assert.throws(()=>normalizedChatTheme({user_message:{text_accent:'yes'}}));

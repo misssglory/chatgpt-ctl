@@ -88,7 +88,7 @@ enum Commands {
         /// After sending, request a project ZIP if the assistant finishes without downloadable artifacts.
         #[arg(long = "zip-followup", conflicts_with = "draft")]
         zip_followup: bool,
-        /// Store per-chat ZIP follow-up retry count (default: 2, max: 20).
+        /// ZIP follow-up retry count (default: 0, max: 20).
         #[arg(long = "zip-retries", value_parser = clap::value_parser!(i32))]
         zip_retries: Option<i32>,
         /// Gate a send on the prior response: none (default), wait-for-answer, or wait-for-hook (includes build-log replies).

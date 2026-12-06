@@ -1,4 +1,4 @@
-# chatgpt-history-watcher v0.1.117
+# chatgpt-history-watcher v0.1.120
 #
 # Login flow (same idea as fomo-trending-watcher):
 #   1. bun run login   → launches NORMAL Chromium with --user-data-dir=profile
@@ -49,8 +49,10 @@ full_width = true
 edge_margin = 8
 
 [appearance.user_message]
+# Apply border accent to question text (false preserves native text color).
+text_accent = false
 background = "#000000"
-border = "#923943"
+border = "#ffffff"
 border_width = 1
 
 [appearance.composer]
@@ -107,7 +109,7 @@ enabled = true
 rail = true
 in_editors = false
 side = "left"
-color = "#923943"
+color = "#ffffff"
 muted = "#666666"
 
 [appearance.navigation.hotkeys]

@@ -22,6 +22,7 @@ with sync_playwright() as p:
  page.locator('#historical').evaluate('(e)=>e.remove()')
  assert page.locator('.ctl-attachment-time span').evaluate('(e)=>getComputedStyle(e).color')=='rgb(86, 212, 139)'
  assert page.locator('button[aria-label="Remove run_test-output.txt"]').evaluate('(e)=>{const r=e.getBoundingClientRect();return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))}')
+ page.locator('.ctl-attachment-command').evaluate('(e)=>e.textContent="long command\\n".repeat(80)');page.locator('button[aria-label="run_test-output.txt"]').hover();page.mouse.wheel(0,200);page.wait_for_function('document.querySelector(".ctl-attachment-command").scrollTop>0');assert page.locator('.ctl-attachment-command').evaluate('(e)=>getComputedStyle(e).scrollbarWidth')=='none'
  page.locator('button[aria-label="run_test-output.txt"]').click();page.wait_for_timeout(250);assert not page.evaluate('Boolean(window.preview)')
  page.locator('.stream-share').last.click();page.wait_for_function("!document.querySelector('button[aria-label=\"run_test-output.txt\"]')");page.wait_for_selector('button[aria-label="run_test-stdout.txt"]')
  page.locator('.stream-share').first.click();page.wait_for_function("!document.querySelector('button[aria-label=\"run_test-stdout.txt\"]')");assert page.evaluate('calls').__len__()>=3

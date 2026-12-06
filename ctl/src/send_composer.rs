@@ -38,10 +38,10 @@ pub async fn compose(client: &Client) -> Result<Option<Draft>> {
         panes.push(Pane { id, title, history: history(client, id).await?, cursor: 0 });
     }
     let mut selected = focused.and_then(|id| panes.iter().position(|p|p.id==id)).unwrap_or(0);
-    client.batch_execute("CREATE TABLE IF NOT EXISTS chat_send_zip_settings (chat_id uuid PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, retries integer NOT NULL DEFAULT 2 CHECK(retries BETWEEN 0 AND 20), updated_at timestamptz NOT NULL DEFAULT now())").await?;
+    client.batch_execute("CREATE TABLE IF NOT EXISTS chat_send_zip_settings (chat_id uuid PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, retries integer NOT NULL DEFAULT 0 CHECK(retries BETWEEN 0 AND 20), updated_at timestamptz NOT NULL DEFAULT now())").await?;
     let mut retries = Vec::new();
     for p in &panes {
-        let count = client.query_opt("SELECT retries FROM chat_send_zip_settings WHERE chat_id=$1", &[&p.id]).await?.map(|r|r.get::<_, i32>(0)).unwrap_or(2);
+        let count = client.query_opt("SELECT retries FROM chat_send_zip_settings WHERE chat_id=$1", &[&p.id]).await?.map(|r|r.get::<_, i32>(0)).unwrap_or(0);
         retries.push(count);
     }
     let mut chat_status = readiness(panes[selected].id);

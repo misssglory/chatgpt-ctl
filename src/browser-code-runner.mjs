@@ -20,7 +20,7 @@ export function installCodeRunnerButtons(theme = {}) {
   const rawLanguage = root => {
     const code = originalCodeOf(root);
     const label = languageLabel(root);
-    const candidates = [root.getAttribute('data-language'), root.getAttribute('data-code-language'), code?.getAttribute('data-language'), code?.getAttribute('data-code-language'), /language-([a-z0-9_+#.-]+)/i.exec(code?.className || '')?.[1], label?.getAttribute('data-code-language'), label?.textContent];
+    const candidates = [root.getAttribute('data-language'), root.getAttribute('data-code-language'), code?.getAttribute('data-language'), code?.getAttribute('data-code-language'), /language-([a-z0-9_+#.-]+)/i.exec(code?.className || '')?.[1], label?.getAttribute('data-code-language'), label?.textContent, root.dataset.ctlCodeLanguage];
     const labels=candidates.map(x=>String(x||'').trim().toLowerCase());
     return labels.find(x=>canonicalLanguage(x)) || labels.find(x=>/^[a-z0-9_+#.-]{1,32}$/.test(x)) || 'plaintext';
   };
@@ -96,8 +96,17 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-wait-send][aria-pressed="true"] {color:#ffd54a!important;}
       @keyframes ctl-send-hover {from{transform:translateY(0)}to{transform:translateY(-3px)}}
       @media(prefers-reduced-motion:reduce){[data-ctl-send-style]:hover,[data-ctl-wait-send]:hover{animation:none!important;}}
-      #ctl-output-progress {display:inline-flex;align-items:center;gap:5px;flex:none;white-space:nowrap;font:11px monospace;color:${theme.active ?? "#84bfff"};padding-inline:4px;}
+      [data-ctl-zip-retries] {display:inline-flex;align-items:center;gap:3px;white-space:nowrap;font:inherit;font-size:var(--text-sm,14px);color:var(--app-color-text-foreground-secondary,#aaa);}
+      [data-ctl-zip-retries] {position:relative;}
+      [data-ctl-zip-retries] button {border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;}
+      .ctl-zip-slider {position:absolute;bottom:100%;right:0;z-index:100;background:#151515;border:1px solid #555;border-radius:8px;padding:12px;width:210px;}
+      .ctl-zip-slider[hidden] {display:none!important;}
+      .ctl-zip-slider input {width:100%;accent-color:currentColor;}
+      [data-ctl-zip-retries][data-busy="true"] {color:#ffd54a;}
+      #ctl-output-progress {display:inline-flex;align-items:center;gap:5px;flex:none;white-space:nowrap;font:inherit;font-size:var(--text-sm,14px);align-self:center;color:${theme.active ?? "#84bfff"};padding-inline:4px;}
       #ctl-output-progress:not([data-error="true"])::before {content:'';width:9px;height:9px;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;animation:chatgpt-ctl-run-spin .8s linear infinite;}
+      #ctl-output-progress[data-running="true"] {cursor:pointer;}
+      #ctl-output-progress[data-running="true"]:hover {filter:brightness(1.4);}
       #ctl-output-progress[data-error="true"] {color:${theme.stderr ?? "#ff9b9b"};}
       .ctl-run-history {margin:0;border:0;border-top:1px solid var(--ctl-code-border);border-radius:0 0 7px 7px;background:#000;}
       .ctl-run-history-nav {display:flex;gap:4px;overflow-x:auto;padding:6px;}
@@ -132,7 +141,8 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-code-language] .ctl-run-history-nav button, [data-ctl-code-language] [data-chatgpt-ctl-run-status] {font-family:${uiMono}!important;color:var(--ctl-code-border)!important;}
       .ctl-attachment-meta {position:absolute;inset:1px;display:flex;flex-direction:column;gap:4px;padding:8px 7px 5px;overflow:hidden;border-radius:inherit;background:#000;pointer-events:none;z-index:1;font:11px/1.3 ${uiMono};color:#ddd;box-sizing:border-box;}
       .ctl-attachment-time {flex:none;white-space:nowrap;font-size:10px;padding-right:10px;color:var(--ctl-attachment-language-color,#666666);font-family:${uiMono}!important;}
-      .ctl-attachment-command {flex:1;min-height:0;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere;}
+      .ctl-attachment-command {flex:1;min-height:0;overflow:auto;scrollbar-width:none;white-space:pre-wrap;overflow-wrap:anywhere;}
+      .ctl-attachment-command::-webkit-scrollbar {display:none;}
       [data-ctl-output-attachment] > button[aria-label]:not([aria-label^="Remove "]) {z-index:2;background:transparent!important;}
       .ctl-attachment-remove {z-index:5!important;pointer-events:auto!important;opacity:1!important;}
       @keyframes chatgpt-ctl-run-spin { to { transform: rotate(360deg); } }
@@ -232,22 +242,34 @@ export function installCodeRunnerButtons(theme = {}) {
     w.__ctlOutputLoading=Boolean(label&&!error);
     renderRestoreProgress();
   }
+  w.__ctlCodeExecutionStarted=(id,at)=>{const run=activeRuns.get(id);if(run&&run.pageUrl===location.href){run.startedMs=at;renderRestoreProgress();}};
+  let lastRunningJump=null;
+  function jumpRunningCode(shellOnly=false){
+    const runs=[...activeRuns.entries()].filter(([,r])=>r.pageUrl===location.href&&r.startedMs&&(!shellOnly||r.session));
+    if(!runs.length)return;
+    const [id,run]=runs[(runs.findIndex(([id])=>id===lastRunningJump)+1)%runs.length];lastRunningJump=id;
+    if(run.root?.isConnected){w.__ctlQuestionNavigationHistory=true;w.__ctlOutputNavigationActive=true;run.root.scrollIntoView({block:"center",behavior:"instant"});run.historyTab.click();run.root.animate?.([{outline:"2px solid currentColor"},{outline:"2px solid transparent"}],{duration:900});}
+    else void jumpOutput(run,"stdout");
+  }
   function renderRestoreProgress() {
     const el=composer();
     if(draftExpected.length && !draftError){const ready=new Set(readyDraftFiles());const done=draftExpected.filter(n=>ready.has(n)).length;if(draftBusy||done<draftExpected.length){restoreStatus={label:'Loading files',done,total:draftExpected.length,error:false};}else{if(restoreStatus.label==='Loading files')restoreStatus={label:'',done:0,total:0,error:false};draftExpected=[];}}
     const form=el?.closest('[data-chatgpt-composer], form');
     const picker=form?.querySelector('button[aria-label="Select ChatGPT model"], button[data-testid="model-switcher-dropdown-button"], button[aria-label*="thinking effort" i], button[aria-label*="reasoning effort" i]');
     let badge=document.getElementById('ctl-output-progress');
-    const running=[...activeRuns.values()].filter(r=>r.pageUrl===location.href).length;
-    w.__ctlCodeRunning=running;
-    const activity=running?`Running code ${running}`:'';
+    const runs=[...activeRuns.values()].filter(r=>r.pageUrl===location.href), executing=runs.filter(r=>r.startedMs), waiting=runs.length-executing.length;
+    const running=executing.length;
+    w.__ctlCodeRunning=runs.length;
+    w.__ctlCodeStartedMs=running?Math.min(...executing.map(r=>r.startedMs)):0;
+    const activity=[running?`Running code ${running} · ${formatElapsed(Date.now()-w.__ctlCodeStartedMs)}`:'',waiting?`Waiting ${waiting}`:''].filter(Boolean).join(' · ');
     w.__ctlOutputLoading=Boolean(restoreStatus.label&&!restoreStatus.error);
     if((!restoreStatus.label&&!activity)||!picker){badge?.remove();return;}
-    if(!badge){badge=document.createElement('span');badge.id='ctl-output-progress';badge.dataset.chatgptCtlLocalUi='';badge.setAttribute('role','status');badge.setAttribute('aria-live','polite');}
-    if(badge.nextElementSibling!==picker)picker.before(badge);
+    if(!badge){badge=document.createElement('span');badge.id='ctl-output-progress';badge.dataset.chatgptCtlLocalUi='';badge.setAttribute('role','status');badge.setAttribute('aria-live','polite');badge.addEventListener('click',()=>jumpRunningCode());badge.addEventListener('keydown',e=>{if(badge.dataset.running==='true'&&(e.key==='Enter'||e.key===' ')){e.preventDefault();e.stopPropagation();jumpRunningCode();}});}
+    const pickerSlot=picker.closest('[data-composer-trailing-picker]')||picker;
+    if(badge.nextElementSibling!==pickerSlot)pickerSlot.before(badge);
     const text=[activity,restoreStatus.label+(restoreStatus.total?` ${restoreStatus.done}/${restoreStatus.total}`:'')].filter(Boolean).join(' · ');
     if(badge.textContent!==text)badge.textContent=text;
-    badge.dataset.error=String(restoreStatus.error);badge.title='CTL saved execution output: '+text;
+    badge.dataset.error=String(restoreStatus.error);badge.dataset.running=String(!!running);badge.tabIndex=running?0:-1;badge.title=running?'Jump to running code block (click again to cycle)':'CTL saved execution output: '+text;
   }
   const invalidateHistory=()=>{metadataAt=0;metadataRevision++;};
   const shareSelected = (button) => button.getAttribute('aria-pressed') === 'true';
@@ -348,7 +370,19 @@ export function installCodeRunnerButtons(theme = {}) {
   const sendSelector='button[data-testid="send-button"], button[aria-label="Send message" i], button[aria-label="Send" i], button[data-composer-navigation-target="send"]';
   const stopSelector='button[data-testid="stop-button"],button[data-composer-navigation-target="stop"],button[aria-label="Stop generating" i],button[aria-label="Stop streaming" i],button[aria-label="Stop response" i],button[aria-label="Stop" i]';
   const visibleControl=b=>b.getClientRects().length&&!b.closest('[inert],[data-app-shell-active-page="false"]')&&getComputedStyle(b).visibility!=='hidden';
-  let delayed=null, idleSince=0;
+  let delayed=null, idleSince=0, zipBusy=false, zipPollAt=0;
+  let zipRetries=0,zipRoute=location.href;
+  document.addEventListener('pointerdown',e=>{for(const label of document.querySelectorAll('[data-ctl-zip-retries]'))if(!label.contains(e.target)){label.querySelector('.ctl-zip-slider').hidden=true;label.querySelector('button').setAttribute('aria-expanded','false');}},true);
+  function updateZipControl(scope,anchor){
+    if(zipRoute!==location.href){zipRoute=location.href;zipRetries=0;zipBusy=false;zipPollAt=0;}
+    let label=scope.querySelector('[data-ctl-zip-retries]');
+    if(!anchor||!/\/c\/[0-9a-f-]{36}/i.test(location.pathname)||typeof w.__chatgptCtlBrowserZip!=='function'){label?.remove();return;}
+    if(!label){label=document.createElement('div');label.dataset.ctlZipRetries='';label.dataset.chatgptCtlLocalUi='';const button=document.createElement('button');button.type='button';button.dataset.ctlZipToggle='';button.setAttribute('aria-expanded','false');const panel=document.createElement('div');panel.className='ctl-zip-slider';panel.hidden=true;const input=document.createElement('input');input.type='range';input.min='0';input.max='20';input.step='1';input.value=String(zipRetries);input.setAttribute('aria-label','ZIP retries');const caption=document.createElement('div');caption.textContent='ZIP retries · 0 disables';panel.append(caption,input);label.append(button,panel);button.onclick=()=>{panel.hidden=!panel.hidden;button.setAttribute('aria-expanded',String(!panel.hidden));};input.oninput=()=>{zipRetries=Number(input.value);button.textContent=`ZIP ${zipRetries} ⌄`;};}
+    const zipButton=label.querySelector('[data-ctl-zip-toggle]');const zipText=`ZIP ${zipRetries} ⌄`;if(zipButton.textContent!==zipText)zipButton.textContent=zipText;
+    if(label.parentElement!==anchor.parentElement)anchor.before(label);
+    if(Date.now()-zipPollAt>2000){zipPollAt=Date.now();const url=location.href;void w.__chatgptCtlBrowserZip({action:'status'}).then(r=>{if(location.href===url)zipBusy=!!r.busy;}).catch(()=>{});}
+    label.dataset.busy=String(zipBusy);
+  }
   function updateDelayedSend(){
     const scope=draftScope(),editor=composer();
     if(delayed&&(delayed.url!==location.href||!scope||!editor)){delayed=null;idleSince=0;}
@@ -359,6 +393,7 @@ export function installCodeRunnerButtons(theme = {}) {
     if(send){send.dataset.ctlSendStyle='';delete send.dataset.ctlStopStyle;}
     if(stop){stop.dataset.ctlStopStyle='';delete stop.dataset.ctlSendStyle;}
     const anchor=send||stop;
+    updateZipControl(scope,anchor);
     let wait=scope.querySelector('[data-ctl-wait-send]');
     if(!anchor){wait?.remove();idleSince=0;return;}
     if(!wait){wait=document.createElement('button');wait.type='button';wait.dataset.ctlWaitSend='';wait.dataset.chatgptCtlLocalUi='';wait.innerHTML='<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="12" r="8"/><path d="M11 7v5l3 2M17 5l4-3m0 0v5m0-5h-5"/></svg>';wait.onclick=()=>{if(delayed){delayed=null;idleSince=0;}else if(composer()?.textContent?.trim()||draftScope()?.querySelector('button[aria-label^="Remove "]')){delayed={url:location.href};idleSince=0;}updateDelayedSend();};}
@@ -366,7 +401,7 @@ export function installCodeRunnerButtons(theme = {}) {
     wait.setAttribute('aria-pressed',String(!!delayed));wait.setAttribute('aria-label',delayed?'Cancel queued message':'Send after current response');wait.title=delayed?'Cancel queued message (draft remains editable)':'Send after current response finishes';
     if(!delayed)return;
     if(!editor.textContent?.trim()&&!scope.querySelector('button[aria-label^="Remove "]')){delayed=null;idleSince=0;return;}
-    if(stop||!send||send.disabled||send.getAttribute('aria-disabled')==='true'||sending||draftBusy){idleSince=0;return;}
+    if(zipBusy||stop||!send||send.disabled||send.getAttribute('aria-disabled')==='true'||sending||draftBusy){idleSince=0;return;}
     if(!idleSince){idleSince=Date.now();return;}
     if(Date.now()-idleSince<800)return;
     delayed=null;idleSince=0;wait.setAttribute('aria-pressed','false');send.click();
@@ -377,7 +412,7 @@ export function installCodeRunnerButtons(theme = {}) {
   let replaying=false;
   const userIds=()=>new Set([...document.querySelectorAll('[data-conversation-role="user"], [data-message-author-role="user"]')].map(e=>e.closest('[data-turn-key],[data-message-id],[data-chatgpt-search-unit-key]')?.getAttribute('data-turn-key')||e.closest('[data-message-id]')?.getAttribute('data-message-id')||e.getAttribute('data-chatgpt-search-unit-key')||e.closest('[data-chatgpt-search-message-ids]')?.getAttribute('data-chatgpt-search-message-ids')).filter(Boolean));
   async function submitWithOutputs(){
-    if(sending)return;sending=true;
+    if(sending)return;sending=true;const backendSend=!!w.__ctlBackendSend;
     try{
       await flushPending();const prepared=preparedSelection;preparedSelection=null;
       const url=location.href;
@@ -386,7 +421,11 @@ export function installCodeRunnerButtons(theme = {}) {
       while(Date.now()<deadline&&location.href===url){button=[...(draftScope()?.querySelectorAll(sendSelector)||[])].find(e=>e.getClientRects().length&&!e.disabled&&e.getAttribute('aria-disabled')!=='true');if(button)break;await new Promise(r=>setTimeout(r,150));}
       if(!button||location.href!==url)throw new Error('Send button unavailable');
       if(prepared&&prepared.revision!==draftRevision)throw new Error('Output selection changed; press Send again');
+      const retries=backendSend?0:zipRetries;
+      const zip= retries>0 && typeof w.__chatgptCtlBrowserZip==='function' ? await w.__chatgptCtlBrowserZip({action:'prepare'}) : null;
+      if(location.href!==url)throw new Error('Conversation changed before send');
       const initial=userIds();replaying=true;button.click();replaying=false;
+      if(zip){zipRetries=0;const input=draftScope()?.querySelector('[data-ctl-zip-retries] input');if(input)input.value='0';zipBusy=true;await w.__chatgptCtlBrowserZip({action:'start',previous:zip.previous,retries});}
       // Acknowledge only after a new user turn is observed and native draft files disappear.
       if(prepared?.selection.length){for(let i=0;i<120&&location.href===url;i++){await new Promise(r=>setTimeout(r,250));if([...userIds()].some(id=>!initial.has(id))&&!draftFiles().some(n=>filePattern.test(n))){await Promise.all([...selectionSaves.values()]);if(prepared.revision!==draftRevision)break;await w.__chatgptCtlConsumeCodeOutputs(prepared);invalidateHistory();for(const item of prepared.selection){const view=runViews.get(item.runId);if(view)for(const stream of ['stdout','stderr'])setShareSelected(view[stream].share,false,stream);}break;}}}
     }catch(error){console.error('[ctl outputs] send failed',error);showRestoreProgress('Output attachment/send failed',0,0,true);}finally{replaying=false;sending=false;draftSignature='';scheduleDraft();}
@@ -438,6 +477,7 @@ export function installCodeRunnerButtons(theme = {}) {
       for(const remove of card.querySelectorAll('button[aria-label^="Remove "]'))remove.classList.add('ctl-attachment-remove');
     }
   }
+  window.addEventListener("wheel",event=>{const surface=event.target?.closest?.('[data-ctl-output-attachment][data-ctl-attachment-ready="true"]');const preview=surface?.querySelector(".ctl-attachment-command");if(!preview||preview.scrollHeight<=preview.clientHeight||event.ctrlKey)return;const delta=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?preview.clientHeight:1);if(!delta)return;event.preventDefault();event.stopPropagation();preview.scrollTop+=delta;},{capture:true,passive:false});
   window.addEventListener('click',event=>{const button=event.target?.closest?.('button[aria-label]');if(!button)return;const info=attachmentInfo(button);if(!info)return;if(info.remove){if(!draftBusy&&!sending&&draftScope()?.contains(button)){saveSelection(info.run.runId,info.stream==='output'?'both':info.stream,false,null);scheduleDraft();}return;}
     if(theme.open_previews!==false&&(event.altKey||event.ctrlKey))return;event.preventDefault();event.stopImmediatePropagation();void jumpOutput(info.run,info.stream);
   },true);
@@ -638,7 +678,12 @@ export function installCodeRunnerButtons(theme = {}) {
         header.append(name,controls);root.prepend(header);
       }
       if (!controls) continue;
-      if (controls.querySelector('[data-chatgpt-ctl-edit]')) {root.__ctlRefreshMonaco?.();root.__ctlRendererStatus?.();refreshShellButton(root);continue;}
+      if (controls.querySelector('[data-chatgpt-ctl-edit]') && (!executable || controls.querySelector('[data-chatgpt-ctl-run]'))) {root.__ctlRefreshMonaco?.();root.__ctlRendererStatus?.();refreshShellButton(root);continue;}
+      // A native toolbar replacement or an initially unrecognized language can leave a stale editor.
+      for(const host of root.querySelectorAll('.ctl-monaco-host')){if(!host.closest('.chatgpt-ctl-editor')){disposeMonaco(host);host.remove();}}
+      for(const old of root.querySelectorAll('.chatgpt-ctl-edited-preview,[data-chatgpt-ctl-edit],[data-chatgpt-ctl-run],[data-ctl-session-run],[data-chatgpt-ctl-run-status]'))old.remove();
+      for(const old of root.querySelectorAll('.chatgpt-ctl-original-hidden'))old.classList.remove('chatgpt-ctl-original-hidden');
+      delete root.__ctlLiveSource;
       const edit = document.createElement('button');
       edit.type = 'button';
       edit.dataset.chatgptCtlEdit = lang;
@@ -723,6 +768,7 @@ export function installCodeRunnerButtons(theme = {}) {
         rendererStatus();
       };
       root.__ctlRefreshMonaco=()=>{
+        if(editors.has(monacoView)&&!editorPanel){const current=originalCodeOf(root);if(current&&!originalView.contains(current)){originalView=current.closest('pre')||current;if(originalView===root)originalView=current;while(originalView.parentElement&&originalView.parentElement!==root&&!originalView.parentElement.contains(controls)&&originalView.parentElement.children.length===1)originalView=originalView.parentElement;}originalView.classList.add('chatgpt-ctl-original-hidden');}
         if(editorPanel || !useMonaco || !w.__ctlMonaco || failedMonaco)return;
         const entry=editors.get(monacoView);
         if(!entry){refreshEdit();return;}
@@ -821,7 +867,7 @@ export function installCodeRunnerButtons(theme = {}) {
         const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2)}`;
         const live = makeStreamPanel(root);
         live.historyTab.textContent = `${new Date().toLocaleString()} · ${session?'queued / running':'running'}`;
-        live.pageUrl=location.href;activeRuns.set(runId, live);btn.dataset.ctlRunning=runId;renderRestoreProgress();
+        live.pageUrl=location.href;live.runId=runId;live.blockKey=blockKey(root,lang);live.language=lang;live.code=source;live.session=session;live.queuedMs=Date.now();live.startedMs=session?0:Date.now();activeRuns.set(runId, live);btn.dataset.ctlRunning=runId;renderRestoreProgress();
         btn.replaceChildren();
         const spinner = document.createElement('span');
         spinner.className = 'chatgpt-ctl-run-spinner';
@@ -832,9 +878,16 @@ export function installCodeRunnerButtons(theme = {}) {
         const startedAt = new Date();
         const started = performance.now();
         const updateRunning = () => {
-          status.textContent = `Started ${formatClock(startedAt)} · ${formatElapsed(performance.now() - started)}`;
+          const waiting=session&&!live.startedMs;
+          const elapsed=formatElapsed(Date.now()-(live.startedMs||live.queuedMs));
+          const blocker=[...activeRuns.values()].find(r=>r.pageUrl===location.href&&r.session&&r.startedMs);
+          const text=waiting?`Waiting · ${elapsed}${blocker?' · active '+formatElapsed(Date.now()-blocker.startedMs):''}`:`Started ${formatClock(new Date(live.startedMs||live.queuedMs))} · ${elapsed}`;
+          if(status.textContent!==text)status.textContent=text;
+          status.style.cursor=waiting&&blocker?'pointer':'';
+          status.onclick=waiting&&blocker?()=>jumpRunningCode(true):null;
+          renderRestoreProgress();
           status.style.color = '';
-          live.historyTab.textContent = `${formatClock(startedAt)} · ${formatElapsed(performance.now()-started)} · ${session?'queued / running':'running'}`;
+          live.historyTab.textContent = `${formatClock(new Date(live.startedMs||live.queuedMs))} · ${elapsed} · ${waiting?'waiting':'running'}`;
         };
         updateRunning();
         const ticker = setInterval(updateRunning, 200);
@@ -865,7 +918,7 @@ export function installCodeRunnerButtons(theme = {}) {
           invalidateHistory();
           scheduleDraft();
           void refreshSelections();
-          clearInterval(ticker);
+          clearInterval(ticker);status.onclick=null;status.style.cursor='';
           const elapsed = formatElapsed(performance.now() - started);
           const completedAt = formatClock(new Date());
           // Distinguish command failure from transport/editor failure. Nonzero

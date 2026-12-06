@@ -14,7 +14,8 @@ export function normalizedChatTheme(raw = {}) {
     cursor_glow: raw.cursor_glow ?? true,
     background: chat.background ?? raw.background ?? '#000000',
     question_background: user.background ?? raw.question_background ?? '#000000',
-    question_border: user.border ?? raw.question_border ?? '#923943',
+    question_border: user.border ?? raw.question_border ?? '#ffffff',
+    question_text_accent: user.text_accent ?? false,
     question_border_width: user.border_width ?? raw.question_border_width ?? 1,
     font_family: chat.font_family ?? raw.font_family ?? 'JetBrainsMono Nerd Font',
     full_width: layout.full_width ?? raw.full_width ?? true,
@@ -39,6 +40,7 @@ export function normalizedChatTheme(raw = {}) {
   for (const [name,value,max] of [['composer.border_width',theme.composer_border_width,8],['code.border_width',theme.code.border_width,8],['hook.log.border_width',theme.hook.border_width,8],['hook.log.opacity',theme.hook.opacity,1],['hook.log.blur',theme.hook.blur,64]]) {
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > max) throw new Error(`appearance.${name} must be 0..${max}`);
   }
+  if (typeof theme.question_text_accent !== 'boolean') throw new Error('appearance.user_message.text_accent must be boolean');
   if (typeof theme.cursor_glow !== 'boolean') throw new Error('appearance.cursor_glow must be boolean');
   if (typeof theme.enabled !== 'boolean') throw new Error('appearance.enabled must be boolean');
   for (const key of ['background', 'question_background', 'question_border']) {
@@ -74,6 +76,7 @@ main[data-app-shell-main-surface] .bubble-vBnidZ {
   background: ${options.question_background} !important;
   border: ${options.question_border_width}px solid ${options.question_border} !important;
   box-sizing: border-box !important;
+  ${options.question_text_accent ? `color: ${options.question_border} !important;` : ""}
 }
 ${options.full_width ? `
 /* Both the transcript and its separately sized footer; stay inside the chat pane. */
@@ -91,7 +94,9 @@ main[data-app-shell-main-surface] [data-pip-obstacle="thread-footer"] {
   padding-inline: ${options.edge_margin}px !important;
   box-sizing: border-box !important;
 }
-main[data-app-shell-main-surface] [data-user-message-bubble="true"] { max-width: 100% !important; }
+main[data-app-shell-main-surface] :is([data-user-message-bubble="true"], .bubble-vBnidZ) { width:100% !important; max-width:100% !important; align-self:stretch!important; }
+main[data-app-shell-main-surface] [data-message-author-role="user"], main[data-app-shell-main-surface] [data-conversation-role="user"] {width:100%!important;max-width:100%!important;}
+main[data-app-shell-main-surface] :is(div,section):has(> [data-user-message-bubble="true"]) {width:100%!important;max-width:100%!important;}
 /* Legacy web layout uses thread width utility classes instead. */
 main [class*="--thread-content-max-width"]:has([data-message-author-role]),
 main [class*="--thread-content-max-width"]:has(#prompt-textarea) {
@@ -134,7 +139,8 @@ main[data-app-shell-main-surface] :is(.thread-composer-column,[data-pip-obstacle
 }
 ${options.cursor_glow ? `
 :root { --ctl-cursor-glow-enabled: 1; }
-[data-ctl-cursor-glow] {position:fixed;inset:0;pointer-events:none;z-index:2147483645;display:none;background:radial-gradient(circle 180px at var(--ctl-glow-x) var(--ctl-glow-y),color-mix(in srgb,var(--ctl-glow-color) 20%,transparent),transparent 100%);}
+[data-ctl-cursor-glow] {position:fixed;inset:0;pointer-events:none;z-index:2147483645;opacity:0;visibility:hidden;transition:opacity .24s ease,visibility 0s linear .24s;background:radial-gradient(circle 180px at var(--ctl-glow-x) var(--ctl-glow-y),color-mix(in srgb,var(--ctl-glow-color) 20%,transparent),transparent 100%);}
+[data-ctl-cursor-glow][data-visible="true"] {opacity:1;visibility:visible;transition:opacity .24s ease;}
 @media (prefers-reduced-motion: reduce) {[data-ctl-cursor-glow] {display:none!important;}}
 ` : ''}
 /* Override the native surface tokens and its overlay layers in both mounted chat layouts. */
@@ -187,23 +193,27 @@ export function installChatTheme(css) {
   // Monaco layers cannot obscure it; pointer events never hit the overlay.
   if (!window.__ctlCursorGlowInstalled) {
     window.__ctlCursorGlowInstalled = true;
-    let glow, frame = 0, target, x = 0, y = 0;
+    let glow, frame = 0, target, x = 0, y = 0, px=0, py=0, inside=false;
     const selector = '[data-ctl-code-language], [data-user-message-bubble="true"], .bubble-vBnidZ, [data-composer-surface-variant], [class*="ComposerLayoutRoot-"], #chatgpt-ctl-hook-log, #ctl-question-preview, #ctl-message-queue';
-    const hide = () => {target = null; if (glow) glow.style.display = 'none';};
+    const hide = () => {target = null; if (glow) glow.dataset.visible='false';};
+    const schedule=()=>{if(!frame)frame=requestAnimationFrame(render);};
     const render = () => {
       frame = 0;
+      const next=inside?document.elementFromPoint(x,y)?.closest(selector):null;
+      if(next!==target){target=next;px=x;py=y;}
       if (!target?.isConnected || !document.body || !getComputedStyle(document.documentElement).getPropertyValue('--ctl-cursor-glow-enabled').trim()) {hide();return;}
       const r = target.getBoundingClientRect();
       if (x < r.left || x > r.right || y < r.top || y > r.bottom) {hide();return;}
       if (!glow?.isConnected) {glow=document.createElement('div');glow.dataset.ctlCursorGlow='';glow.dataset.chatgptCtlLocalUi='';glow.setAttribute('aria-hidden','true');document.body.append(glow);}
       const style=getComputedStyle(target);
-      const color=style.getPropertyValue('--ctl-code-border').trim() || style.getPropertyValue('--ctl-log-border').trim() || style.borderTopColor || '#923943';
-      glow.style.setProperty('--ctl-glow-x',`${x}px`);glow.style.setProperty('--ctl-glow-y',`${y}px`);glow.style.setProperty('--ctl-glow-color',color);
+      const color=style.getPropertyValue('--ctl-code-border').trim() || style.getPropertyValue('--ctl-log-border').trim() || style.borderTopColor || '#ffffff';
+      px+=(x-px)*.35;py+=(y-py)*.35;if(Math.abs(x-px)<.5)px=x;if(Math.abs(y-py)<.5)py=y;
+      glow.style.setProperty('--ctl-glow-x',`${px}px`);glow.style.setProperty('--ctl-glow-y',`${py}px`);glow.style.setProperty('--ctl-glow-color',color);
       glow.style.clipPath=`inset(${Math.max(0,r.top)}px ${Math.max(0,innerWidth-r.right)}px ${Math.max(0,innerHeight-r.bottom)}px ${Math.max(0,r.left)}px round ${style.borderTopLeftRadius})`;
-      glow.style.display='block';
+      glow.dataset.visible='true';if(px!==x||py!==y)schedule();
     };
-    document.addEventListener('pointermove',event=>{x=event.clientX;y=event.clientY;target=event.target?.closest?.(selector);if(!frame)frame=requestAnimationFrame(render);},{passive:true});
-    document.addEventListener('pointerleave',hide);window.addEventListener('blur',hide);document.addEventListener('scroll',hide,true);
+    document.addEventListener('pointermove',event=>{x=event.clientX;y=event.clientY;inside=true;schedule();},{passive:true});
+    document.addEventListener('pointerleave',()=>{inside=false;hide();});window.addEventListener('blur',()=>{inside=false;hide();});document.addEventListener('scroll',schedule,true);window.addEventListener('resize',schedule);document.addEventListener('pointerover',event=>{x=event.clientX;y=event.clientY;inside=true;schedule();},{passive:true});
   }
   if (!document.head) document.addEventListener('DOMContentLoaded', apply, { once: true });
 }

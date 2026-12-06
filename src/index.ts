@@ -3366,7 +3366,8 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
     try {
       const button = await chooseSendButton();
       await button.waitFor({ state: "visible", timeout: 8_000 });
-      await button.click({ timeout: 8_000 });
+      await page.evaluate(() => { (window as any).__ctlBackendSend = true; });
+      try { await button.click({ timeout: 8_000 }); } finally { await page.evaluate(() => { (window as any).__ctlBackendSend = false; }).catch(()=>{}); }
     } catch (error) {
       clickError = error;
       log.warn(`[send] submit click attempt=${attempt} failed: ${formatError(error)}`);
@@ -3881,6 +3882,9 @@ async function saveFocusedHtmlSnapshot(page: Page, browserName: string, director
   return destination;
 }
 
+// Browser submissions reuse the control server's ZIP monitor.
+let browserZipMonitor: ((page: Page, chatId: string, previous: string, retries: number) => void) | undefined;
+let browserZipBusy: ((chatId: string) => boolean) | undefined;
 async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus, cfg: Config, sql: Sql, configPath: string) {
   const snapshotShortcut = (cfg.snapshots?.hotkey ?? "Alt+Shift+H").trim();
   const snapshotDirectory = path.resolve(process.cwd(), cfg.snapshots?.directory || ".");
@@ -3897,6 +3901,21 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   const shellQueues = new WeakMap<PersistentShell, Promise<unknown>>();
   const shellCounts = new WeakMap<PersistentShell, number>();
   runtime.context.once("close",()=>{for(const shell of shells.values())shell.close();shells.clear();});
+  await runtime.context.exposeBinding("__chatgptCtlBrowserZip", async (source, request: {action:string; retries?:number; previous?:string}) => {
+    const page=source.page, chatId=normalizeUuid(page.url());
+    if(!chatId || page.isClosed() || source.frame!==page.mainFrame() || new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin) throw new Error("Invalid ZIP request");
+    if(request.action==='status') return {busy:browserZipBusy?.(chatId)??false};
+    if(!browserZipMonitor) throw new Error("ZIP monitor unavailable");
+    if(request.action==='prepare') {
+      if(browserZipBusy?.(chatId)) throw new Error("ZIP workflow already active");
+      const snapshot=await scrapeCurrentChat(page);
+      return {previous:snapshot?.messages.filter(m=>m.role==='user').at(-1)?.id??''};
+    }
+    if(request.action==='start' && Number.isInteger(request.retries) && request.retries!>0 && request.retries!<=20 && typeof request.previous==='string') {
+      browserZipMonitor(page,chatId,request.previous,request.retries!);return {busy:true};
+    }
+    throw new Error("Invalid ZIP request");
+  });
   await runtime.context.exposeBinding("__chatgptCtlShell", async (source, action: string) => {
     const page=source.page, chatId=normalizeUuid(page.url());
     if(!chatId || page.isClosed() || source.frame!==page.mainFrame() || new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin) throw new Error("Invalid shell target");
@@ -4044,9 +4063,9 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   await runtime.context.exposeBinding("__chatgptCtlListCodeOutputs", async (source) => {
     const chatId = normalizeUuid(source.page.url());
     if (!chatId || source.page.isClosed() || source.frame!==source.page.mainFrame() || new URL(source.page.url()).origin!==new URL(cfg.chatgpt.url).origin) return [];
-    const rows = await sql`SELECT CASE WHEN block_key IS NULL THEN metadata ELSE (metadata - 'code') || jsonb_build_object('commandPreview', left(metadata->>'code', 1024)) END AS metadata FROM chat_code_runs WHERE chat_id=${chatId}::uuid ORDER BY finished_at,run_id`;
+    const rows = await sql`SELECT CASE WHEN block_key IS NULL THEN metadata ELSE (metadata - 'code') || jsonb_build_object('commandPreview', left(metadata->>'code', 8192)) END AS metadata FROM chat_code_runs WHERE chat_id=${chatId}::uuid ORDER BY finished_at,run_id`;
     return rows.map(row => row.metadata as SavedCodeRun)
-      .map(record => ({ runId: record.runId, blockKey: record.blockKey ?? null, code: record.blockKey ? "" : record.code, commandPreview: (record as SavedCodeRun & {commandPreview?: string}).commandPreview ?? record.code?.slice(0,1024), language: record.language,
+      .map(record => ({ runId: record.runId, blockKey: record.blockKey ?? null, code: record.blockKey ? "" : record.code, commandPreview: (record as SavedCodeRun & {commandPreview?: string}).commandPreview ?? record.code?.slice(0,8192), language: record.language,
         exitCode: record.exitCode, finishedAt: record.finishedAt, startedAt: record.startedAt,
         includeStdout: record.includeStdout, includeStderr: record.includeStderr,
         stdout: { bytes: record.stdout.bytes, truncated: record.stdout.truncated },
@@ -4206,6 +4225,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if(abort.signal.aborted)throw new Error("Execution cancelled before start");
     activeCodeRunIds.add(request.runId);
     let startedAt = new Date().toISOString();
+    void page.evaluate(({id,at})=>(window as any).__ctlCodeExecutionStarted?.(id,at),{id:request.runId,at:Date.parse(startedAt)}).catch(()=>undefined);
 
     const isolated = process.platform === "linux";
     const proc = request.session ? null : Bun.spawn(isolated ? ["setsid", ...args] : args, {
@@ -4669,7 +4689,7 @@ function startControlServer(
   const ensureZipFollowupTable = async () => {
     await sql`CREATE TABLE IF NOT EXISTS chat_send_zip_settings (
       chat_id uuid PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
-      retries integer NOT NULL DEFAULT 2 CHECK(retries BETWEEN 0 AND 20),
+      retries integer NOT NULL DEFAULT 0 CHECK(retries BETWEEN 0 AND 20),
       updated_at timestamptz NOT NULL DEFAULT now()
     )`;
   };
@@ -4753,6 +4773,24 @@ function startControlServer(
         zipFollowupJobs.delete(chatId);
       }
     })();
+  };
+  const browserZipPending=new Set<string>();
+  browserZipBusy=chatId=>browserZipPending.has(chatId)||zipFollowupJobs.has(chatId);
+  browserZipMonitor=(page,chatId,previous,retries)=>{
+    if(browserZipBusy?.(chatId))return;
+    browserZipPending.add(chatId);
+    void (async()=>{
+      try {
+        const deadline=Date.now()+120_000;
+        while(Date.now()<deadline&&!page.isClosed()&&normalizeUuid(page.url())===chatId){
+          const snapshot=await scrapeCurrentChat(page).catch(()=>null);
+          const newest=snapshot?.messages.filter(m=>m.role==='user').at(-1);
+          if(newest&&newest.id!==previous){launchZipFollowup(page,chatId,newest.id,retries);return;}
+          await page.waitForTimeout(700);
+        }
+        log.warn(`[browser ZIP] user turn not confirmed chat=${chatId}`);
+      } finally {browserZipPending.delete(chatId);}
+    })().catch(error=>log.error(`[browser ZIP] ${formatError(error)}`));
   };
   const server = Bun.serve({
     hostname: CONTROL_HOST,

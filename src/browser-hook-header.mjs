@@ -144,7 +144,7 @@ export function installBrowserHookHeader(theme = {}) {
       const button = document.createElement('button'); button.type = 'button'; button.className = 'ctl-hook-summary';
       button.title = 'Expand hook lifecycle logs'; button.setAttribute('aria-expanded', String(expanded));
       const summary = document.createElement('span'); summary.className = 'ctl-hook-text'; summary.textContent='Hook: checking…';
-      button.append(summary); root.append(button);
+      const icon=document.createElement('span');icon.className='ctl-hook-live-shell';icon.hidden=true;icon.style.color=theme.completed??'#56d48b';button.append(icon,summary); root.append(button);
       button.addEventListener('click', () => { expanded = !expanded; button.setAttribute('aria-expanded', String(expanded)); render(); });
       toolbar.append(root);
       root.dataset.fallback = String(toolbar === document.body);
@@ -187,11 +187,14 @@ export function installBrowserHookHeader(theme = {}) {
       }
     } else if (snapshot?.events?.length) parts.push(snapshot.events[snapshot.events.length-1].label);
     else parts.push(snapshot ? (snapshot.configured ? 'Hook: idle' : 'Hook: not configured') : 'Hook: checking…');
+    if(progress?.status!=='running'&&g.__ctlCodeStartedMs)parts.push(`CODE ${duration(now-g.__ctlCodeStartedMs)}`);
     updateTabTitle(parts); updateTabIcon(activeChat(),progress?.status);
     if (!root) return;
     const summary=root.querySelector('.ctl-hook-text'); if(summary && summary.textContent !== parts.join(' · ')) summary.textContent=parts.join(' · ');
     const button=root.querySelector('.ctl-hook-summary');
     if(button) { button.setAttribute('aria-expanded',String(expanded)); button.title = parts.join(' · ') + '\nClick to expand hook lifecycle logs'; }
+    const liveShell=g.__ctlShellState?.url===location.href?g.__ctlShellState:null;
+    const liveIcon=root.querySelector('.ctl-hook-live-shell');if(liveIcon){liveIcon.hidden=!liveShell?.active;liveIcon.textContent=liveShell?.active?(liveShell.nix?'❄':'$_'):'';liveIcon.title=liveShell?.active?`Persistent ${liveShell.nix?'Nix':'Bash'} session active`:'';liveIcon.setAttribute('aria-label',liveIcon.title);}
     if (!expanded) { pane?.remove(); pane=null; popupSignature=""; return; }
     if (!pane || !pane.isConnected) { pane=document.createElement('div'); pane.id='chatgpt-ctl-hook-log'; pane.className='ctl-hook-log'; document.body.append(pane); }
     pane.dataset.status = progress?.status || "idle";
@@ -272,6 +275,7 @@ export function installBrowserHookHeader(theme = {}) {
   const observer=new MutationObserver(() => { const root=document.getElementById('chatgpt-ctl-hook-header'); if (activeChat() && (!root?.isConnected || root.parentElement!==findToolbar())) render(); });
   observer.observe(document.documentElement,{childList:true,subtree:true});
   setInterval(render, 1000);setInterval(()=>void pollShell(),1500);void pollShell();
+  document.addEventListener('pointerdown',e=>{if(expanded&&!pane?.contains(e.target)&&!document.getElementById('chatgpt-ctl-hook-header')?.contains(e.target)){expanded=false;render();}},true);
   window.addEventListener('resize', () => { if (expanded) render(); });
   render();
 }

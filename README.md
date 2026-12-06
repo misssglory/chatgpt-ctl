@@ -1633,3 +1633,16 @@ The hook popup has borderless Play and shell toggle controls. The latter uses th
 - Flush composer against the bottom edge; remove native footer spacer. Composer Stop uses a transparent background and the native action accent.
 - `[appearance] cursor_glow = true` (default): clipped, mouse-following highlight for composer, question bubbles, code blocks and custom popups. Set `false` to disable. Respects reduced-motion preference.
 - Persist successful hook completion at the pipeline boundary; recover terminal status from matching run trace evidence after restart. An interrupted run with no terminal evidence is still marked aborted.
+
+### v0.1.118
+Smooth cursor glow with scroll hit-testing, white default question/composer/rail accents, full-width questions, optional `appearance.user_message.text_accent`, visible current rail dot enlargement, inline progress beside picker, browser ZIP retry input (0 disables; positive values invoke existing ZIP monitor). Browser ZIP option resets on send. Deferred send is still single-draft, not a durable queue.
+
+### v0.1.119
+
+Click the composer’s running-code indicator to jump to the executing block; repeat to cycle through concurrent runs. Enter/Space also work when the indicator is focused. Execution attachment previews support wheel/trackpad scrolling without visible scrollbars; click-to-source and native removal remain available. Command previews are bounded to 8192 characters. The hook header shows a green Bash (`$_`) or Nix (`❄`) glyph while the persistent shell is active.
+
+### v0.1.120
+
+- Composer activity uses normal text sizing and live execution elapsed time; queued shell commands show Waiting and link to an active shell code block when available. Backend reports actual execution start.
+- ZIP retry slider, outside-click hook dismissal, header active-code elapsed time.
+- Repair incomplete executable block initialization and re-hide replaced native source beside Monaco.
