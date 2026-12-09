@@ -1646,3 +1646,41 @@ Click the composer’s running-code indicator to jump to the executing block; re
 - Composer activity uses normal text sizing and live execution elapsed time; queued shell commands show Waiting and link to an active shell code block when available. Backend reports actual execution start.
 - ZIP retry slider, outside-click hook dismissal, header active-code elapsed time.
 - Repair incomplete executable block initialization and re-hide replaced native source beside Monaco.
+
+### v0.1.121
+
+- Deferred Send now polls the existing backend wait-for-hook gate, including ZIP downloads, corrective build-log responses and ZIP follow-ups. A failing readiness check holds the draft instead of sending it.
+- Automatic backend sends preserve deferred text in memory and restore it once the gate opens. Native queued attachments cannot be safely transferred across drafts: conflicting automatic follow-ups stop rather than send those files with diagnostics. If a diagnostic fails or is unconfirmed, deferred sending remains blocked; cancel the queue and verify the report before retrying. This is still a single deferred draft, not a persistent multi-message queue.
+- ZIP retry slider is attached to the document body, positioned above the trigger, closed on outside click/Escape and adjusted with the wheel over the trigger or popup. The control remains available in an empty existing-conversation composer. Values remain 0–20, initially zero.
+- Offline regression: `python tests/browser-deferred-send.py` exercises a clipped single-line composer, wheel adjustment, waiting for backend readiness and automatic diagnostic submission followed by restoration of a queued text message.
+
+### v0.1.122
+
+Sanitize NUL bytes and unpaired UTF-16 surrogates in hook trace text and all `sql.json()` metadata writes. Valid Unicode, literal backslash escapes, and raw `bytea` stdout/stderr are preserved. No schema migration is required. Regression: `node tests/postgres-safe-json.mjs`.
+
+### v0.1.123: automatic persistent shells and hook-aware command queue
+
+Opening a controlled chat with a configured hook now starts its Bash/Nix shell automatically (the Nix choice follows the build stage). The persistent Run icon is available while initialization is in progress, and Ctrl+Enter selects this mode for configured chats. Shell startup errors are displayed in the hook popup and automatic retries are throttled to 15 seconds. Manual Stop suppresses auto-start on that page until a different chat is visited or a shell command is explicitly requested.
+
+Persistent code-block and terminal commands share the per-chat FIFO. At the head of the queue, commands wait for initialization, the existing deferred-send hook readiness gate, and ZIP follow-ups (including build-diagnostic responses). Cancelling a waiting code block does not close the shell. Regular Play remains independent. This gate is checked before starting each command; it does not prevent a new manual hook from starting after a shell command is already running. A response that has not settled or been evaluated by the watcher can keep commands waiting; there is no execution deadline.
+
+Regression: `node tests/shell-hook-gate.mjs` and `python tests/browser-code-stop.py`. Authenticated browser, live Nix and PostgreSQL integration are not covered by these offline tests.
+
+### v0.1.124
+
+Output history and stdout/stderr tabs use neutral gray text and borders when excluded from the next message and the configured output selection green when included. Active views retain a subtle background tint independent of inclusion.
+
+## v0.2.0
+
+- Ctrl+Enter accepts a live, visible executable-block cursor highlight when keyboard focus is neutral. Focused code editors retain their normal shortcut priority; the message composer is excluded.
+- ZIP retry controls mount beside the native model/reasoning picker after the composer geometry is stable for 600 ms. Stale controls are removed on navigation. The rail waits for a stable sidebar gap and is hidden when no non-overlapping docking space exists.
+- Rail previews show indexed question time, observed assistant duration and indexed user/assistant attachments (including ZIPs). Hook progress carries the selected assistant ID for new runs, allowing the last hooked question to be colored. Historical timings and message associations depend on the accuracy of the index; unobserved values are unavailable. Existing hook states without source IDs may not have a marker.
+- Deferred Send requires explicit backend readiness, two stable ready observations, and a final check after output preparation. Missing latest turns, pending hook work, and unresolved ZIP workflow readiness block submission. Late ZIP controls have an additional eight-second grace period after newly observed assistant completion. ZIP follow-ups themselves do not wait on their own busy flag. Return to the latest conversation viewport if historical browsing prevents readiness verification.
+- Browser tests include stable rail docking, hover metadata, hook markers, deferred diagnostic priority and existing execution shortcuts. Live authenticated browser, Bun/PostgreSQL and Nix integration have not been verified for this release.
+- Runtime download cursors are not included in the release ZIP, so installing an update does not overwrite local successful-ZIP history.
+
+### v0.2.1
+
+- Mount ZIP retry controls inside the native trailing picker row; enforce horizontal alignment.
+- Reserve a sidebar rail slot when native navigation leaves insufficient space; retain stable layout gating and rail metadata.
+- Add offline Chromium regression coverage for crowded navigation and vertical composer wrappers.

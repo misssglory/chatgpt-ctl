@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import { postgresSafeJson, postgresSafeText } from '../src/postgres-safe-json.mjs';
+const original = { status:'completed', events:[{stdout:'before\0after', stderr:'bad\ud800 and \udc00', emoji:'😀', literal:'\\u0000', ansi:'\x1b[31mred\x1b[0m'}], ['key\0']: 'value', number:0, bool:false, nil:null };
+const cleaned = postgresSafeJson(original);
+assert.equal(cleaned.events[0].stdout,'before�after');
+assert.equal(cleaned.events[0].stderr,'bad� and �');
+assert.equal(cleaned.events[0].emoji,'😀');
+assert.equal(cleaned.events[0].literal,'\\u0000');
+assert.equal(cleaned.events[0].ansi,original.events[0].ansi);
+assert.equal(cleaned['key�'],'value');
+assert.equal(cleaned.number,0); assert.equal(cleaned.bool,false); assert.equal(cleaned.nil,null);
+assert.equal(original.events[0].stdout,'before\0after');
+assert.equal(postgresSafeText('😀'.slice(0,1)),'�');
+assert.deepEqual(postgresSafeJson(cleaned),cleaned);
+assert.equal(postgresSafeJson(null),null);
+console.log('PostgreSQL JSON sanitization tests passed');

@@ -30,7 +30,8 @@ export function normalizedNavigation(raw = {}, snapshotHotkey = 'Alt+Shift+H') {
 export function installChatNavigation(config) {
   if(window.top!==window || window.__ctlNavigationInstalled || !config.enabled) return;
   window.__ctlNavigationInstalled=true;
-  let tooltip=null, hovered=null;
+  let tooltip=null, hovered=null, railLayout=null, railSlot=null;
+  const clearSlot=()=>{railSlot?.remove();railSlot=null;};
   let chat='', known=[], mountedOrder=[], active='', panel=null, busy=false, revision=0, lastRender='', lastRoot=null, refreshing=false, historical=false;
   let observedPairs=new Map(), firstObserved='', lastObserved='', orderSignature='', observedIds=new Set();
   const evidenceKey=()=>`chatgpt-ctl:question-order:v1:${chat}`;
@@ -154,43 +155,66 @@ export function installChatNavigation(config) {
     if(!tooltip?.isConnected){tooltip=document.createElement('div');tooltip.id='ctl-question-preview';tooltip.dataset.chatgptCtlLocalUi='';tooltip.setAttribute('role','tooltip');document.body.append(tooltip);}
     if(hovered&&hovered!==button)delete hovered.dataset.hover;hovered=button;button.dataset.hover='true';
     tooltip.replaceChildren();const title=document.createElement('div');title.className='ctl-preview-title';title.textContent=`Question ${i+1} / ${mountedOrder.length}`;const body=document.createElement('div');body.className='ctl-preview-text';body.textContent=text.slice(0,1200);tooltip.append(title,body);
+    const meta=known.find(x=>x.id===id);
+    if(meta){const details=document.createElement('div');details.className='ctl-preview-meta';const time=meta.time?new Date(meta.time):null;
+      const duration=Number.isFinite(meta.answerMs)?`${Math.floor(meta.answerMs/60000)}m ${Math.floor(meta.answerMs/1000)%60}s`:'not recorded';
+      details.textContent=[time&&!isNaN(+time)?`Question indexed: ${time.toLocaleString()}`:'',`Answer observed: ${duration}`,meta.hookStatus?`Hook: ${meta.hookStatus}`:''].filter(Boolean).join('\n');tooltip.append(details);
+      for(const file of (meta.files||[]).slice(0,30)){const entry=document.createElement('div');entry.className='ctl-preview-file';entry.textContent=`${/\.zip$/i.test(file.label)?'ZIP':'FILE'} · ${file.role==='assistant'?'Answer':'Question'} · ${file.label}`;tooltip.append(entry);}}
+
     tooltip.dataset.side=config.side;tooltip.dataset.visible='false';
     const r=button.getBoundingClientRect();const width=Math.min(420,Math.max(100,innerWidth-44));tooltip.style.width=`${width}px`;tooltip.style.left=`${Math.max(4,Math.min(innerWidth-width-4,config.side==='right'?r.left-width-10:r.right+10))}px`;
     tooltip.style.top=`${Math.max(4,Math.min(innerHeight-tooltip.offsetHeight-4,r.top+(r.height-tooltip.offsetHeight)/2))}px`;
     requestAnimationFrame(()=>{if(hovered===button && button.isConnected)tooltip.dataset.visible='true';});
   }
-  function reset(){const next=route();if(next===chat)return;hidePreview();chat=next;revision++;historical=false;window.__ctlQuestionNavigationHistory=false;known=[];mountedOrder=[];active='';busy=false;lastRender='';panel?.remove();panel=null;restoreEvidence();}
+  function reset(){const next=route();if(next===chat)return;clearSlot();hidePreview();chat=next;revision++;historical=false;window.__ctlQuestionNavigationHistory=false;known=[];mountedOrder=[];active='';busy=false;lastRender='';railLayout=null;panel?.remove();panel=null;restoreEvidence();}
   async function refresh(){
     reset();const id=chat;if(refreshing||!id || typeof window.__ctlNavigationMessages!=='function')return;refreshing=true;
     try{const rows=await window.__ctlNavigationMessages(id);if(chat===id&&route()===id&&Array.isArray(rows)){known=rows;render();}}catch{}finally{refreshing=false;}
   }
   function render(){
-    reset();const scope=root();if(!chat||!scope){hidePreview();panel?.remove();panel=null;return;}
+    reset();const scope=root();if(!chat||!scope){clearSlot();hidePreview();panel?.remove();panel=null;return;}
     const rows=mounted(); mountedOrder=merge(rows);if(!busy)active=current(rows);
     const s=scroller();if(!busy&&s&&s.scrollHeight-s.clientHeight-s.scrollTop<=250)historical=false;
     window.__ctlQuestionNavigationHistory=busy||historical;
-    if(!config.rail){hidePreview();panel?.remove();panel=null;return;}
+    if(!config.rail){clearSlot();hidePreview();panel?.remove();panel=null;return;}
     // Keep ownership outside React's navigation tree. Its native items can be
     // removed/replaced during rail transitions, leaving injected flex children overlapping.
     const sidebar=config.side==='left'?Array.from(document.querySelectorAll('nav[data-app-navigation-rail="true"], nav[aria-label="App navigation"]')).find(el=>{if(!visible(el))return false;const r=el.getBoundingClientRect();return r.width>0&&r.height>0&&r.right>0&&r.left<innerWidth;}):null;
     const host=document.body;if(!host)return;
-    if(!panel?.isConnected||lastRoot!==host){panel?.remove();panel=document.createElement('div');panel.setAttribute('role','navigation');panel.id='ctl-question-rail';panel.dataset.chatgptCtlLocalUi='';panel.setAttribute('aria-label','User question navigation');panel.title='Question order based on indexed history and mounted messages';host.append(panel);lastRoot=host;lastRender='';}
-    const r=scroller().getBoundingClientRect();const onScreen=id=>rows.some(row=>{if(row.id!==id)return false;const b=row.el.getBoundingClientRect();return b.bottom>Math.max(0,r.top)&&b.top<Math.min(innerHeight,r.bottom);});panel.dataset.docked='false';
-    panel.style.left='';panel.style.right='';
-    let docked=false;
+    const r=scroller().getBoundingClientRect();const onScreen=id=>rows.some(row=>{if(row.id!==id)return false;const b=row.el.getBoundingClientRect();return b.bottom>Math.max(0,r.top)&&b.top<Math.min(innerHeight,r.bottom);});
+    let geometry=null;
     if(sidebar){
       const nr=sidebar.getBoundingClientRect();
-      const footer=sidebar.lastElementChild;const fr=footer?.getBoundingClientRect();
+      const footer=sidebar.lastElementChild===railSlot?null:sidebar.lastElementChild;const fr=footer?.getBoundingClientRect();
       const footerTop=fr&&fr.height>0&&footer!==sidebar.firstElementChild?fr.top:nr.bottom;
       const controls=Array.from(sidebar.querySelectorAll('button,a,[role="button"]')).filter(el=>visible(el)&&!footer?.contains(el)).map(el=>el.getBoundingClientRect()).filter(x=>x.bottom>nr.top&&x.top<footerTop&&x.right>nr.left&&x.left<nr.right);
-      // Use actual visible control rectangles, not the full-height scrolling area.
-      let top=Math.max(nr.top+8,...controls.map(x=>Math.min(x.bottom,footerTop)+8));
+      const top=Math.max(nr.top+8,...controls.map(x=>Math.min(x.bottom,footerTop)+8));
       const bottom=Math.min(nr.bottom,footerTop,innerHeight)-8;
-      if(bottom-top>=48){panel.style.left=`${nr.left+(nr.width-22)/2}px`;panel.style.top=`${top}px`;panel.style.maxHeight=`${bottom-top}px`;docked=true;}
-    }
-    if(!docked){panel.style[config.side]=`${Math.max(3,config.side==='right'?innerWidth-r.right+3:r.left+3)}px`;panel.style.top=`${Math.max(70,r.top+60)}px`;panel.style.maxHeight=`${Math.max(60,r.bottom-Math.max(70,r.top+60)-110)}px`;}
+      if(railSlot?.parentElement!==sidebar)clearSlot();
+      if(!railSlot&&nr.width>=22&&bottom-top>=48)geometry={left:nr.left+(nr.width-22)/2,top,height:bottom-top};
+      else if(nr.width>=22&&nr.height>=130){
+        // Reserve actual layout space between the native scroll area and footer.
+        // Keep the interactive rail body-owned so React does not replace it.
+        if(!railSlot){railSlot=document.createElement('div');railSlot.dataset.ctlRailSlot='';railSlot.dataset.chatgptCtlLocalUi='';railSlot.setAttribute('aria-hidden','true');sidebar.insertBefore(railSlot,footer);}
+        const h=Math.min(180,Math.max(52,Math.floor(nr.height*.28)));
+        railSlot.style.height=h+'px';
+        const sr=railSlot.getBoundingClientRect();
+        const start=Math.max(sr.top,nr.top,0),end=Math.min(sr.bottom,nr.bottom,innerHeight);
+        if(end-start>=48)geometry={left:sr.left+(sr.width-22)/2,top:start,height:end-start};
+      }
+    } else if(config.side==='right'&&innerWidth-r.right>=28){geometry={left:r.right+3,top:Math.max(70,r.top+60),height:Math.max(60,r.bottom-Math.max(70,r.top+60)-110)};}
+    if(!sidebar)clearSlot();
+    const owner=scope.closest('[data-chatgpt-conversation-selection-target]')||scope.querySelector('[data-chatgpt-conversation-selection-target]');
+    const ownerId=owner?.getAttribute('data-chatgpt-conversation-selection-target');
+    const ready=document.readyState==='complete'&&mountedOrder.length&&geometry&&(!ownerId||ownerId===chat||ownerId.startsWith('local-chatgpt:'))&&!scope.closest('[aria-busy="true"]');
+    const signatureLayout=ready?[geometry.left,geometry.top,geometry.height].map(Math.round).join(','):'';
+    if(!ready){railLayout=null;hidePreview();panel?.remove();panel=null;return;}
+    if(!railLayout||railLayout.scope!==scope||railLayout.sidebar!==sidebar||railLayout.signature!==signatureLayout){railLayout={scope,sidebar,signature:signatureLayout,since:performance.now()};hidePreview();panel?.remove();panel=null;return;}
+    if(performance.now()-railLayout.since<600)return;
+    if(!panel?.isConnected||lastRoot!==host){panel?.remove();panel=document.createElement('div');panel.setAttribute('role','navigation');panel.id='ctl-question-rail';panel.dataset.chatgptCtlLocalUi='';panel.setAttribute('aria-label','User question navigation');host.append(panel);lastRoot=host;lastRender='';}
+    panel.dataset.docked='true';panel.style.left=`${geometry.left}px`;panel.style.top=`${geometry.top}px`;panel.style.maxHeight=`${geometry.height}px`;
     const pos=mountedOrder.indexOf(active);
-    const signature=JSON.stringify(mountedOrder);const countText=`${pos<0?'–':pos+1}/${mountedOrder.length}`;
+    const signature=JSON.stringify([mountedOrder,known.map(x=>[x.id,x.hookStatus])]);const countText=`${pos<0?'–':pos+1}/${mountedOrder.length}`;
     if(signature===lastRender){
       const count=panel.querySelector('.ctl-rail-count');if(count&&count.textContent!==countText)count.textContent=countText;
       const track=panel.querySelector('.ctl-rail-track');
@@ -201,7 +225,7 @@ export function installChatNavigation(config) {
     }
     lastRender=signature;hidePreview();panel.replaceChildren();const count=document.createElement('span');count.className='ctl-rail-count';count.textContent=countText;panel.append(count);
     const track=document.createElement('div');track.className='ctl-rail-track';panel.append(track);
-    mountedOrder.forEach((id,i)=>{const b=document.createElement('button');b.type='button';b.className='ctl-rail-dot';b.dataset.questionId=id;b.dataset.active=String(id===active);b.dataset.onScreen=String(id===active&&onScreen(id));if(id===active)b.setAttribute('aria-current','step');b.setAttribute('aria-label',`Question ${i+1}`);b.addEventListener('pointerenter',()=>showPreview(b,id,i));b.addEventListener('pointerleave',hidePreview);b.addEventListener('focus',()=>showPreview(b,id,i));b.addEventListener('blur',hidePreview);track.append(b);});
+    mountedOrder.forEach((id,i)=>{const b=document.createElement('button');b.type='button';b.className='ctl-rail-dot';b.dataset.questionId=id;b.dataset.hookStatus=known.find(x=>x.id===id)?.hookStatus||'';b.dataset.active=String(id===active);b.dataset.onScreen=String(id===active&&onScreen(id));if(id===active)b.setAttribute('aria-current','step');b.setAttribute('aria-label',`Question ${i+1}`);b.addEventListener('pointerenter',()=>showPreview(b,id,i));b.addEventListener('pointerleave',hidePreview);b.addEventListener('focus',()=>showPreview(b,id,i));b.addEventListener('blur',hidePreview);track.append(b);});
     if(pos>=0){const dot=track.children[pos];if(dot.offsetTop<track.scrollTop||dot.offsetTop+dot.offsetHeight>track.scrollTop+track.clientHeight)track.scrollTop=Math.max(0,dot.offsetTop-track.clientHeight/2);}
   }
   const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -232,9 +256,10 @@ export function installChatNavigation(config) {
       if(panel&&token===revision)panel.title=!found?'Question unavailable in the loaded conversation':'';
     }finally{if(token===revision){busy=false;render();}}
   }
-  const style=document.createElement('style');style.textContent=`#ctl-question-rail{position:fixed;z-index:45;width:22px;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:auto;font:9px monospace;color:${config.muted};} #ctl-question-rail .ctl-rail-count{white-space:nowrap;background:#000b;border-radius:4px;padding:2px;pointer-events:none} #ctl-question-rail .ctl-rail-track{position:relative;display:flex;flex-direction:column;align-items:center;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;min-height:0;width:22px;background:none;} #ctl-question-rail .ctl-rail-dot{flex:none;position:relative;width:20px;height:18px;background:linear-gradient(${config.muted},${config.muted}) center/1px 100% no-repeat;border:0;padding:0;cursor:pointer;display:grid;place-items:center;} #ctl-question-rail .ctl-rail-dot::after{content:'';width:5px;height:5px;border-radius:50%;background:${config.muted};border:1px solid #000;} #ctl-question-rail .ctl-rail-dot[data-active=true]::after{width:8px;height:8px;background:${config.color};border:1px solid #000;} #ctl-question-rail .ctl-rail-dot:focus-visible{outline:1px solid ${config.color};}`;
+  const style=document.createElement('style');style.textContent=`[data-ctl-rail-slot]{flex:0 0 auto!important;min-height:0;width:100%;pointer-events:none;align-self:stretch;} #ctl-question-rail{position:fixed;z-index:45;width:22px;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:auto;font:9px monospace;color:${config.muted};} #ctl-question-rail .ctl-rail-count{white-space:nowrap;background:#000b;border-radius:4px;padding:2px;pointer-events:none} #ctl-question-rail .ctl-rail-track{position:relative;display:flex;flex-direction:column;align-items:center;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;min-height:0;width:22px;background:none;} #ctl-question-rail .ctl-rail-dot{flex:none;position:relative;width:20px;height:18px;background:linear-gradient(${config.muted},${config.muted}) center/1px 100% no-repeat;border:0;padding:0;cursor:pointer;display:grid;place-items:center;} #ctl-question-rail .ctl-rail-dot::after{content:'';width:5px;height:5px;border-radius:50%;background:${config.muted};border:1px solid #000;} #ctl-question-rail .ctl-rail-dot[data-active=true]::after{width:8px;height:8px;background:${config.color};border:1px solid #000;} #ctl-question-rail .ctl-rail-dot:focus-visible{outline:1px solid ${config.color};}`;
   style.textContent+=` #ctl-question-rail .ctl-rail-dot{height:22px;width:22px;pointer-events:auto!important;touch-action:manipulation;} #ctl-question-rail .ctl-rail-dot:first-child{background-size:1px 50%;background-position:center bottom;} #ctl-question-rail .ctl-rail-dot:last-child{background-size:1px 50%;background-position:center top;} #ctl-question-rail .ctl-rail-dot:only-child{background:none;} #ctl-question-rail .ctl-rail-dot::after{transition:width .18s ease,height .18s ease,background .18s ease;} #ctl-question-rail .ctl-rail-dot[data-on-screen=true]::after{width:12px;height:12px;} #ctl-question-rail .ctl-rail-dot::before{content:'';position:absolute;inset:2px;border:1.5px solid ${config.color};border-radius:50%;background:transparent;opacity:0;transform:scale(.45);transition:opacity .18s,transform .24s;} #ctl-question-rail .ctl-rail-dot[data-active=true]::before{opacity:1;transform:scale(.78);} #ctl-question-rail .ctl-rail-dot:is(:hover,:focus-visible,[data-hover=true])::before{opacity:1;transform:scale(1);} @media(prefers-reduced-motion:reduce){#ctl-question-rail .ctl-rail-dot::before,#ctl-question-rail .ctl-rail-dot::after{transition:none;}}`;
   style.textContent+=` #ctl-question-preview{position:fixed;z-index:2147483640;box-sizing:border-box;pointer-events:none;padding:12px 14px;border:1px solid ${config.color};border-radius:10px;background:linear-gradient(145deg,#ffffff0c,transparent 65%),rgba(0,0,0,.78);backdrop-filter:blur(18px) saturate(135%);box-shadow:0 6px 24px #0008,inset 0 1px 0 #ffffff15;color:#eee;font:12px/1.5 monospace;opacity:0;visibility:hidden;transform:translateX(8px) scale(.97);transition:opacity .16s ease,transform .2s ease,visibility .2s;} #ctl-question-preview[data-side=left]{transform:translateX(-8px) scale(.97);} #ctl-question-preview[data-visible=true]{opacity:1;visibility:visible;transform:translateX(0) scale(1);} #ctl-question-preview .ctl-preview-title{color:${config.color};font-weight:bold;margin-bottom:6px;} #ctl-question-preview .ctl-preview-text{white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:12;-webkit-box-orient:vertical;overflow:hidden;} @media(prefers-reduced-motion:reduce){#ctl-question-preview{transition:none;transform:none!important;}}`;
+  style.textContent+=` #ctl-question-rail .ctl-rail-dot[data-hook-status=running]::after{background:#c49c47;} #ctl-question-rail .ctl-rail-dot[data-hook-status=completed]::after{background:#56d48b;} #ctl-question-rail .ctl-rail-dot[data-hook-status=failed]::after{background:#b7545e;} #ctl-question-rail .ctl-rail-dot[data-hook-status=aborted]::after{background:#b78cff;} #ctl-question-preview .ctl-preview-meta{white-space:pre-wrap;color:#aaa;margin-top:8px;} #ctl-question-preview .ctl-preview-file{overflow-wrap:anywhere;color:#b9d8fc;font-size:11px;} #ctl-question-preview{max-height:80vh;overflow:hidden;}`;
   // Capture local marker clicks before native sidebar handlers can consume them.
   window.addEventListener('click',event=>{const dot=event.target instanceof Element?event.target.closest('#ctl-question-rail .ctl-rail-dot'):null;if(!dot)return;const id=dot.dataset.questionId;if(!id)return;event.preventDefault();event.stopImmediatePropagation();hidePreview();void navigate('target',id);},true);
   function boot(){if(!document.documentElement)return;document.documentElement.append(style);render();void refresh();setInterval(render,350);document.addEventListener('scroll',event=>{if(event.target===scroller()&&!busy)render();},true);setInterval(()=>void refresh(),2500);}

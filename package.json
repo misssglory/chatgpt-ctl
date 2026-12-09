@@ -1,6 +1,6 @@
 {
   "name": "chatgpt-history-watcher",
-  "version": "0.1.120",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "scripts": {

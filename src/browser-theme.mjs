@@ -195,7 +195,7 @@ export function installChatTheme(css) {
     window.__ctlCursorGlowInstalled = true;
     let glow, frame = 0, target, x = 0, y = 0, px=0, py=0, inside=false;
     const selector = '[data-ctl-code-language], [data-user-message-bubble="true"], .bubble-vBnidZ, [data-composer-surface-variant], [class*="ComposerLayoutRoot-"], #chatgpt-ctl-hook-log, #ctl-question-preview, #ctl-message-queue';
-    const hide = () => {target = null; if (glow) glow.dataset.visible='false';};
+    const hide = () => {target = null; window.__ctlHighlightedCode=null; if (glow) glow.dataset.visible='false';};
     const schedule=()=>{if(!frame)frame=requestAnimationFrame(render);};
     const render = () => {
       frame = 0;
@@ -210,7 +210,7 @@ export function installChatTheme(css) {
       px+=(x-px)*.35;py+=(y-py)*.35;if(Math.abs(x-px)<.5)px=x;if(Math.abs(y-py)<.5)py=y;
       glow.style.setProperty('--ctl-glow-x',`${px}px`);glow.style.setProperty('--ctl-glow-y',`${py}px`);glow.style.setProperty('--ctl-glow-color',color);
       glow.style.clipPath=`inset(${Math.max(0,r.top)}px ${Math.max(0,innerWidth-r.right)}px ${Math.max(0,innerHeight-r.bottom)}px ${Math.max(0,r.left)}px round ${style.borderTopLeftRadius})`;
-      glow.dataset.visible='true';if(px!==x||py!==y)schedule();
+      glow.dataset.visible='true';window.__ctlHighlightedCode=target.matches('[data-ctl-executable="true"]')?{root:target,url:location.href,x,y}:null;if(px!==x||py!==y)schedule();
     };
     document.addEventListener('pointermove',event=>{x=event.clientX;y=event.clientY;inside=true;schedule();},{passive:true});
     document.addEventListener('pointerleave',()=>{inside=false;hide();});window.addEventListener('blur',()=>{inside=false;hide();});document.addEventListener('scroll',schedule,true);window.addEventListener('resize',schedule);document.addEventListener('pointerover',event=>{x=event.clientX;y=event.clientY;inside=true;schedule();},{passive:true});

@@ -6,7 +6,7 @@ from playwright.sync_api import sync_playwright
 ids=[str(UUID(int=i+1)) for i in range(7)]
 chat='6b0ec74e-de40-83eb-8de6-086941872515'
 source=Path(__file__).resolve().parents[1].joinpath('src/browser-navigation.mjs').read_text().replace('export function','function').replace('location.pathname.match',json.dumps('/c/'+chat)+'.match')
-html='''<!doctype html><main><div id="scroll" class="thread-scroll-container" style="height:500px;overflow:auto"><div id="transcript" data-rail-chat-transcript="true"></div></div></main>'''
+html='''<!doctype html><nav aria-label="App navigation" style="position:fixed;left:0;top:0;width:52px;height:500px;display:flex;flex-direction:column"><button>Home</button><div style="flex:1"></div><button>Profile</button></nav><main style="margin-left:60px"><div id="scroll" class="thread-scroll-container" style="height:500px;overflow:auto"><div id="transcript" data-rail-chat-transcript="true"></div></div></main>'''
 with sync_playwright() as p:
  b=p.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH','/usr/bin/chromium'),headless=True,args=['--no-sandbox']);page=None;storage={}
  # Latest question appears near the start of the database result because its

@@ -7,5 +7,5 @@ export class PersistentShell {
   pending:number;
   ready:Promise<number>;
   close():void;
-  run(source:string):Promise<{code:number;cwd:string;startedAt:string;stdout:Buffer;stderr:Buffer}>;
+  run(source:string,signal?:AbortSignal):Promise<{code:number;cwd:string;startedAt:string;stdout:Buffer;stderr:Buffer}>;
 }

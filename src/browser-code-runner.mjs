@@ -9,7 +9,7 @@ export function installCodeRunnerButtons(theme = {}) {
   w.__chatgptCtlCodeRunnerInstalled = true;
 
   const shellState=()=>w.__ctlShellState?.url===location.href?w.__ctlShellState:null;
-  const refreshShellButton=root=>{const b=root.querySelector('[data-ctl-session-run]');if(!b)return;const state=shellState();b.hidden=!state?.active&&!b.dataset.ctlRunning;if(!b.dataset.ctlRunning){const glyph=state?.nix?'❄':'$_';if(b.textContent!==glyph)b.textContent=glyph;b.title=`Run in persistent ${state?.nix?'Nix':'Bash'} session (FIFO; Ctrl+Enter)`;}};
+  const refreshShellButton=root=>{const b=root.querySelector('[data-ctl-session-run]');if(!b)return;const state=shellState();b.hidden=!(state?.configured||state?.active||state?.starting)&&!b.dataset.ctlRunning;if(!b.dataset.ctlRunning){const glyph=state?.nix?'❄':'$_';if(b.textContent!==glyph)b.textContent=glyph;b.title=`Run in persistent ${state?.nix?'Nix':'Bash'} session (wait for hook and FIFO; Ctrl+Enter)`;}};
   const originalCodeOf = root => root.querySelector('pre code, [data-code-block-content] code, .chatgpt-code-scrollport code, :scope > code, code[class*="language-"]');
   const canonicalLanguage = raw => /^(bash|sh|shell|zsh)$/i.test(raw) ? 'bash' : /^sql$/i.test(raw) ? 'sql' : /^(python|py|python3)$/i.test(raw) ? 'python' : null;
   const languageLabel = root => {
@@ -97,9 +97,10 @@ export function installCodeRunnerButtons(theme = {}) {
       @keyframes ctl-send-hover {from{transform:translateY(0)}to{transform:translateY(-3px)}}
       @media(prefers-reduced-motion:reduce){[data-ctl-send-style]:hover,[data-ctl-wait-send]:hover{animation:none!important;}}
       [data-ctl-zip-retries] {display:inline-flex;align-items:center;gap:3px;white-space:nowrap;font:inherit;font-size:var(--text-sm,14px);color:var(--app-color-text-foreground-secondary,#aaa);}
-      [data-ctl-zip-retries] {position:relative;}
+      [data-ctl-zip-retries] {position:relative;flex:none;align-self:center;vertical-align:middle;line-height:normal;}
+      [data-ctl-zip-row] {display:flex!important;flex-direction:row!important;flex-wrap:nowrap!important;align-items:center!important;gap:4px;}
       [data-ctl-zip-retries] button {border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;}
-      .ctl-zip-slider {position:absolute;bottom:100%;right:0;z-index:100;background:#151515;border:1px solid #555;border-radius:8px;padding:12px;width:210px;}
+      .ctl-zip-slider {position:fixed;z-index:2147483641;background:#151515;border:1px solid #555;border-radius:8px;padding:12px;width:210px;}
       .ctl-zip-slider[hidden] {display:none!important;}
       .ctl-zip-slider input {width:100%;accent-color:currentColor;}
       [data-ctl-zip-retries][data-busy="true"] {color:#ffd54a;}
@@ -111,8 +112,8 @@ export function installCodeRunnerButtons(theme = {}) {
       .ctl-run-history {margin:0;border:0;border-top:1px solid var(--ctl-code-border);border-radius:0 0 7px 7px;background:#000;}
       .ctl-run-history-nav {display:flex;gap:4px;overflow-x:auto;padding:6px;}
       .ctl-run-history-nav button {white-space:nowrap;color:#aaa;border:1px solid #555;border-radius:5px;padding:4px 8px;font:11px monospace;}
-      .ctl-run-history-nav button[aria-selected="true"] {color:#fff;border-color:${theme.active ?? "#84bfff"};}
-      .ctl-run-history-nav button[data-included="true"] {color:${theme.selected ?? "#56d48b"};}
+      .ctl-run-history-nav button[aria-selected="true"] {background:#ffffff0b!important;}
+      .ctl-run-history-nav button[data-included="true"] {color:${theme.selected ?? "#56d48b"};border-color:${theme.selected ?? "#56d48b"};}
       .ctl-run-history > .chatgpt-ctl-stream {margin:0;border:0;border-top:1px solid #444;border-radius:0 0 7px 7px;}
       [data-ctl-code-language] .ctl-run-history, [data-ctl-code-language] .ctl-run-history :is(details,summary,pre,.stream-tabs,.ctl-run-history-nav,button) {background:${theme.output_background ?? "#000000"}!important;}
       [data-ctl-code-language] .ctl-run-history :is(details,pre) {box-shadow:none!important;border-bottom:0!important;}
@@ -120,7 +121,7 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-code-language] [data-code-block-controls] button svg use {color:inherit;}
       .ctl-run-history-nav button[data-included="true"]::after {content:" ✓";color:${theme.selected ?? "#56d48b"};}
       .ctl-run-history [hidden] {display:none!important;}
-      .chatgpt-ctl-stream .stream-tab[data-included="true"] {box-shadow:inset 0 -2px ${theme.selected ?? "#56d48b"};}
+      
       [data-ctl-output-attachment] {position:relative!important;isolation:isolate;background:#000!important;box-sizing:border-box;border:1px solid transparent!important;}
       [data-ctl-output-stream="stdout"] {border-color:#56d48b!important;}
       [data-ctl-output-stream="stderr"] {border-color:#ff9b9b!important;}
@@ -138,7 +139,8 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-output-attachment][data-ctl-attachment-ready="true"] > button[aria-label]:not([aria-label^="Remove "]) {color:transparent!important;}
       [data-ctl-output-attachment][data-ctl-attachment-ready="true"] > button[aria-label]:not([aria-label^="Remove "]) > * {visibility:hidden!important;}
       [data-ctl-output-attachment][data-ctl-attachment-ready="true"] svg.text-file-document {display:none!important;}
-      [data-ctl-code-language] .ctl-run-history-nav button, [data-ctl-code-language] [data-chatgpt-ctl-run-status] {font-family:${uiMono}!important;color:var(--ctl-code-border)!important;}
+      [data-ctl-code-language] .ctl-run-history-nav button {font-family:${uiMono}!important;}
+      [data-ctl-code-language] [data-chatgpt-ctl-run-status] {font-family:${uiMono}!important;color:var(--ctl-code-border)!important;}
       .ctl-attachment-meta {position:absolute;inset:1px;display:flex;flex-direction:column;gap:4px;padding:8px 7px 5px;overflow:hidden;border-radius:inherit;background:#000;pointer-events:none;z-index:1;font:11px/1.3 ${uiMono};color:#ddd;box-sizing:border-box;}
       .ctl-attachment-time {flex:none;white-space:nowrap;font-size:10px;padding-right:10px;color:var(--ctl-attachment-language-color,#666666);font-family:${uiMono}!important;}
       .ctl-attachment-command {flex:1;min-height:0;overflow:auto;scrollbar-width:none;white-space:pre-wrap;overflow-wrap:anywhere;}
@@ -159,8 +161,13 @@ export function installCodeRunnerButtons(theme = {}) {
       .chatgpt-ctl-stream .stream-stderr { color:${theme.stderr ?? "#ff9b9b"}; }
       .chatgpt-ctl-stream .stream-tabs { display:flex;gap:4px;padding:5px 8px;background:${theme.output_background ?? "#000000"}; }
       .chatgpt-ctl-stream .stream-tab { background:transparent;border:1px solid #444;border-radius:5px;padding:4px 8px;color:#aaa;cursor:pointer;font:11px monospace; }
-      .chatgpt-ctl-stream .stream-tab[aria-selected="true"] { border-color:${theme.active ?? "#84bfff"};color:#fff;background:${theme.output_background ?? "#000000"}; }
-      .chatgpt-ctl-stream .stream-tab[data-stream="stderr"] { color:${theme.stderr ?? "#ff9b9b"}; }
+      .chatgpt-ctl-stream .stream-tab[aria-selected="true"] {background:#ffffff0b!important;}
+      /* Inclusion determines tab text and border, independently of language and active view. */
+      [data-ctl-code-language] :is(.ctl-run-history-nav button,.chatgpt-ctl-stream .stream-tab) {color:#aaa!important;border-color:#666!important;transition:color .18s,border-color .18s,background-color .18s;}
+      [data-ctl-code-language] :is(.ctl-run-history-nav button[data-included="true"],.chatgpt-ctl-stream .stream-tab[data-included="true"],.chatgpt-ctl-stream .stream-tab[aria-pressed="true"]) {color:${theme.selected ?? "#56d48b"}!important;border-color:${theme.selected ?? "#56d48b"}!important;}
+      [data-ctl-code-language] :is(.ctl-run-history-nav button,.chatgpt-ctl-stream .stream-tab)[aria-selected="true"] {background:color-mix(in srgb,currentColor 12%,${theme.output_background ?? "#000000"})!important;}
+      [data-ctl-code-language] :is(.ctl-run-history-nav button,.chatgpt-ctl-stream .stream-tab):hover:not(:disabled) {filter:brightness(1.15);}
+      
       .chatgpt-ctl-stream .stream-share { display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:26px;padding:4px 6px;border:1px solid #444;border-radius:6px;background:${theme.output_background ?? "#000000"};color:#858585;cursor:pointer;transition:background-color .15s,color .15s,border-color .15s,box-shadow .15s; }
       .chatgpt-ctl-stream .stream-share svg { width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round; }
       .chatgpt-ctl-stream .stream-share[aria-pressed="true"] { color:${theme.selected ?? "#56d48b"};background:${theme.output_background ?? "#000000"};border-color:${theme.selected ?? "#56d48b"};box-shadow:0 0 0 1px ${theme.selected ?? "#56d48b"}33; }
@@ -370,48 +377,112 @@ export function installCodeRunnerButtons(theme = {}) {
   const sendSelector='button[data-testid="send-button"], button[aria-label="Send message" i], button[aria-label="Send" i], button[data-composer-navigation-target="send"]';
   const stopSelector='button[data-testid="stop-button"],button[data-composer-navigation-target="stop"],button[aria-label="Stop generating" i],button[aria-label="Stop streaming" i],button[aria-label="Stop response" i],button[aria-label="Stop" i]';
   const visibleControl=b=>b.getClientRects().length&&!b.closest('[inert],[data-app-shell-active-page="false"]')&&getComputedStyle(b).visibility!=='hidden';
-  let delayed=null, idleSince=0, zipBusy=false, zipPollAt=0;
-  let zipRetries=0,zipRoute=location.href;
-  document.addEventListener('pointerdown',e=>{for(const label of document.querySelectorAll('[data-ctl-zip-retries]'))if(!label.contains(e.target)){label.querySelector('.ctl-zip-slider').hidden=true;label.querySelector('button').setAttribute('aria-expanded','false');}},true);
-  function updateZipControl(scope,anchor){
-    if(zipRoute!==location.href){zipRoute=location.href;zipRetries=0;zipBusy=false;zipPollAt=0;}
+  let delayed=null, idleSince=0, zipBusy=false, zipPollAt=0, gatePending=false;
+  let readySince=0;
+  let zipRetries=0,zipRoute=location.href,zipPanel=null,zipOwner=null;
+  let zipLayout=null;
+  const layoutRect=el=>{const r=el.getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(n=>Math.round(n)).join(',');};
+  function zipAnchorReady(scope){
+    const editor=composer();
+    const picker=[...scope.querySelectorAll('button[aria-label="Select ChatGPT model"],button[data-composer-navigation-target="reasoning"],button[aria-label*="thinking effort" i],button[aria-label*="reasoning effort" i],button[data-testid="model-switcher-dropdown-button"]')].find(visibleControl);
+    const anchor=picker?.closest('[data-composer-trailing-picker]')||picker;
+    const main=scope.closest('main');
+    const owner=main&&[...main.querySelectorAll('[data-chatgpt-conversation-selection-target]')].find(visibleControl);
+    const ownerId=owner?.getAttribute('data-chatgpt-conversation-selection-target');
+    const id=location.pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1];
+    const row=anchor?.parentElement;
+    if(document.readyState!=='complete'||!editor||!scope.contains(editor)||!anchor||!row||!visibleControl(anchor)||!id|| (ownerId&&ownerId!==id&&!ownerId.startsWith('local-chatgpt:'))||scope.closest('[aria-busy="true"]')){zipLayout=null;return null;}
+    const mounted=zipLayout?.ready&&zipLayout.url===location.href&&zipLayout.scope===scope&&zipLayout.anchor===anchor&&zipLayout.row===row;
+    if(mounted)return anchor;
+    const signature=layoutRect(scope)+'|'+layoutRect(row)+'|'+layoutRect(anchor);
+    if(!zipLayout||zipLayout.url!==location.href||zipLayout.scope!==scope||zipLayout.anchor!==anchor||zipLayout.row!==row||zipLayout.signature!==signature){zipLayout={url:location.href,scope,anchor,row,signature,since:performance.now(),ready:false};return null;}
+    if(performance.now()-zipLayout.since<600)return null;
+    zipLayout.ready=true;return anchor;
+  }
+  const closeZip=()=>{zipPanel?.remove();zipPanel=null;zipOwner?.setAttribute('aria-expanded','false');zipOwner=null;};
+  const updateZipValue=()=>{for(const b of document.querySelectorAll('[data-ctl-zip-toggle]'))b.textContent=`ZIP ${zipRetries} ⌄`;const input=zipPanel?.querySelector('input');if(input)input.value=String(zipRetries);};
+  const setZipValue=value=>{zipRetries=Math.max(0,Math.min(20,Math.round(Number(value)||0)));updateZipValue();};
+  const positionZip=()=>{if(!zipPanel)return;if(!zipOwner?.isConnected){closeZip();return;}const r=zipOwner.getBoundingClientRect();const h=zipPanel.offsetHeight,w=zipPanel.offsetWidth;zipPanel.style.left=Math.max(4,Math.min(innerWidth-w-4,r.right-w))+'px';zipPanel.style.top=Math.max(4,r.top-h-8)+'px';};
+  const wheelZip=e=>{if(!e.deltaY)return;e.preventDefault();e.stopPropagation();setZipValue(zipRetries+(e.deltaY<0?1:-1));};
+  document.addEventListener('pointerdown',e=>{if(zipPanel&&!zipPanel.contains(e.target)&&!zipOwner?.contains(e.target))closeZip();},true);
+  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&zipPanel)closeZip();},true);
+  window.addEventListener('resize',positionZip);window.addEventListener('scroll',positionZip,true);
+  function updateZipControl(scope){
+    if(zipRoute!==location.href){zipRoute=location.href;zipRetries=0;zipBusy=false;zipPollAt=0;closeZip();}
+    const anchor=zipAnchorReady(scope);
     let label=scope.querySelector('[data-ctl-zip-retries]');
-    if(!anchor||!/\/c\/[0-9a-f-]{36}/i.test(location.pathname)||typeof w.__chatgptCtlBrowserZip!=='function'){label?.remove();return;}
-    if(!label){label=document.createElement('div');label.dataset.ctlZipRetries='';label.dataset.chatgptCtlLocalUi='';const button=document.createElement('button');button.type='button';button.dataset.ctlZipToggle='';button.setAttribute('aria-expanded','false');const panel=document.createElement('div');panel.className='ctl-zip-slider';panel.hidden=true;const input=document.createElement('input');input.type='range';input.min='0';input.max='20';input.step='1';input.value=String(zipRetries);input.setAttribute('aria-label','ZIP retries');const caption=document.createElement('div');caption.textContent='ZIP retries · 0 disables';panel.append(caption,input);label.append(button,panel);button.onclick=()=>{panel.hidden=!panel.hidden;button.setAttribute('aria-expanded',String(!panel.hidden));};input.oninput=()=>{zipRetries=Number(input.value);button.textContent=`ZIP ${zipRetries} ⌄`;};}
+    if(!anchor||typeof w.__chatgptCtlBrowserZip!=='function'){
+      if(label){if(label.contains(zipOwner))closeZip();label.remove();}return;
+    }
+    if(!label){label=document.createElement('div');label.dataset.ctlZipRetries='';label.dataset.chatgptCtlLocalUi='';const button=document.createElement('button');button.type='button';button.dataset.ctlZipToggle='';button.setAttribute('aria-expanded','false');button.title='ZIP retries (scroll to adjust)';label.append(button);button.addEventListener('wheel',wheelZip,{passive:false});button.onclick=()=>{if(zipOwner===button){closeZip();return;}closeZip();zipOwner=button;zipPanel=document.createElement('div');zipPanel.className='ctl-zip-slider';zipPanel.dataset.chatgptCtlLocalUi='';const input=document.createElement('input');input.type='range';input.min='0';input.max='20';input.step='1';input.value=String(zipRetries);input.setAttribute('aria-label','ZIP retries');const caption=document.createElement('div');caption.textContent='ZIP retries · 0 disables';zipPanel.append(caption,input);document.body.append(zipPanel);button.setAttribute('aria-expanded','true');input.oninput=()=>setZipValue(input.value);zipPanel.addEventListener('wheel',wheelZip,{passive:false});positionZip();};}
     const zipButton=label.querySelector('[data-ctl-zip-toggle]');const zipText=`ZIP ${zipRetries} ⌄`;if(zipButton.textContent!==zipText)zipButton.textContent=zipText;
-    if(label.parentElement!==anchor.parentElement)anchor.before(label);
+    // The trailing picker may itself be a child of a vertical composer grid.
+    // Put ZIP inside its own native picker wrapper, not in that grid.
+    if(anchor.matches('[data-composer-trailing-picker]')){
+      anchor.dataset.ctlZipRow='';
+      if(label.parentElement!==anchor||anchor.firstElementChild!==label)anchor.prepend(label);
+    }else{
+      anchor.parentElement.dataset.ctlZipRow='';
+      if(label.parentElement!==anchor.parentElement||label.nextElementSibling!==anchor)anchor.before(label);
+    }
     if(Date.now()-zipPollAt>2000){zipPollAt=Date.now();const url=location.href;void w.__chatgptCtlBrowserZip({action:'status'}).then(r=>{if(location.href===url)zipBusy=!!r.busy;}).catch(()=>{});}
-    label.dataset.busy=String(zipBusy);
+    label.dataset.busy=String(zipBusy);positionZip();
+  }
+  // Text-only drafts can survive automatic diagnostic messages. Do not silently
+  // transfer native attachments to a different message.
+  w.__ctlSuspendDelayedDraft=()=>{
+    if(!delayed||delayed.url!==location.href||delayed.suspended)return;
+    if(draftFiles().length){delayed.blocked=true;delayed.reason='Queued attachments prevented automatic follow-up; cancel queue, preserve files and rerun hook';throw new Error(delayed.reason);}
+    delayed.suspended=true;delayed.text=composer()?.innerText??'';delayed.retries=zipRetries;
+  };
+  w.__ctlDeferredFailure=reason=>{if(delayed&&delayed.url===location.href){delayed.blocked=true;delayed.reason=String(reason);}};
+  function restoreDelayedDraft(item){
+    const el=composer();if(!el)return false;
+    if(el.textContent?.trim()||draftFiles().length)return false;
+    el.focus();const range=document.createRange();range.selectNodeContents(el);const sel=document.getSelection();sel.removeAllRanges();sel.addRange(range);
+    if(!document.execCommand('insertText',false,item.text))return false;
+    setZipValue(item.retries);item.suspended=false;return true;
   }
   function updateDelayedSend(){
     const scope=draftScope(),editor=composer();
-    if(delayed&&(delayed.url!==location.href||!scope||!editor)){delayed=null;idleSince=0;}
+    if(delayed&&delayed.url!==location.href){delayed=null;idleSince=0;}
     for(const old of document.querySelectorAll('[data-ctl-wait-send]'))if(!scope?.contains(old))old.remove();
-    if(!scope)return;
+    for(const old of document.querySelectorAll('[data-ctl-zip-retries]'))if(!scope?.contains(old)){if(old.contains(zipOwner))closeZip();old.remove();}
+    if(!scope||!editor){zipLayout=null;closeZip();return;}
     const send=[...scope.querySelectorAll(sendSelector)].find(visibleControl);
     const stop=[...scope.querySelectorAll(stopSelector)].find(visibleControl);
     if(send){send.dataset.ctlSendStyle='';delete send.dataset.ctlStopStyle;}
     if(stop){stop.dataset.ctlStopStyle='';delete stop.dataset.ctlSendStyle;}
     const anchor=send||stop;
-    updateZipControl(scope,anchor);
+    updateZipControl(scope);
     let wait=scope.querySelector('[data-ctl-wait-send]');
-    if(!anchor){wait?.remove();idleSince=0;return;}
-    if(!wait){wait=document.createElement('button');wait.type='button';wait.dataset.ctlWaitSend='';wait.dataset.chatgptCtlLocalUi='';wait.innerHTML='<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="12" r="8"/><path d="M11 7v5l3 2M17 5l4-3m0 0v5m0-5h-5"/></svg>';wait.onclick=()=>{if(delayed){delayed=null;idleSince=0;}else if(composer()?.textContent?.trim()||draftScope()?.querySelector('button[aria-label^="Remove "]')){delayed={url:location.href};idleSince=0;}updateDelayedSend();};}
-    if(wait.nextElementSibling!==anchor)anchor.before(wait);
-    wait.setAttribute('aria-pressed',String(!!delayed));wait.setAttribute('aria-label',delayed?'Cancel queued message':'Send after current response');wait.title=delayed?'Cancel queued message (draft remains editable)':'Send after current response finishes';
-    if(!delayed)return;
-    if(!editor.textContent?.trim()&&!scope.querySelector('button[aria-label^="Remove "]')){delayed=null;idleSince=0;return;}
-    if(zipBusy||stop||!send||send.disabled||send.getAttribute('aria-disabled')==='true'||sending||draftBusy){idleSince=0;return;}
+    const placement=anchor||scope.querySelector('[data-ctl-zip-retries]');
+    if(!placement){wait?.remove();return;}
+    if(!anchor&&!delayed){wait?.remove();return;}
+    if(!wait){wait=document.createElement('button');wait.type='button';wait.dataset.ctlWaitSend='';wait.dataset.chatgptCtlLocalUi='';wait.innerHTML='<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="12" r="8"/><path d="M11 7v5l3 2M17 5l4-3m0 0v5m0-5h-5"/></svg>';wait.onclick=()=>{if(delayed){if(delayed.suspended&&!restoreDelayedDraft(delayed)){wait.title='Queued text preserved: clear composer before cancelling';return;}delayed=null;idleSince=0;}else if(composer()?.textContent?.trim()||draftFiles().length){delayed={url:location.href};idleSince=0;readySince=0;}updateDelayedSend();};}
+    if(wait.nextElementSibling!==placement)placement.before(wait);
+    wait.setAttribute('aria-pressed',String(!!delayed));wait.setAttribute('aria-label',delayed?'Cancel queued message':'Send after current response and hook');wait.title=delayed?(delayed.reason||'Waiting for response and hook'):'Send after current response and hook finish';
+    if(!delayed||delayed.blocked){readySince=0;return;}
+    if(!delayed.suspended&&!editor.textContent?.trim()&&!draftFiles().length){delayed=null;idleSince=0;return;}
+    if(zipBusy||stop||sending||draftBusy||w.__ctlBackendSend||(!delayed.suspended&&(!send||send.disabled||send.getAttribute('aria-disabled')==='true'))){idleSince=0;readySince=0;return;}
     if(!idleSince){idleSince=Date.now();return;}
-    if(Date.now()-idleSince<800)return;
-    delayed=null;idleSince=0;wait.setAttribute('aria-pressed','false');send.click();
+    if(Date.now()-idleSince<800||gatePending)return;
+    const item=delayed;gatePending=true;idleSince=Date.now();
+    const check=typeof w.__chatgptCtlBrowserZip==='function'&&/\/c\/[0-9a-f-]{36}/i.test(location.pathname)?w.__chatgptCtlBrowserZip({action:'send-ready'}):Promise.resolve({ready:false,reason:'Backend send readiness unavailable'});
+    void check.then(result=>{if(delayed!==item||item.url!==location.href||item.blocked)return;item.reason=result?.reason||'';if(result?.ready!==true||zipBusy||sending||draftBusy||w.__ctlBackendSend||[...(draftScope()?.querySelectorAll(stopSelector)||[])].some(visibleControl)){readySince=0;return;}
+      if(!readySince){readySince=Date.now();return;}if(Date.now()-readySince<800)return;
+      if(item.suspended){if(!restoreDelayedDraft(item)){item.reason='Queued text preserved: waiting for empty composer';return;}return;}
+      const button=[...(draftScope()?.querySelectorAll(sendSelector)||[])].find(b=>visibleControl(b)&&!b.disabled&&b.getAttribute('aria-disabled')!=='true');if(!button)return;
+      if(typeof w.__chatgptCtlPrepareCodeOutputs==='function') {void submitWithOutputs(item);return;}
+      delayed=null;idleSince=0;readySince=0;wait.setAttribute('aria-pressed','false');button.click();
+    }).catch(error=>{readySince=0;if(delayed===item)item.reason='Send readiness check failed: '+String(error);}).finally(()=>{gatePending=false;});
   }
-  // Manual sending always cancels a queued send, avoiding duplicate submission.
-  document.addEventListener('click',e=>{if(e.target?.closest?.(sendSelector)&&draftScope()?.contains(e.target)){delayed=null;idleSince=0;}},true);
-  document.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.isComposing&&composer()?.contains(e.target)){delayed=null;idleSince=0;}},true);
+  // Backend build-log/ZIP submissions must not cancel the user's deferred draft.
+  document.addEventListener('click',e=>{if(!w.__ctlBackendSend&&!replaying&&e.target?.closest?.(sendSelector)&&draftScope()?.contains(e.target)&&!delayed?.suspended){delayed=null;idleSince=0;}},true);
+  document.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.isComposing&&composer()?.contains(e.target)&&!delayed?.suspended){delayed=null;idleSince=0;}},true);
   let replaying=false;
   const userIds=()=>new Set([...document.querySelectorAll('[data-conversation-role="user"], [data-message-author-role="user"]')].map(e=>e.closest('[data-turn-key],[data-message-id],[data-chatgpt-search-unit-key]')?.getAttribute('data-turn-key')||e.closest('[data-message-id]')?.getAttribute('data-message-id')||e.getAttribute('data-chatgpt-search-unit-key')||e.closest('[data-chatgpt-search-message-ids]')?.getAttribute('data-chatgpt-search-message-ids')).filter(Boolean));
-  async function submitWithOutputs(){
+  async function submitWithOutputs(deferredItem=null){
     if(sending)return;sending=true;const backendSend=!!w.__ctlBackendSend;
     try{
       await flushPending();const prepared=preparedSelection;preparedSelection=null;
@@ -424,8 +495,16 @@ export function installCodeRunnerButtons(theme = {}) {
       const retries=backendSend?0:zipRetries;
       const zip= retries>0 && typeof w.__chatgptCtlBrowserZip==='function' ? await w.__chatgptCtlBrowserZip({action:'prepare'}) : null;
       if(location.href!==url)throw new Error('Conversation changed before send');
+      if(deferredItem){
+        if(delayed!==deferredItem||deferredItem.suspended||deferredItem.blocked||w.__ctlBackendSend)return;
+        const check=await w.__chatgptCtlBrowserZip({action:'send-ready'});
+        if(delayed!==deferredItem||deferredItem.suspended||deferredItem.blocked||location.href!==url||w.__ctlBackendSend||check?.ready!==true||[...(draftScope()?.querySelectorAll(stopSelector)||[])].some(visibleControl)) {readySince=0;deferredItem.reason=check?.reason||'Waiting for hook readiness';return;}
+        button=[...(draftScope()?.querySelectorAll(sendSelector)||[])].find(b=>visibleControl(b)&&!b.disabled&&b.getAttribute('aria-disabled')!=='true');
+        if(!button)return;
+        delayed=null;idleSince=0;readySince=0;
+      }
       const initial=userIds();replaying=true;button.click();replaying=false;
-      if(zip){zipRetries=0;const input=draftScope()?.querySelector('[data-ctl-zip-retries] input');if(input)input.value='0';zipBusy=true;await w.__chatgptCtlBrowserZip({action:'start',previous:zip.previous,retries});}
+      if(zip){setZipValue(0);zipBusy=true;await w.__chatgptCtlBrowserZip({action:'start',previous:zip.previous,retries});}
       // Acknowledge only after a new user turn is observed and native draft files disappear.
       if(prepared?.selection.length){for(let i=0;i<120&&location.href===url;i++){await new Promise(r=>setTimeout(r,250));if([...userIds()].some(id=>!initial.has(id))&&!draftFiles().some(n=>filePattern.test(n))){await Promise.all([...selectionSaves.values()]);if(prepared.revision!==draftRevision)break;await w.__chatgptCtlConsumeCodeOutputs(prepared);invalidateHistory();for(const item of prepared.selection){const view=runViews.get(item.runId);if(view)for(const stream of ['stdout','stderr'])setShareSelected(view[stream].share,false,stream);}break;}}}
     }catch(error){console.error('[ctl outputs] send failed',error);showRestoreProgress('Output attachment/send failed',0,0,true);}finally{replaying=false;sending=false;draftSignature='';scheduleDraft();}
@@ -1052,18 +1131,29 @@ export function installCodeRunnerButtons(theme = {}) {
     setTimeout(() => { scheduled = false; if(lastUrl!==location.href){lastUrl=location.href;lastRestore=0;metadataAt=0;pendingPreviews.clear();draftSignature='';preparedSelection=null;draftExpected=[];draftError='';jumpRevision++;w.__ctlOutputNavigationActive=false;w.__ctlOutputNavigationSearching=false;showRestoreProgress('');} decorate();decorateAttachments();renderRestoreProgress();if(w.__ctlOutputNavigationActive&&!w.__ctlOutputNavigationSearching){const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'))||document.scrollingElement;if(thread&&thread.scrollHeight-thread.clientHeight-thread.scrollTop<250)w.__ctlOutputNavigationActive=false;} if(Date.now()-lastRestore>1000){lastRestore=Date.now();void restorePending();} },80);
   };
   const observer = new MutationObserver(records=>{if(records.some(r=>!r.target.closest?.('[data-chatgpt-ctl-local-ui]')&&!(r.addedNodes.length&&Array.from(r.addedNodes).every(n=>n instanceof Element&&n.matches('[data-chatgpt-ctl-local-ui]')))))schedule();});
-  // Capture before Monaco/native editor keybindings; never select a block by
-  // hover or stale focus. Reuse the same buttons as explicit mouse execution.
+  // Capture before Monaco/native editor keybindings. A live visible glow can
+  // select a block when keyboard focus is neutral; never use stale hover.
   window.addEventListener('keydown', event => {
     if (event.key !== 'Enter' || !event.ctrlKey || event.shiftKey || event.altKey || event.metaKey || event.isComposing || event.keyCode === 229) return;
     if (!/\/c\/[0-9a-f-]{36}/i.test(location.pathname)) return;
     const target = event.target;
     if (!(target instanceof Element) || composer()?.contains(target)) return;
-    const root = target.closest('[data-ctl-executable="true"]');
+    let root = target.closest('[data-ctl-executable="true"]');
+    if (!root) {
+      // A visible cursor highlight is an explicit target when focus is neutral.
+      // Never steal Ctrl+Enter from another editor, input or interactive control.
+      if(target.closest('input,textarea,select,button,a,[role="textbox"],[contenteditable]:not([contenteditable="false"]),[data-ctl-code-language]'))return;
+      const highlighted=w.__ctlHighlightedCode;
+      const glow=document.querySelector('[data-ctl-cursor-glow][data-visible="true"]');
+      if(!highlighted||highlighted.url!==location.href||!glow||getComputedStyle(glow).display==='none'||getComputedStyle(glow).visibility==='hidden'||Number(getComputedStyle(glow).opacity)<=0)return;
+      const hit=document.elementFromPoint(highlighted.x,highlighted.y);
+      if(hit?.closest('[data-ctl-executable="true"]')!==highlighted.root||hit?.closest('.ctl-run-history,.chatgpt-ctl-editor'))return;
+      root=highlighted.root;
+    }
     if (!root || !activeRoots().includes(root)) return;
     // Do not execute from an output history control or the legacy unsaved editor.
     if (target.closest('.ctl-run-history, .chatgpt-ctl-editor')) return;
-    const button = root.querySelector(shellState()?.active ? '[data-ctl-session-run]' : '[data-chatgpt-ctl-run]');
+    const button = root.querySelector((shellState()?.configured||shellState()?.active||shellState()?.starting) ? '[data-ctl-session-run]' : '[data-chatgpt-ctl-run]');
     if (!button) return;
     event.preventDefault();
     event.stopImmediatePropagation();
