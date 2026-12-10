@@ -1684,3 +1684,12 @@ Output history and stdout/stderr tabs use neutral gray text and borders when exc
 - Mount ZIP retry controls inside the native trailing picker row; enforce horizontal alignment.
 - Reserve a sidebar rail slot when native navigation leaves insufficient space; retain stable layout gating and rail metadata.
 - Add offline Chromium regression coverage for crowded navigation and vertical composer wrappers.
+
+### v0.2.2 — ZIP retry defaults and stop-on-artifact
+
+- `ctl send 'request'` sends an explicit zero retry budget. The omitted flag no longer serializes to `null` or inherits earlier settings. The terminal composer starts at zero as well. A positive `--zip-retries N` enables up to N automatic follow-ups (0–20); `--zip-followup` remains accepted for compatibility but does not enable retries by itself.
+- Normal retry monitoring stops when an assistant-owned ZIP download/link is detected in the current request/retry workflow, including earlier replies before automatic build corrections. Evidence includes visible controls, indexed assistant file metadata, or a matching verified download cursor. Old assistant turns and user uploads do not count. ZIP provision is distinct from successful download/build; the automatic hook still owns that workflow. Missing artifacts are rechecked after hook readiness before sending a retry.
+- Hover over the browser ZIP control or slider and press a digit 0–9 to set the count directly. Wheel/slider adjustment still supports 0–20. The unchecked-by-default `Force all retries even if ZIP provided` checkbox opts into the previous unconditional request behavior. A `!` suffix marks forced mode. The choice remains selected until unchecked or the conversation changes; the numeric budget resets to zero after submission. CLI equivalent: `ctl send --zip-retries 2 --zip-force-retries 'request'`.
+- Forced follow-ups continue to wait for the assistant and hook/build correction workflow; the retry count is a budget, not permission to bypass readiness or failed submissions.
+- Pass attachment selector arguments explicitly into Playwright browser callbacks rather than relying on unavailable lexical closures. Accept native `data-message-id` ownership and actual ZIP extensions in link destinations.
+- Regression checks: `node tests/zip-followup-policy.mjs`, `python tests/browser-zip-evidence.py`, `python tests/browser-deferred-send.py`. Live authenticated ChatGPT, Bun/PostgreSQL and Rust CLI builds are not covered by these offline tests. No new dependencies or database migrations.

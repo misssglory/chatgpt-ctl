@@ -85,12 +85,15 @@ enum Commands {
         /// Attach files and fill the composer, but do not submit the message
         #[arg(long, alias = "no-send", conflicts_with = "new_chat")]
         draft: bool,
-        /// After sending, request a project ZIP if the assistant finishes without downloadable artifacts.
+        /// Legacy ZIP follow-up switch; requires a positive --zip-retries count.
         #[arg(long = "zip-followup", conflicts_with = "draft")]
         zip_followup: bool,
-        /// ZIP follow-up retry count (default: 0, max: 20).
+        /// Maximum automatic ZIP follow-ups (default: 0, max: 20). A positive count enables retries.
         #[arg(long = "zip-retries", value_parser = clap::value_parser!(i32))]
         zip_retries: Option<i32>,
+        /// Run the requested number of ZIP follow-ups even if a ZIP was already provided.
+        #[arg(long = "zip-force-retries")]
+        zip_force_retries: bool,
         /// Gate a send on the prior response: none (default), wait-for-answer, or wait-for-hook (includes build-log replies).
         #[arg(long = "wait", value_parser = ["none", "wait-for-answer", "wait-for-hook"], default_value = "none")]
         wait: String,
@@ -1895,14 +1898,14 @@ async fn main() -> Result<()> {
                     if open.contains(&chat_id) { "" } else { " [not open]" });
             } else { println!("{chat_id}"); }
         }
-        Commands::Send { text, chat, files, new_chat, continue_from, draft, zip_followup, zip_retries, wait } => {
+        Commands::Send { text, chat, files, new_chat, continue_from, draft, zip_followup: _, zip_retries, zip_force_retries, wait } => {
             let interactive = text.is_none() && chat.is_none() && files.is_empty() && !new_chat && continue_from.is_none() && !draft;
             let composed = if interactive {
                 let client = connect(&url).await?;
                 match send_composer::compose(&client).await? { Some(draft) => Some(draft), None => { println!("send cancelled"); return Ok(()); } }
             } else { None };
-            let zip_followup = zip_followup || composed.as_ref().is_some_and(|d| d.zip_followup);
-            let zip_retries = zip_retries.or_else(|| composed.as_ref().map(|d| d.zip_retries));
+            let zip_retries = zip_retries.or_else(|| composed.as_ref().map(|d| d.zip_retries)).unwrap_or(0);
+            let zip_followup = zip_retries > 0;
             let text = composed.as_ref().map(|d| d.text.clone()).unwrap_or_else(|| text.unwrap_or_default());
             let new_chat = new_chat || continue_from.is_some();
             if continue_from.is_some() && draft { anyhow::bail!("--continue-from cannot be combined with --draft"); }
@@ -1936,6 +1939,7 @@ async fn main() -> Result<()> {
                 "send_existing": send_existing,
                 "zip_followup": zip_followup,
                 "zip_retries": zip_retries,
+                "zip_force_retries": zip_force_retries,
                 "wait": wait,
             }).to_string();
             // Explain why the CLI may remain blocked before posting the draft.
@@ -1961,7 +1965,7 @@ async fn main() -> Result<()> {
             let destination = value.get("chat_id").and_then(|v| v.as_str()).unwrap_or("focused chat");
             let browser_name = value.get("browser_name").and_then(|v| v.as_str()).unwrap_or("default");
             let url = value.get("url").and_then(|v| v.as_str()).unwrap_or("ChatGPT pane");
-            if zip_followup && !draft {
+            if zip_followup && zip_retries > 0 && !draft {
                 println!("ZIP follow-up monitoring enabled for {destination} (runs asynchronously in watcher)");
             }
             if draft {
@@ -2243,16 +2247,37 @@ mod cli_completion_tests {
     fn send_without_arguments_opens_composer() {
         let cli = Cli::try_parse_from(["chatgpt-ctl", "send"]).expect("send should accept no args");
         match cli.command {
-            Commands::Send { text, chat, files, draft, new_chat, zip_followup, zip_retries, continue_from, wait } => {
+            Commands::Send { text, chat, files, draft, new_chat, zip_followup, zip_retries, zip_force_retries, continue_from, wait } => {
                 assert!(text.is_none());
                 assert!(chat.is_none());
                 assert!(files.is_empty());
                 assert!(!draft && !new_chat && continue_from.is_none());
                 assert!(!zip_followup);
                 assert!(zip_retries.is_none());
+                assert!(!zip_force_retries);
                 assert_eq!(wait, "none");
             }
             other => panic!("expected send command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn send_zip_retries_are_opt_in_and_force_is_explicit() {
+        let cli = Cli::try_parse_from(["chatgpt-ctl", "send", "request"]).unwrap();
+        match cli.command {
+            Commands::Send { zip_retries, zip_force_retries, .. } => {
+                assert_eq!(zip_retries.unwrap_or(0), 0);
+                assert!(!zip_force_retries);
+            },
+            other => panic!("{other:?}"),
+        }
+        let cli = Cli::try_parse_from(["chatgpt-ctl", "send", "--zip-retries", "2", "--zip-force-retries", "request"]).unwrap();
+        match cli.command {
+            Commands::Send { zip_retries, zip_force_retries, .. } => {
+                assert_eq!(zip_retries, Some(2));
+                assert!(zip_force_retries);
+            },
+            other => panic!("{other:?}"),
         }
     }
 

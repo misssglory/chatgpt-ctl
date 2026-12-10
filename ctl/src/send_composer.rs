@@ -39,14 +39,9 @@ pub async fn compose(client: &Client) -> Result<Option<Draft>> {
     }
     let mut selected = focused.and_then(|id| panes.iter().position(|p|p.id==id)).unwrap_or(0);
     client.batch_execute("CREATE TABLE IF NOT EXISTS chat_send_zip_settings (chat_id uuid PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, retries integer NOT NULL DEFAULT 0 CHECK(retries BETWEEN 0 AND 20), updated_at timestamptz NOT NULL DEFAULT now())").await?;
-    let mut retries = Vec::new();
-    for p in &panes {
-        let count = client.query_opt("SELECT retries FROM chat_send_zip_settings WHERE chat_id=$1", &[&p.id]).await?.map(|r|r.get::<_, i32>(0)).unwrap_or(0);
-        retries.push(count);
-    }
+    let mut retries = vec![0i32; panes.len()];
     let mut chat_status = readiness(panes[selected].id);
     let mut buffer = String::new();
-    let mut zip_followup = false;
     let mut pick_chat = false;
     let mut list_state = ListState::default();
     let mut status_line = String::from("Ctrl+Enter/F10: send · Tab: chats · Ctrl+arrows: history · Ctrl+R: status · Esc: cancel");
@@ -71,7 +66,7 @@ pub async fn compose(client: &Client) -> Result<Option<Draft>> {
                     frame.render_widget(Paragraph::new(buffer.as_str()).wrap(Wrap { trim:false })
                         .block(Block::default().title(" Message · paste or type multiline text ").borders(Borders::ALL)),chunks[1]);
                 }
-                let settings = Line::from(vec![Span::raw("ZIP follow-up: "),Span::styled(if zip_followup { "ON" } else { "OFF" },Style::default().fg(if zip_followup {Color::Green}else{Color::DarkGray})),
+                let settings = Line::from(vec![Span::raw("ZIP follow-up: "),Span::styled(if retries[selected]>0 { "ON" } else { "OFF" },Style::default().fg(if retries[selected]>0 {Color::Green}else{Color::DarkGray})),
                     Span::raw(format!("  ·  retries: {}  ·  Ctrl+Z toggle  ·  Ctrl+ +/- adjust", retries[selected]))]);
                 frame.render_widget(Paragraph::new(settings).block(Block::default().title(" Automatic ZIP recovery ").borders(Borders::ALL)),chunks[2]);
                 frame.render_widget(Paragraph::new(status_line.as_str()),chunks[3]);
@@ -88,7 +83,7 @@ pub async fn compose(client: &Client) -> Result<Option<Draft>> {
                 (KeyCode::Up, false) if pick_chat => { selected=selected.saturating_sub(1);chat_status=readiness(panes[selected].id); },
                 (KeyCode::Down, false) if pick_chat => { selected=(selected+1).min(panes.len()-1);chat_status=readiness(panes[selected].id); },
                 (KeyCode::Enter, false) if pick_chat => {pick_chat=false;},
-                (KeyCode::Char('z'), true) => {zip_followup=!zip_followup;},
+                (KeyCode::Char('z'), true) => {retries[selected]=if retries[selected]>0 {0}else{1};},
                 (KeyCode::Char('+') | KeyCode::Char('='), true) => {retries[selected]=(retries[selected]+1).min(20);},
                 (KeyCode::Char('-'), true) => {retries[selected]=(retries[selected]-1).max(0);},
                 (KeyCode::Up | KeyCode::Left, true) => {
@@ -102,7 +97,7 @@ pub async fn compose(client: &Client) -> Result<Option<Draft>> {
                 },
                 (KeyCode::Enter, true) | (KeyCode::F(10), _) => {
                     if buffer.trim().is_empty() {status_line="Enter a message before sending".into();continue;}
-                    return Ok(Some(Draft {chat_id:panes[selected].id,text:buffer.clone(),zip_followup,zip_retries:retries[selected]}));
+                    return Ok(Some(Draft {chat_id:panes[selected].id,text:buffer.clone(),zip_followup:retries[selected]>0,zip_retries:retries[selected]}));
                 },
                 (KeyCode::Enter, false) if !pick_chat => {buffer.push('\n');},
                 (KeyCode::Backspace, false) if !pick_chat => {buffer.pop();},
