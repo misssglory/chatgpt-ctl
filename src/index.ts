@@ -1,3 +1,4 @@
+import { continuationHandoff } from "./continuation-handoff.mjs";
 import { postgresSafeJson, postgresSafeText } from "./postgres-safe-json.mjs";
 import { recoverHookProgress } from "./hook-state-recovery.mjs";
 import { PersistentShell } from "./persistent-shell.mjs";
@@ -3899,6 +3900,7 @@ async function saveFocusedHtmlSnapshot(page: Page, browserName: string, director
 
 // Browser submissions reuse the control server's ZIP monitor.
 let browserZipMonitor: ((page: Page, chatId: string, previous: string, retries: number, forceRetries: boolean) => void) | undefined;
+let browserZipStatus: ((chatId: string) => {remaining:number;forceRetries:boolean} | null) | undefined;
 let browserZipBusy: ((chatId: string) => boolean) | undefined;
 let browserDeferredGate: ((page: Page, requireLatest?: boolean) => Promise<string | null>) | undefined;
 async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus, cfg: Config, sql: Sql, configPath: string) {
@@ -3916,11 +3918,13 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   const shells = new Map<string, PersistentShell>();
   const shellQueues = new WeakMap<PersistentShell, Promise<unknown>>();
   const shellCounts = new WeakMap<PersistentShell, number>();
+  const codeStops = new Map<string,{chatId:string;page:Page;abort:AbortController;startedMs:number;reason:string;session:boolean}>();
+  runtime.context.once("close",()=>{for(const entry of codeStops.values())entry.abort.abort();});
   runtime.context.once("close",()=>{for(const shell of shells.values())shell.close();shells.clear();});
   await runtime.context.exposeBinding("__chatgptCtlBrowserZip", async (source, request: {action:string; retries?:number; previous?:string; forceRetries?:boolean}) => {
     const page=source.page, chatId=normalizeUuid(page.url());
     if(!chatId || page.isClosed() || source.frame!==page.mainFrame() || new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin) throw new Error("Invalid ZIP request");
-    if(request.action==='status') return {busy:browserZipBusy?.(chatId)??false};
+    if(request.action==='status') {const status=browserZipStatus?.(chatId);return {busy:browserZipBusy?.(chatId)??false,remaining:status?.remaining??null,forceRetries:status?.forceRetries??false};}
     if(request.action==='send-ready') {
       const reason = !browserZipBusy || !browserDeferredGate ? 'Send gate initializing' : browserZipBusy(chatId) ? 'ZIP follow-up active' : await browserDeferredGate(page,true);
       const finalReason = reason || (browserZipBusy?.(chatId) ? 'ZIP follow-up active' : normalizeUuid(page.url())!==chatId ? 'Conversation changed' : null);
@@ -3967,9 +3971,25 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     try{return await startup;}catch(error){shellErrors.set(chatId,String(error));shellRetryAfter.set(chatId,Date.now()+15000);throw error;}
     finally{if(shellStarting.get(chatId)===startup)shellStarting.delete(chatId);}
   };
-  const waitShellReady = async (page:Page, chatId:string, url:string, shell:PersistentShell, signal?:AbortSignal) => {
+  const waitShellReady = async (page:Page, chatId:string, url:string, shell:PersistentShell, signal?:AbortSignal, runId?:string) => {
+    let viewportRecoveryAttempts = 0;
+    let lastViewportRecovery = 0;
     await waitForShellHook({signal,valid:()=>!page.isClosed()&&page.url()===url&&shell.alive,
-      check:async()=> !shell.initialized ? "Shell initializing" : browserZipBusy?.(chatId) ? "ZIP follow-up active" : browserDeferredGate ? await browserDeferredGate(page) : "Hook gate initializing"});
+      check:async()=> {
+        const reason=!shell.initialized ? "Shell initializing" : browserZipBusy?.(chatId) ? "ZIP follow-up active" : browserDeferredGate ? await browserDeferredGate(page,true) : "Hook gate initializing";
+        if (viewportRecoveryAttempts < 3 && Date.now()-lastViewportRecovery >= 3000 && reason === "waiting for latest conversation turns" && !signal?.aborted && page.url()===url && !pagesReadingAttachmentHistory.has(page)) {
+          const busy = await page.evaluate(() => Boolean((window as any).__ctlQuestionNavigationSearching||(window as any).__ctlOutputNavigationSearching || Array.from(document.querySelectorAll('main [data-testid="stop-button"],main [data-composer-navigation-target="stop"]')).some(el=>el.getClientRects().length&&!el.closest('[inert]')))).catch(()=>true);
+          if (!busy && !signal?.aborted && page.url()===url) {
+            viewportRecoveryAttempts++;
+            lastViewportRecovery = Date.now();
+            await page.evaluate(isThreadNearEnd,true).catch(()=>false);
+            log.info(`[shell] restored latest viewport for explicit queued run chat=${chatId}`);
+          }
+        }
+        const record=runId?codeStops.get(runId):undefined;
+        if(record&&record.reason!==(reason??"")){record.reason=reason??"";void page.evaluate(({id,reason})=>(window as any).__ctlCodeWaiting?.(id,reason),{id:runId,reason:record.reason}).catch(()=>{});}
+        return reason;
+      },pause:()=>new Promise(resolve=>setTimeout(resolve,1500))});
   };
   await runtime.context.exposeBinding("__chatgptCtlShell", async (source, action: string) => {
     const page=source.page, chatId=normalizeUuid(page.url());
@@ -3991,7 +4011,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       void ensureShell(chatId).catch(()=>undefined);
     }
     const shell=shells.get(chatId);
-    return {active:!!shell?.alive && shell.initialized,starting:shellStarting.has(chatId)||!!shell?.alive&&!shell.initialized,nix:shell?.alive?shell.nix:nix,pending:shell? shellCounts.get(shell)??0 : 0,configured:!!hook,error:shellErrors.get(chatId)??''};
+    return {active:!!shell?.alive && shell.initialized,starting:shellStarting.has(chatId)||!!shell?.alive&&!shell.initialized,nix:shell?.alive?shell.nix:nix,pending:shell? shellCounts.get(shell)??0 : 0,configured:!!hook,error:shellErrors.get(chatId)??'',runs:[...codeStops.entries()].filter(([,r])=>r.chatId===chatId&&r.page===page).map(([id,r])=>({id,startedMs:r.startedMs,reason:r.reason}))};
   });
   // Explicit terminal submissions share the code-block FIFO and shell environment.
   await runtime.context.exposeBinding("__chatgptCtlShellCommand", async (source, request: {pageUrl:string;code:string}) => {
@@ -4053,7 +4073,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     runId: string; chatId: string; blockKey?: string; language: "bash" | "sql" | "python"; cwd: string;
     code: string; exitCode: number; stdout: CodeStreamRecord; stderr: CodeStreamRecord;
     includeStdout: boolean; includeStderr: boolean; finishedAt: string; startedAt?: string;
-    state: "pending" | "prepared";
+    state: "pending" | "prepared"; session?:boolean; queuedAt?:string; cancelled?:boolean;
   };
   const saveCodeRun = async (record: SavedCodeRun) => {
     const {data: out, ...stdout} = record.stdout;
@@ -4111,8 +4131,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     outputSpoolDirs.clear();
   });
   const activeCodeRunIds = new Set<string>();
-  const codeStops = new Map<string,{chatId:string; page:Page; abort:AbortController}>();
-  runtime.context.once("close",()=>{for(const entry of codeStops.values())entry.abort.abort();});
+  
   await runtime.context.exposeBinding("__chatgptCtlStopCodeBlock",async (source, request:{runId:string;pageUrl:string})=>{
     const entry=codeStops.get(request.runId);
     if(!entry || entry.page!==source.page || entry.chatId!==normalizeUuid(source.page.url()) || source.frame!==source.page.mainFrame() || request.pageUrl!==source.page.url()) return false;
@@ -4124,7 +4143,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const rows = await sql`SELECT CASE WHEN block_key IS NULL THEN metadata ELSE (metadata - 'code') || jsonb_build_object('commandPreview', left(metadata->>'code', 8192)) END AS metadata FROM chat_code_runs WHERE chat_id=${chatId}::uuid ORDER BY finished_at,run_id`;
     return rows.map(row => row.metadata as SavedCodeRun)
       .map(record => ({ runId: record.runId, blockKey: record.blockKey ?? null, code: record.blockKey ? "" : record.code, commandPreview: (record as SavedCodeRun & {commandPreview?: string}).commandPreview ?? record.code?.slice(0,8192), language: record.language,
-        exitCode: record.exitCode, finishedAt: record.finishedAt, startedAt: record.startedAt,
+        exitCode: record.exitCode, finishedAt: record.finishedAt, startedAt: record.startedAt, queuedAt:record.queuedAt, session:record.session, cancelled:record.cancelled,
         includeStdout: record.includeStdout, includeStderr: record.includeStderr,
         stdout: { bytes: record.stdout.bytes, truncated: record.stdout.truncated },
         stderr: { bytes: record.stderr.bytes, truncated: record.stderr.truncated } }));
@@ -4258,11 +4277,15 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(request.runId)) throw new Error("Invalid code-run identifier");
     if (typeof request.code !== "string" || !request.code.trim() || request.code.length > 200_000)
       throw new Error("Empty or excessively large code block");
-    const selectedShell = request.session ? await ensureShell(chatId) : undefined;
-    if(request.session) shellManualStops.delete(page);
     if(codeStops.has(request.runId))throw new Error("Duplicate code-run identifier");
     const abort=new AbortController();
-    codeStops.set(request.runId,{chatId,page,abort});
+    const runState={chatId,page,abort,queuedMs:Date.now(),startedMs:0,reason:request.session?"Shell initializing":"Preparing execution",session:!!request.session};
+    codeStops.set(request.runId,runState);
+    try {
+    const selectedShell = request.session ? await ensureShell(chatId) : undefined;
+    if(abort.signal.aborted)throw new Error("Execution cancelled before start");
+    if(request.session) shellManualStops.delete(page);
+    runState.reason=request.session?"Waiting for preceding shell command":"Preparing execution";
     const execute = async () => {
     if(abort.signal.aborted)throw new Error("Queued execution cancelled");
     const hook = await loadChatHook(sql, chatId);
@@ -4283,6 +4306,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if(abort.signal.aborted)throw new Error("Execution cancelled before start");
     activeCodeRunIds.add(request.runId);
     let startedAt = new Date().toISOString();
+    runState.startedMs=Date.parse(startedAt);runState.reason="";
     void page.evaluate(({id,at})=>(window as any).__ctlCodeExecutionStarted?.(id,at),{id:request.runId,at:Date.parse(startedAt)}).catch(()=>undefined);
 
     const isolated = process.platform === "linux";
@@ -4361,7 +4385,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       const {data: errData, ...errMeta} = err;
       const metadata = {runId:request.runId,chatId,blockKey:request.blockKey,language:request.language,cwd,
         code:request.code,exitCode:code,stdout:outMeta,stderr:errMeta,includeStdout:true,includeStderr:true,
-        startedAt,finishedAt,state:"pending",session:!!request.session,timedOut:false,cancelled:abort.signal.aborted};
+        startedAt,finishedAt,queuedAt:new Date(runState.queuedMs).toISOString(),state:"pending",session:!!request.session,timedOut:false,cancelled:abort.signal.aborted};
       await sql.begin(async tx => {
         await tx`SELECT pg_advisory_xact_lock(hashtextextended(${chatId + ':' + request.blockKey},0))`;
         await tx`UPDATE chat_code_runs SET metadata=metadata || jsonb_build_object(
@@ -4369,7 +4393,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
           'includeStderr', CASE WHEN COALESCE((metadata->>'manualStderr')::boolean,false) THEN COALESCE((metadata->>'includeStderr')::boolean,false) ELSE false END)
           WHERE chat_id=${chatId}::uuid AND (block_key=${request.blockKey} OR (block_key IS NULL AND metadata->>'language'=${request.language} AND metadata->>'code'=${request.code}))`;
         await tx`INSERT INTO chat_code_runs(run_id,chat_id,block_key,finished_at,metadata,stdout,stderr)
-          VALUES(${request.runId},${chatId}::uuid,${request.blockKey},${finishedAt}::timestamptz,${tx.json(metadata)},${outData!},${errData!})`;
+          VALUES(${request.runId},${chatId}::uuid,${request.blockKey},${finishedAt}::timestamptz,${tx.json(postgresSafeJson(metadata))},${outData!},${errData!})`;
       });
       log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${code} stdout_bytes=${out.bytes} stderr_bytes=${err.bytes}`);
       return { exit_code: code, cancelled:abort.signal.aborted, cwd, nix_flake: selectedShell?.nix ?? useNixFlake, streams: {stdout: {bytes:out.bytes,truncated:out.truncated},stderr:{bytes:err.bytes,truncated:err.truncated}} };
@@ -4380,14 +4404,14 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
 
     }
     };
-    try {
     if(!selectedShell)return await execute();
     const shell=selectedShell;
     shellCounts.set(shell,(shellCounts.get(shell)??0)+1);
     let entered=false;
     const task=(shellQueues.get(shell)??Promise.resolve()).then(async()=>{
       if(abort.signal.aborted)throw new Error("Queued execution cancelled");
-      await waitShellReady(page,chatId,request.pageUrl,shell,abort.signal);
+      runState.reason="Checking hook readiness";
+      await waitShellReady(page,chatId,request.pageUrl,shell,abort.signal,request.runId);
       if(abort.signal.aborted)throw new Error("Queued execution cancelled");
       entered=true;
       if(!shell.alive)throw new Error("Persistent shell closed before queued execution");
@@ -4718,12 +4742,12 @@ function startControlServer(
     const chatId = normalizeUuid(page.url());
     if (!chatId) return requireLatest ? "conversation identity unavailable" : null;
     if (!await page.evaluate(isConversationMounted, chatId).catch(()=>false)) return "conversation is still loading";
-    if (requireLatest && !await page.evaluate(isThreadNearEnd).catch(()=>false)) return "waiting for latest conversation turns";
     if (mode === "wait-for-hook") {
       if (sendGate.activeHooks.has(chatId)) return "previous hook is running";
       if (Array.from(sendGate.pendingZips.keys()).some(key => key.startsWith(`${chatId}:`)))
         return "previous ZIP download/hook is awaiting retry";
     }
+    if (requireLatest && !await page.evaluate(isThreadNearEnd).catch(()=>false)) return "waiting for latest conversation turns";
     const chat = await scrapeCurrentChat(page).catch(() => null);
     if (!chat || chat.id !== chatId) return "previous conversation is still loading";
     if (await hasStreamErrorRetry(page, chatId)) return "previous assistant answer failed: awaiting message-stream Retry";
@@ -4782,7 +4806,7 @@ function startControlServer(
   // ZIP-follow-up requests are fire-and-forget after the original /send has
   // succeeded. They use the same pane/gate as regular ctl sends, never a new
   // browser context. Retries are opt-in per send.
-  const zipFollowupJobs = new Map<string, { startedAt: number; remaining: number; status: string }>();
+  const zipFollowupJobs = new Map<string, { startedAt: number; remaining: number; status: string; forceRetries:boolean }>();
   const ensureZipFollowupTable = async () => {
     await sql`CREATE TABLE IF NOT EXISTS chat_send_zip_settings (
       chat_id uuid PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
@@ -4795,7 +4819,7 @@ function startControlServer(
       log.warn(`[send/zip-followup] already monitoring chat=${chatId}; skipping duplicate job`);
       return;
     }
-    const state = { startedAt: Date.now(), remaining: attempts, status: "awaiting assistant" };
+    const state = { startedAt: Date.now(), remaining: attempts, status: "awaiting assistant", forceRetries };
     zipFollowupJobs.set(chatId, state);
     void (async () => {
       let userId = initialUserId;
@@ -4857,10 +4881,10 @@ function startControlServer(
               log.warn(`[send/zip-followup] retry limit reached (${attempts}) chat=${chatId}; ZIP provided=${zipProvided}; stopping`);
               return;
             }
-            state.remaining = attempts - attempt - 1;
             state.status="sending request";
             log.info(`[send/zip-followup] ${forceRetries ? "forced retry" : "no ZIP"} chat=${chatId} assistant=${reply.id}; sending follow-up ${attempt+1}/${attempts}`);
             await sendInPage(page, "Provide next version ZIP project", chatId);
+            state.remaining = attempts - attempt - 1;
             // Wait for the new user message to mount. Never reuse the previous
             // user ID, which could cause duplicate requests after a long reply.
             const sentDeadline=Date.now()+120_000;
@@ -4885,11 +4909,12 @@ function startControlServer(
       }
     })();
   };
-  const browserZipPending=new Set<string>();
+  const browserZipPending=new Map<string,{remaining:number;forceRetries:boolean}>();
+  browserZipStatus=chatId=>zipFollowupJobs.get(chatId)??browserZipPending.get(chatId)??null;
   browserZipBusy=chatId=>browserZipPending.has(chatId)||zipFollowupJobs.has(chatId);
   browserZipMonitor=(page,chatId,previous,retries,forceRetries)=>{
     if(browserZipBusy?.(chatId))return;
-    browserZipPending.add(chatId);
+    browserZipPending.set(chatId,{remaining:retries,forceRetries});
     void (async()=>{
       try {
         const deadline=Date.now()+120_000;
@@ -5701,10 +5726,11 @@ async function watch(cfg: Config, configPath: string) {
   let controlServer: ReturnType<typeof Bun.serve> | undefined;
   const activeRollovers = new Set<string>();
   const rolloverRetryAt = new Map<string, number>();
-  const rolloverChats = async (runtime: BrowserRuntime, old: ScrapedChat, hook: ChatHook) => {
+  const rolloverChats = async (runtime: BrowserRuntime, old: ScrapedChat, hook: ChatHook, oldPage: Page) => {
     if (activeRollovers.has(old.id) || Date.now() < (rolloverRetryAt.get(old.id) || 0)) return;
     activeRollovers.add(old.id);
     let successor: Page | undefined;
+    let handoffDir: string | undefined;
     try {
       const existing = await sql`SELECT next_chat_id::text AS next_id, draft_ready, archive_path
         FROM chatgpt_watcher_chat_links WHERE previous_chat_id=${old.id}::uuid`;
@@ -5715,7 +5741,27 @@ async function watch(cfg: Config, configPath: string) {
         log.warn(`[rollover] previous=${old.id} already has an unfinished successor=${existing[0]!.next_id}; refusing to create duplicate`);
         return;
       }
+      // Capture the last exchange before creating a new tab or running wcz.
+      // The current DOM may be a virtualized historical viewport, so retain
+      // the database tail as a fallback and never assume it is fully mounted.
+      const nearEnd = await oldPage.evaluate(isThreadNearEnd).catch(() => false);
+      const live = nearEnd ? await scrapeCurrentChat(oldPage).catch(() => null) : null;
+      const useLive = live?.id === old.id && normalizeUuid(oldPage.url()) === old.id;
+      const indexed = await sql`WITH last_question AS (
+        SELECT sequence, first_seen_at, id FROM messages
+        WHERE chat_id=${old.id}::uuid AND role='user'
+        ORDER BY sequence DESC,first_seen_at DESC,id DESC LIMIT 1
+      ) SELECT m.id::text AS id, m.role, m.content, m.completed FROM messages m
+        CROSS JOIN last_question q
+        WHERE m.chat_id=${old.id}::uuid AND m.role IN ('user','assistant')
+          AND (m.sequence,m.first_seen_at,m.id) >= (q.sequence,q.first_seen_at,q.id)
+        ORDER BY m.sequence,m.first_seen_at,m.id` as unknown as ScrapedMessage[];
+      const handoff = continuationHandoff({chatId:old.id,url:old.url,title:old.title,
+        messages:useLive ? live!.messages : [], indexed, nearEnd:useLive});
       const archive = await createContinuationArchive(configPath, hook);
+      handoffDir = await mkdtemp(path.join(os.tmpdir(), "ctl-continuation-"));
+      const handoffPath = path.join(handoffDir, "previous-question-and-answer.txt");
+      await writeFile(handoffPath, handoff, {encoding:"utf8",mode:0o600});
       const projectRows = await sql`SELECT project_id FROM chatgpt_watcher_project_scans
         WHERE chat_id=${old.id}::uuid AND browser_name=${runtime.name}
         ORDER BY updated_at DESC LIMIT 1`;
@@ -5729,9 +5775,11 @@ async function watch(cfg: Config, configPath: string) {
         .waitFor({state:"visible",timeout:30000});
       const opening = `Continuing the previous conversation: ${new URL(`/c/${old.id}`, cfg.chatgpt.url)}. ` +
         `The previous chat reached its length limit. The current project snapshot is attached. ` +
-        `Continue development using the attached ZIP as the project baseline.`;
+        `The separate previous-question-and-answer.txt contains the last recorded exchange from the old chat. ` +
+        `Read it for context, then continue development using the attached ZIP as the project baseline. ` +
+        `Do not assume an incomplete or missing previous answer was completed.`;
       try {
-        await sendInPage(successor, opening, undefined, [archive], true);
+        await sendInPage(successor, opening, undefined, [archive, handoffPath], true);
       } catch (error) {
         await successor.waitForFunction(() => /\/c\/[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(location.pathname),
           null, {timeout:7000}).catch(() => undefined);
@@ -5751,13 +5799,23 @@ async function watch(cfg: Config, configPath: string) {
       await recordChatBrowser(sql, nextId, runtime.name);
       setVirtualFocus(focus, runtime, successor, "ctl");
       void successor.bringToFront().catch(() => {});
-      log.info(`[rollover] COMPLETE previous=${old.id} next=${nextId} first_message_zip=${archive}`);
+      log.info(`[rollover] COMPLETE previous=${old.id} next=${nextId} first_message_zip=${archive} handoff=previous-question-and-answer.txt`);
     } catch (err) {
       rolloverRetryAt.set(old.id, Date.now()+60_000);
       await sql`UPDATE chatgpt_watcher_chat_links SET last_error=${String(err).slice(0,2000)}
         WHERE previous_chat_id=${old.id}::uuid`.catch(()=>{});
       log.error(`[rollover] chat=${old.id} failed (retry in 60s): ${formatError(err)}`);
-    } finally { activeRollovers.delete(old.id); }
+    } finally {
+      activeRollovers.delete(old.id);
+      // Keep upload backing files available until the successor closes, even
+      // when the first-message acknowledgement was uncertain.
+      if (handoffDir) {
+        const dir = handoffDir;
+        const cleanup = () => void rm(dir, {recursive:true,force:true}).catch(() => {});
+        if (successor && !successor.isClosed()) successor.once("close", cleanup);
+        else cleanup();
+      }
+    }
   };
   const handledHookDownloads = new Set<string>();
   // An automatic ZIP may become downloadable minutes after its link appears.
@@ -6050,10 +6108,18 @@ async function watch(cfg: Config, configPath: string) {
             // Explicit question navigation can mount previously unseen historical
             // responses. Do not classify them as fresh or retry historical turns.
             // Resume on the terminal viewport, so new completions can be seen.
-            if (await page.evaluate(() => ((window as any).__ctlQuestionNavigationHistory === true || (window as any).__ctlOutputNavigationActive === true)).catch(() => false)) return;
+            if (await page.evaluate(() => {
+              const w=window as any;
+              return Boolean(w.__ctlQuestionNavigationSearching||w.__ctlOutputNavigationSearching);
+            }).catch(() => false)) return;
+            if (await page.evaluate(() => Boolean((window as any).__ctlQuestionNavigationHistory||(window as any).__ctlOutputNavigationActive)).catch(()=>false) && !await page.evaluate(isThreadNearEnd).catch(()=>false)) return;
             const chat = await scrapeCurrentChat(page);
             if (!chat) return;
-            if (await page.evaluate(() => ((window as any).__ctlQuestionNavigationHistory === true || (window as any).__ctlOutputNavigationActive === true)).catch(() => false)) return;
+            if (await page.evaluate(() => {
+              const w=window as any;
+              return Boolean(w.__ctlQuestionNavigationSearching||w.__ctlOutputNavigationSearching);
+            }).catch(() => false)) return;
+            if (await page.evaluate(() => Boolean((window as any).__ctlQuestionNavigationHistory||(window as any).__ctlOutputNavigationActive)).catch(()=>false) && !await page.evaluate(isThreadNearEnd).catch(()=>false)) return;
             // Recover failed assistant generation before the full-history
             // readiness gate and before marking its response as completed.
             // No hook or next ctl send may proceed while the error is visible.
@@ -6119,7 +6185,7 @@ async function watch(cfg: Config, configPath: string) {
               lastSeenChatByPage.set(page, chat.id);
               const rolloverHook = await loadChatHook(sql, chat.id);
               if (rolloverHook?.enabled && await hasConversationLengthLimit(page)) {
-                void rolloverChats(runtime, chat, rolloverHook);
+                void rolloverChats(runtime, chat, rolloverHook, page);
                 return;
               }
 
@@ -6143,7 +6209,7 @@ async function watch(cfg: Config, configPath: string) {
             if (hook?.enabled && await hasConversationLengthLimit(page)) {
               // Separate task: polling/persistence remains responsive while wcz
               // and the UI prepare the new conversation. Deduplicated by ID.
-              void rolloverChats(runtime, chat, hook);
+              void rolloverChats(runtime, chat, hook, page);
               return;
             }
             const hookWasInitialized = initializedHookChats.has(chat.id);

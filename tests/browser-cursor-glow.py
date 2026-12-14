@@ -15,7 +15,7 @@ with sync_playwright() as p:
     assert glow.evaluate("e=>e.style.getPropertyValue('--ctl-glow-x')")=='80px'
     page.mouse.move(120,80);page.wait_for_timeout(400);assert glow.evaluate("e=>e.style.getPropertyValue('--ctl-glow-x')")=='120px'
     assert page.locator('[data-thread-scroll-footer]').evaluate("e=>getComputedStyle(e,'::after').display")=='none'
-    page.mouse.move(700,300);page.wait_for_timeout(400);assert not glow.is_visible()
+    page.mouse.move(700,300);page.wait_for_timeout(400);assert glow.is_visible();assert glow.evaluate("e=>e.style.getPropertyValue('--ctl-glow-color')")=='#e65b68'
     page.evaluate("""()=>{const main=document.querySelector('main');main.insertAdjacentHTML('beforeend','<div style="height:700px"></div><div data-user-message-bubble="true" style="height:120px">question</div><div style="height:800px"></div>');}""")
     page.mouse.move(80,300);page.wait_for_timeout(400)
     page.evaluate("window.scrollTo(0,document.querySelector('[data-user-message-bubble]').getBoundingClientRect().top-250)")

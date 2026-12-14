@@ -11,7 +11,7 @@ let roots = [];
 let threads = [];
 globalThis.location = {pathname:`/c/${chatId}`};
 globalThis.getComputedStyle = () => ({visibility:'visible'});
-globalThis.document = {querySelectorAll:s=>s==='main'?roots:threads,scrollingElement:null};
+globalThis.document = {querySelectorAll:s=>s==='main'?roots:s.includes('.thread-scroll-container')?threads:[],scrollingElement:null};
 // A mounted composer may be disabled while the assistant generates. No
 // answer-text stability, Stop button, or completion check is needed to open.
 roots = [node({children:{composer:[node()],transcripts:[node({owner:chatId})]}})];
@@ -31,6 +31,16 @@ let top=100;
 threads=[{...node(),scrollHeight:3000,clientHeight:1000,get scrollTop(){return top},set scrollTop(v){throw new Error('readiness must never scroll')}}];
 assert.equal(isThreadNearEnd(),false);
 top=1900;assert.equal(isThreadNearEnd(),true);
+// A different visible scroll host may be above the real transcript in DOM order.
+const other = {...node(),clientHeight:1000,scrollHeight:9000,scrollTop:0,contains:()=>false};
+let actualTop=1900;
+const actual = {...node(),clientHeight:1000,scrollHeight:3000,get scrollTop(){return actualTop},set scrollTop(v){actualTop=Math.min(v,2000)},contains:()=>true};
+const transcript = {...node(),parentElement:actual};
+globalThis.getComputedStyle = () => ({visibility:'visible',overflowY:'auto'});
+globalThis.document.querySelectorAll = s=>s.includes('.thread-scroll-container')?[other,actual]:s.includes('data-rail-chat-transcript')?[transcript]:[];
+assert.equal(isThreadNearEnd(),true);
+actualTop=500;assert.equal(isThreadNearEnd(),false);assert.equal(actualTop,500);
+assert.equal(isThreadNearEnd(true),true);assert.equal(actualTop,2000);assert.equal(other.scrollTop,0);
 const chat={id:chatId,isStreaming:true,messages:[{id:'m',role:'assistant',content:'generating',completed:false}]};
 assert.equal(nextInitialReadySample(undefined,chat,true,chatId),null);
 chat.isStreaming=false;chat.messages[0].completed=true;

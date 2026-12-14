@@ -1693,3 +1693,32 @@ Output history and stdout/stderr tabs use neutral gray text and borders when exc
 - Forced follow-ups continue to wait for the assistant and hook/build correction workflow; the retry count is a budget, not permission to bypass readiness or failed submissions.
 - Pass attachment selector arguments explicitly into Playwright browser callbacks rather than relying on unavailable lexical closures. Accept native `data-message-id` ownership and actual ZIP extensions in link destinations.
 - Regression checks: `node tests/zip-followup-policy.mjs`, `python tests/browser-zip-evidence.py`, `python tests/browser-deferred-send.py`. Live authenticated ChatGPT, Bun/PostgreSQL and Rust CLI builds are not covered by these offline tests. No new dependencies or database migrations.
+
+### v0.2.3 — Reading anchors
+
+With `[appearance] cursor_glow = true`, assistant responses have an 85px-radius reddish hover glow (other surfaces retain their existing glow). Hover over answer text and press `Alt+Shift+A` to pin a larger 155px-radius reading marker. Press the same shortcut again to clear it. `Alt+Shift+R` returns to the marked text if the answer is mounted. The anchor follows text offsets through scrolling and ordinary streaming DOM replacement, using a message/search-unit identifier when available. It is local to the current page and clears on conversation changes; it is not persisted across reloads. If a virtualized answer is unmounted, the marker is hidden until it is mounted again. Both shortcuts can be configured under `[appearance]` (`reading_anchor_hotkey`, `reading_anchor_jump_hotkey`); set either to an empty string to disable it. The watcher does not alter native auto-scroll behavior.
+
+### v0.2.4
+
+- Stable composer ZIP/status ordering; active ZIP remaining counter and visible forced retry checkbox.
+- Batched live output rendering and slower status updates; exclude local UI mutations from transcript scans.
+- Backend run status reconciliation, explicit shell waiting reasons, and collapsible Runs tab with saved and live history. When waiting for latest conversation turns, click the waiting status to return to the bottom.
+
+### v0.2.5 — automatic rollover handoff
+
+Automatic conversation-length rollover for a chat with an enabled hook attaches both the freshly generated and integrity-checked `wcz .` project ZIP and `previous-question-and-answer.txt` to the successor's first user message. The handoff includes the old conversation ID, title and URL, the latest captured user question, and subsequent assistant content. Incomplete or missing answers are labeled explicitly. The current conversation tail is preferred when mounted; otherwise the indexed PostgreSQL history is used. Temporary handoff files are private and retained until the successor pane closes to support native attachment uploads. The explicit `ctl send --continue-from` behavior is unchanged.
+
+Test: `node tests/continuation-handoff.mjs`.
+
+### v0.2.6
+
+- Sidebar and question-rail wheel events scroll the chat by default; disable with `[appearance.navigation] sidebar_scroll_chat = false`.
+- Global fallback cursor glow is enabled by default when appearance and cursor glow are enabled. `[appearance] global_cursor_glow`, `global_cursor_glow_color`, and `global_cursor_glow_radius` configure the fallback; existing local accents and reading anchors retain priority.
+- Taller reserved rail slot, smaller top gap, 28px bottom clearance, white question counter. Native sidebar controls retain priority over rail height.
+
+### v0.2.7
+Double-click assistant text to move the reading anchor; an expanding red ripple marks placement. `appearance.reading_anchor_double_click` and `appearance.reading_anchor_ripple` default to true. Existing hotkeys remain available.
+
+### v0.2.8 — shell conversation readiness
+
+Resolve the scroll host from the visible transcript ancestry rather than the first matching pane. Ordinary readiness checks remain read-only. An explicitly queued persistent-shell command can recover a historical viewport by scrolling to the actual conversation end up to three times, spaced at least three seconds apart, when not generating or navigating. Hook checks, ZIP retries, cancellation and FIFO ordering still apply. The watcher uses the same transcript geometry when leaving historical navigation.

@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import { continuationHandoff } from '../src/continuation-handoff.mjs';
+const m=(id,role,content,completed=true)=>({id,role,content,completed});
+const old=[m('q1','user','old question'),m('a1','assistant','old answer')];
+const tail=[m('q2','user','latest question'),m('a2','assistant','latest answer\n```bash\necho test\n```')];
+const render=(messages,indexed,nearEnd=true)=>continuationHandoff({chatId:'old',url:'https://chatgpt.com/c/old',title:'Project',messages,indexed,nearEnd});
+assert.match(render(tail,old),/latest question[\s\S]*latest answer/);
+assert.doesNotMatch(render(tail,old),/old answer/);
+assert.match(render(old,[...old,...tail],false),/latest question[\s\S]*latest answer/);
+assert.match(render([tail[0]],[...old,...tail]),/latest answer/);
+assert.match(render([tail[0]],old),/No answer recorded/);
+assert.doesNotMatch(render([tail[0]],old),/old answer/);
+assert.match(render([tail[0],{...tail[1],completed:false}],old),/Incomplete answer/);
+assert.match(render([],[]),/No indexed user question/);
+console.log('continuation handoff tests passed');

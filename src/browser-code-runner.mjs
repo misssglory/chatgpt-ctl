@@ -100,10 +100,11 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-zip-retries] {position:relative;flex:none;align-self:center;vertical-align:middle;line-height:normal;}
       [data-ctl-zip-row] {display:flex!important;flex-direction:row!important;flex-wrap:nowrap!important;align-items:center!important;gap:4px;}
       [data-ctl-zip-retries] button {border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;}
-      .ctl-zip-slider {position:fixed;z-index:2147483641;background:#151515;border:1px solid #555;border-radius:8px;padding:12px;width:210px;}
+      .ctl-zip-slider {position:fixed;z-index:2147483641;background:#151515;border:1px solid #555;border-radius:8px;padding:12px;width:260px;box-sizing:border-box;max-width:calc(100vw - 8px);max-height:calc(100vh - 8px);overflow:auto;}
       .ctl-zip-slider[hidden] {display:none!important;}
       .ctl-zip-slider input[type="range"] {width:100%;accent-color:currentColor;}
-      .ctl-zip-slider label {display:flex;align-items:center;gap:6px;margin-top:8px;font-size:12px;cursor:pointer;}
+      .ctl-zip-slider input[type="checkbox"] {appearance:auto!important;display:inline-block!important;opacity:1!important;visibility:visible!important;clip-path:none!important;position:static!important;width:16px!important;height:16px!important;flex:none;accent-color:#56d48b;}
+      .ctl-zip-slider label {color:#ddd!important;display:flex!important;align-items:center;gap:6px;margin-top:8px;font-size:12px;cursor:pointer;}
       [data-ctl-zip-retries][data-busy="true"] {color:#ffd54a;}
       #ctl-output-progress {display:inline-flex;align-items:center;gap:5px;flex:none;white-space:nowrap;font:inherit;font-size:var(--text-sm,14px);align-self:center;color:${theme.active ?? "#84bfff"};padding-inline:4px;}
       #ctl-output-progress:not([data-error="true"])::before {content:'';width:9px;height:9px;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;animation:chatgpt-ctl-run-spin .8s linear infinite;}
@@ -236,6 +237,27 @@ export function installCodeRunnerButtons(theme = {}) {
     catch { return original; }
   };
   const activeRuns = new Map();
+  const recentRuns = [];
+  w.__ctlRunQueueHistory=()=>{
+    const rows=new Map();
+    if(metadataUrl===location.href)for(const r of metadataCache||[]){
+      const finishedMs=Date.parse(r.finishedAt),startedMs=Date.parse(r.startedAt)||0;
+      if(!Number.isFinite(finishedMs))continue;
+      rows.set(r.runId,{runId:r.runId,blockKey:r.blockKey,language:r.language,code:(r.commandPreview||r.code||'').slice(0,8192),session:r.session,queuedMs:Date.parse(r.queuedAt)||startedMs||finishedMs,startedMs,finishedMs,exitLabel:r.exitCode??'?',reason:''});
+    }
+    for(const r of recentRuns)if(r.pageUrl===location.href)rows.set(r.runId,r);
+    const list=[...rows.values()].sort((a,b)=>a.queuedMs-b.queuedMs);
+    return [...list.filter(r=>r.finishedMs).slice(-200),...list.filter(r=>!r.finishedMs)].sort((a,b)=>a.queuedMs-b.queuedMs);
+  };
+  w.__ctlJumpQueueRun=id=>{
+    const live=activeRuns.get(id)||runViews.get(id);
+    const record=recentRuns.find(r=>r.runId===id&&r.pageUrl===location.href)||(metadataUrl===location.href?metadataCache?.find(r=>r.runId===id):null);
+    if(!record)return;
+    if(live?.root?.isConnected){w.__ctlQuestionNavigationHistory=true;w.__ctlOutputNavigationActive=true;live.root.scrollIntoView({block:'center',behavior:'instant'});live.historyTab.click();}
+    else void jumpOutput(record,'stdout');
+  };
+  w.__ctlCodeWaiting=(id,reason)=>{const r=activeRuns.get(id);if(r&&!r.startedMs){r.reason=reason;if(r.queueRecord)r.queueRecord.reason=reason;}};
+  w.__ctlApplyRunState=rows=>{for(const r of rows||[]){if(r.startedMs)w.__ctlCodeExecutionStarted(r.id,r.startedMs);else w.__ctlCodeWaiting(r.id,r.reason);}};
   // Selected completed streams are queued until the next real submission,
   // including sends initiated by chatgpt-ctl. Nothing changes the draft at run end.
   const selectionSaves = new Map();
@@ -250,7 +272,7 @@ export function installCodeRunnerButtons(theme = {}) {
     w.__ctlOutputLoading=Boolean(label&&!error);
     renderRestoreProgress();
   }
-  w.__ctlCodeExecutionStarted=(id,at)=>{const run=activeRuns.get(id);if(run&&run.pageUrl===location.href){run.startedMs=at;renderRestoreProgress();}};
+  w.__ctlCodeExecutionStarted=(id,at)=>{const run=activeRuns.get(id);if(run&&run.pageUrl===location.href){if(run.startedMs===at)return;run.startedMs=at;run.reason="";if(run.queueRecord){run.queueRecord.startedMs=at;run.queueRecord.reason="";}renderRestoreProgress();}};
   let lastRunningJump=null;
   function jumpRunningCode(shellOnly=false){
     const runs=[...activeRuns.entries()].filter(([,r])=>r.pageUrl===location.href&&r.startedMs&&(!shellOnly||r.session));
@@ -263,7 +285,7 @@ export function installCodeRunnerButtons(theme = {}) {
     const el=composer();
     if(draftExpected.length && !draftError){const ready=new Set(readyDraftFiles());const done=draftExpected.filter(n=>ready.has(n)).length;if(draftBusy||done<draftExpected.length){restoreStatus={label:'Loading files',done,total:draftExpected.length,error:false};}else{if(restoreStatus.label==='Loading files')restoreStatus={label:'',done:0,total:0,error:false};draftExpected=[];}}
     const form=el?.closest('[data-chatgpt-composer], form');
-    const picker=form?.querySelector('button[aria-label="Select ChatGPT model"], button[data-testid="model-switcher-dropdown-button"], button[aria-label*="thinking effort" i], button[aria-label*="reasoning effort" i]');
+    const picker=[...(form?.querySelectorAll('button[aria-label="Select ChatGPT model"],button[data-composer-navigation-target="reasoning"],button[aria-label*="thinking effort" i],button[aria-label*="reasoning effort" i],button[data-testid="model-switcher-dropdown-button"]')||[])].find(visibleControl);
     let badge=document.getElementById('ctl-output-progress');
     const runs=[...activeRuns.values()].filter(r=>r.pageUrl===location.href), executing=runs.filter(r=>r.startedMs), waiting=runs.length-executing.length;
     const running=executing.length;
@@ -274,7 +296,10 @@ export function installCodeRunnerButtons(theme = {}) {
     if((!restoreStatus.label&&!activity)||!picker){badge?.remove();return;}
     if(!badge){badge=document.createElement('span');badge.id='ctl-output-progress';badge.dataset.chatgptCtlLocalUi='';badge.setAttribute('role','status');badge.setAttribute('aria-live','polite');badge.addEventListener('click',()=>jumpRunningCode());badge.addEventListener('keydown',e=>{if(badge.dataset.running==='true'&&(e.key==='Enter'||e.key===' ')){e.preventDefault();e.stopPropagation();jumpRunningCode();}});}
     const pickerSlot=picker.closest('[data-composer-trailing-picker]')||picker;
-    if(badge.nextElementSibling!==pickerSlot)pickerSlot.before(badge);
+    const zip=pickerSlot.querySelector(':scope > [data-ctl-zip-retries]')||pickerSlot.parentElement?.querySelector(':scope > [data-ctl-zip-retries]');
+    const waitingButton=zip?.previousElementSibling?.matches('[data-ctl-wait-send]')?zip.previousElementSibling:null;
+    const slot=waitingButton||zip||pickerSlot;
+    if(badge.nextElementSibling!==slot)slot.before(badge);
     const text=[activity,restoreStatus.label+(restoreStatus.total?` ${restoreStatus.done}/${restoreStatus.total}`:'')].filter(Boolean).join(' · ');
     if(badge.textContent!==text)badge.textContent=text;
     badge.dataset.error=String(restoreStatus.error);badge.dataset.running=String(!!running);badge.tabIndex=running?0:-1;badge.title=running?'Jump to running code block (click again to cycle)':'CTL saved execution output: '+text;
@@ -380,7 +405,7 @@ export function installCodeRunnerButtons(theme = {}) {
   const visibleControl=b=>b.getClientRects().length&&!b.closest('[inert],[data-app-shell-active-page="false"]')&&getComputedStyle(b).visibility!=='hidden';
   let delayed=null, idleSince=0, zipBusy=false, zipPollAt=0, gatePending=false;
   let readySince=0;
-  let zipRetries=0,zipForceRetries=false,zipRoute=location.href,zipPanel=null,zipOwner=null;
+  let zipRemaining=null,zipActiveForce=false,zipStatusRevision=0,zipStatusPending=false,zipRetries=0,zipForceRetries=false,zipRoute=location.href,zipPanel=null,zipOwner=null;
   let zipLayout=null;
   const layoutRect=el=>{const r=el.getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(n=>Math.round(n)).join(',');};
   function zipAnchorReady(scope){
@@ -401,7 +426,7 @@ export function installCodeRunnerButtons(theme = {}) {
     zipLayout.ready=true;return anchor;
   }
   const closeZip=()=>{zipPanel?.remove();zipPanel=null;zipOwner?.setAttribute('aria-expanded','false');zipOwner=null;};
-  const updateZipValue=()=>{for(const b of document.querySelectorAll('[data-ctl-zip-toggle]'))b.textContent=`ZIP ${zipRetries}${zipForceRetries?"!":""} ⌄`;const input=zipPanel?.querySelector('input[type="range"]');if(input)input.value=String(zipRetries);};
+  const updateZipValue=()=>{for(const b of document.querySelectorAll('[data-ctl-zip-toggle]')){const text=`ZIP ${zipBusy&&zipRemaining!==null?zipRemaining:zipRetries}${(zipBusy?zipActiveForce:zipForceRetries)?"!":""}`;if(b.textContent!==text)b.textContent=text;}const input=zipPanel?.querySelector('input[type="range"]');if(input)input.value=String(zipRetries);const caption=zipPanel?.firstElementChild;if(caption){const text=zipBusy?'Remaining: '+(zipRemaining??0)+' · next send: '+zipRetries:'ZIP retries · 0 disables';if(caption.textContent!==text)caption.textContent=text;}};
   const setZipValue=value=>{zipRetries=Math.max(0,Math.min(20,Math.round(Number(value)||0)));updateZipValue();};
   const positionZip=()=>{if(!zipPanel)return;if(!zipOwner?.isConnected){closeZip();return;}const r=zipOwner.getBoundingClientRect();const h=zipPanel.offsetHeight,w=zipPanel.offsetWidth;zipPanel.style.left=Math.max(4,Math.min(innerWidth-w-4,r.right-w))+'px';zipPanel.style.top=Math.max(4,r.top-h-8)+'px';};
   const wheelZip=e=>{if(!e.deltaY)return;e.preventDefault();e.stopPropagation();setZipValue(zipRetries+(e.deltaY<0?1:-1));};
@@ -409,24 +434,24 @@ export function installCodeRunnerButtons(theme = {}) {
   document.addEventListener('keydown',e=>{if(e.key==='Escape'&&zipPanel)closeZip();if(!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.shiftKey&&!e.isComposing&&/^[0-9]$/.test(e.key)&&document.querySelector('[data-ctl-zip-retries]:hover,.ctl-zip-slider:hover')){e.preventDefault();e.stopImmediatePropagation();setZipValue(Number(e.key));}},true);
   window.addEventListener('resize',positionZip);window.addEventListener('scroll',positionZip,true);
   function updateZipControl(scope){
-    if(zipRoute!==location.href){zipRoute=location.href;zipRetries=0;zipForceRetries=false;zipBusy=false;zipPollAt=0;closeZip();}
+    if(zipRoute!==location.href){zipRoute=location.href;zipStatusRevision++;zipStatusPending=false;zipRemaining=null;zipActiveForce=false;zipRetries=0;zipForceRetries=false;zipBusy=false;zipPollAt=0;closeZip();}
     const anchor=zipAnchorReady(scope);
     let label=scope.querySelector('[data-ctl-zip-retries]');
     if(!anchor||typeof w.__chatgptCtlBrowserZip!=='function'){
       if(label){if(label.contains(zipOwner))closeZip();label.remove();}return;
     }
-    if(!label){label=document.createElement('div');label.dataset.ctlZipRetries='';label.dataset.chatgptCtlLocalUi='';const button=document.createElement('button');button.type='button';button.dataset.ctlZipToggle='';button.setAttribute('aria-expanded','false');button.title='ZIP retries (scroll or press 0–9 while hovering)';label.append(button);button.addEventListener('wheel',wheelZip,{passive:false});button.onclick=()=>{if(zipOwner===button){closeZip();return;}closeZip();zipOwner=button;zipPanel=document.createElement('div');zipPanel.className='ctl-zip-slider';zipPanel.dataset.chatgptCtlLocalUi='';const input=document.createElement('input');input.type='range';input.min='0';input.max='20';input.step='1';input.value=String(zipRetries);input.setAttribute('aria-label','ZIP retries');const caption=document.createElement('div');caption.textContent='ZIP retries · 0 disables';const forceLabel=document.createElement('label');const force=document.createElement('input');force.type='checkbox';force.checked=zipForceRetries;force.setAttribute('aria-label','Force all ZIP retries');force.onchange=()=>{zipForceRetries=force.checked;updateZipValue();};forceLabel.append(force,document.createTextNode('Force all retries even if ZIP provided'));zipPanel.append(caption,input,forceLabel);document.body.append(zipPanel);button.setAttribute('aria-expanded','true');input.oninput=()=>setZipValue(input.value);zipPanel.addEventListener('wheel',wheelZip,{passive:false});positionZip();};}
-    const zipButton=label.querySelector('[data-ctl-zip-toggle]');const zipText=`ZIP ${zipRetries}${zipForceRetries?"!":""} ⌄`;if(zipButton.textContent!==zipText)zipButton.textContent=zipText;
+    if(!label){label=document.createElement('div');label.dataset.ctlZipRetries='';label.dataset.chatgptCtlLocalUi='';const button=document.createElement('button');button.type='button';button.dataset.ctlZipToggle='';button.setAttribute('aria-expanded','false');button.title='ZIP retries (scroll or press 0–9 while hovering)';label.append(button);button.addEventListener('wheel',wheelZip,{passive:false});button.onclick=()=>{if(zipOwner===button){closeZip();return;}closeZip();zipOwner=button;zipPanel=document.createElement('div');zipPanel.className='ctl-zip-slider';zipPanel.dataset.chatgptCtlLocalUi='';const input=document.createElement('input');input.type='range';input.min='0';input.max='20';input.step='1';input.value=String(zipRetries);input.setAttribute('aria-label','ZIP retries');const caption=document.createElement('div');caption.textContent=zipBusy?'Remaining: '+(zipRemaining??0)+' · next send: '+zipRetries:'ZIP retries · 0 disables';const forceLabel=document.createElement('label');const force=document.createElement('input');force.type='checkbox';force.checked=zipForceRetries;force.setAttribute('aria-label','Force all ZIP retries');force.onchange=()=>{zipForceRetries=force.checked;updateZipValue();};forceLabel.append(force,document.createTextNode('Force all retries even if ZIP provided'));zipPanel.append(caption,input,forceLabel);document.body.append(zipPanel);button.setAttribute('aria-expanded','true');input.oninput=()=>setZipValue(input.value);zipPanel.addEventListener('wheel',wheelZip,{passive:false});positionZip();};}
+    const zipButton=label.querySelector('[data-ctl-zip-toggle]');const zipText=`ZIP ${zipBusy&&zipRemaining!==null?zipRemaining:zipRetries}${(zipBusy?zipActiveForce:zipForceRetries)?"!":""}`;if(zipButton.textContent!==zipText)zipButton.textContent=zipText;
     // The trailing picker may itself be a child of a vertical composer grid.
     // Put ZIP inside its own native picker wrapper, not in that grid.
     if(anchor.matches('[data-composer-trailing-picker]')){
       anchor.dataset.ctlZipRow='';
-      if(label.parentElement!==anchor||anchor.firstElementChild!==label)anchor.prepend(label);
+      const native=[...anchor.children].find(e=>!e.matches('[data-chatgpt-ctl-local-ui]'));if(native&&(label.parentElement!==anchor||label.nextElementSibling!==native))native.before(label);
     }else{
       anchor.parentElement.dataset.ctlZipRow='';
       if(label.parentElement!==anchor.parentElement||label.nextElementSibling!==anchor)anchor.before(label);
     }
-    if(Date.now()-zipPollAt>2000){zipPollAt=Date.now();const url=location.href;void w.__chatgptCtlBrowserZip({action:'status'}).then(r=>{if(location.href===url)zipBusy=!!r.busy;}).catch(()=>{});}
+    if(!zipStatusPending&&Date.now()-zipPollAt>1000){zipPollAt=Date.now();zipStatusPending=true;const url=location.href,revision=zipStatusRevision;void w.__chatgptCtlBrowserZip({action:'status'}).then(r=>{if(location.href===url&&revision===zipStatusRevision){zipBusy=!!r.busy;zipRemaining=Number.isInteger(r.remaining)?r.remaining:null;zipActiveForce=!!r.forceRetries;updateZipValue();}}).catch(()=>{}).finally(()=>{if(location.href===url&&revision===zipStatusRevision)zipStatusPending=false;});}
     label.dataset.busy=String(zipBusy);positionZip();
   }
   // Text-only drafts can survive automatic diagnostic messages. Do not silently
@@ -505,7 +530,7 @@ export function installCodeRunnerButtons(theme = {}) {
         delayed=null;idleSince=0;readySince=0;
       }
       const initial=userIds();replaying=true;button.click();replaying=false;
-      if(zip){setZipValue(0);zipBusy=true;await w.__chatgptCtlBrowserZip({action:'start',previous:zip.previous,retries,forceRetries});}
+      if(zip){zipStatusRevision++;zipStatusPending=false;zipBusy=true;zipRemaining=retries;zipActiveForce=forceRetries;setZipValue(0);await w.__chatgptCtlBrowserZip({action:'start',previous:zip.previous,retries,forceRetries});zipPollAt=0;}
       // Acknowledge only after a new user turn is observed and native draft files disappear.
       if(prepared?.selection.length){for(let i=0;i<120&&location.href===url;i++){await new Promise(r=>setTimeout(r,250));if([...userIds()].some(id=>!initial.has(id))&&!draftFiles().some(n=>filePattern.test(n))){await Promise.all([...selectionSaves.values()]);if(prepared.revision!==draftRevision)break;await w.__chatgptCtlConsumeCodeOutputs(prepared);invalidateHistory();for(const item of prepared.selection){const view=runViews.get(item.runId);if(view)for(const stream of ['stdout','stderr'])setShareSelected(view[stream].share,false,stream);}break;}}}
     }catch(error){console.error('[ctl outputs] send failed',error);showRestoreProgress('Output attachment/send failed',0,0,true);}finally{replaying=false;sending=false;draftSignature='';scheduleDraft();}
@@ -631,8 +656,8 @@ export function installCodeRunnerButtons(theme = {}) {
     const state = run[stream];
     const text = String(chunk);
     state.raw += text;
-    state.count.textContent = counters(state.raw.replace(/\x1b\[[0-9;]*m/g, ''));
-    appendAnsi(state, text);
+    state.pendingRender=(state.pendingRender||'')+text;
+    if(!state.renderTimer)state.renderTimer=setTimeout(()=>{state.renderTimer=null;const chunk=state.pendingRender;state.pendingRender='';state.count.textContent=counters(state.raw.replace(/\x1b\[[0-9;]*m/g,''));appendAnsi(state,chunk);},100);
   };
   const makeStreamPanel = (root, restored = false) => {
     let history = histories.get(root);
@@ -924,7 +949,7 @@ export function installCodeRunnerButtons(theme = {}) {
       btn.textContent = '▶';
       edit.dataset.chatgptCtlLocalUi='true';btn.dataset.chatgptCtlLocalUi='true';
       const status = document.createElement('span');
-      status.dataset.chatgptCtlRunStatus = lang;
+      status.dataset.chatgptCtlLocalUi='';status.dataset.chatgptCtlRunStatus = lang;
       status.setAttribute('aria-live', 'polite');
       
       const sessionBtn=document.createElement('button');sessionBtn.type='button';sessionBtn.dataset.ctlSessionRun=lang;sessionBtn.dataset.chatgptCtlLocalUi='true';sessionBtn.setAttribute('aria-label','Run in persistent shell');sessionBtn.hidden=true;
@@ -947,7 +972,7 @@ export function installCodeRunnerButtons(theme = {}) {
         const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2)}`;
         const live = makeStreamPanel(root);
         live.historyTab.textContent = `${new Date().toLocaleString()} · ${session?'queued / running':'running'}`;
-        live.pageUrl=location.href;live.runId=runId;live.blockKey=blockKey(root,lang);live.language=lang;live.code=source;live.session=session;live.queuedMs=Date.now();live.startedMs=session?0:Date.now();activeRuns.set(runId, live);btn.dataset.ctlRunning=runId;renderRestoreProgress();
+        live.pageUrl=location.href;live.runId=runId;live.blockKey=blockKey(root,lang);live.language=lang;live.code=source;live.session=session;live.queuedMs=Date.now();live.startedMs=session?0:Date.now();activeRuns.set(runId, live);live.queueRecord={pageUrl:live.pageUrl,runId,blockKey:live.blockKey,language:lang,code:source.slice(0,8192),session,queuedMs:live.queuedMs,startedMs:live.startedMs,finishedMs:0,reason:session?"Waiting for shell":""};recentRuns.push(live.queueRecord);if(recentRuns.length>200){const i=recentRuns.findIndex(r=>r.finishedMs);if(i>=0)recentRuns.splice(i,1);}btn.dataset.ctlRunning=runId;renderRestoreProgress();
         btn.replaceChildren();
         const spinner = document.createElement('span');
         spinner.className = 'chatgpt-ctl-run-spinner';
@@ -961,16 +986,16 @@ export function installCodeRunnerButtons(theme = {}) {
           const waiting=session&&!live.startedMs;
           const elapsed=formatElapsed(Date.now()-(live.startedMs||live.queuedMs));
           const blocker=[...activeRuns.values()].find(r=>r.pageUrl===location.href&&r.session&&r.startedMs);
-          const text=waiting?`Waiting · ${elapsed}${blocker?' · active '+formatElapsed(Date.now()-blocker.startedMs):''}`:`Started ${formatClock(new Date(live.startedMs||live.queuedMs))} · ${elapsed}`;
+          const text=waiting?`Waiting · ${elapsed}${blocker?' · active '+formatElapsed(Date.now()-blocker.startedMs):live.reason?' · '+live.reason:''}`:`Started ${formatClock(new Date(live.startedMs||live.queuedMs))} · ${elapsed}`;
           if(status.textContent!==text)status.textContent=text;
-          status.style.cursor=waiting&&blocker?'pointer':'';
-          status.onclick=waiting&&blocker?()=>jumpRunningCode(true):null;
+          status.style.cursor=waiting&&(blocker||live.reason)?'pointer':'';status.title=waiting?(blocker?'Go to running shell code block':live.reason?'Click to return to latest conversation turns':'Waiting for shell'):'';
+          status.onclick=waiting&&blocker?()=>jumpRunningCode(true):waiting&&live.reason?()=>{const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert]'))||document.scrollingElement;thread?.scrollTo({top:thread.scrollHeight,behavior:'instant'});w.__ctlQuestionNavigationHistory=false;w.__ctlOutputNavigationActive=false;}:null;
           renderRestoreProgress();
           status.style.color = '';
-          live.historyTab.textContent = `${formatClock(new Date(live.startedMs||live.queuedMs))} · ${elapsed} · ${waiting?'waiting':'running'}`;
+          const tabText=`${formatClock(new Date(live.startedMs||live.queuedMs))} · ${elapsed} · ${waiting?'waiting':'running'}`;if(live.historyTab.textContent!==tabText)live.historyTab.textContent=tabText;
         };
         updateRunning();
-        const ticker = setInterval(updateRunning, 200);
+        const ticker = setInterval(updateRunning, 1000);
         let exit = null;
         let failed = false;
         let cancelled = false;
@@ -992,6 +1017,7 @@ export function installCodeRunnerButtons(theme = {}) {
           w.__chatgptCtlCodeRunnerChunk(runId,'stderr',`\n[ctl runner] ${String(error)}\n`);
           live.stderr.tab.click();
         } finally {
+          for(const stream of ['stdout','stderr']){const state=live[stream];if(state.renderTimer){clearTimeout(state.renderTimer);state.renderTimer=null;state.count.textContent=counters(state.raw.replace(/\x1b\[[0-9;]*m/g,''));appendAnsi(state,state.pendingRender||'');state.pendingRender='';}}
           activeRuns.delete(runId);delete btn.dataset.ctlRunning;renderRestoreProgress();
           live.summary.textContent = `Live output · ${cancelled?'cancelled':failed ? 'error' : 'finished'}`;
           live.historyTab.textContent = `${new Date().toLocaleString()} · ${formatElapsed(performance.now()-started)} · exit [${cancelled&&!Number.isInteger(exit)?'STOP':failed || !Number.isInteger(exit) ? 'ERR' : exit}]`; live.historyTab.title=`Started ${startedAt.toLocaleString()} · ${formatElapsed(performance.now()-started)}`;
@@ -1004,6 +1030,7 @@ export function installCodeRunnerButtons(theme = {}) {
           // Distinguish command failure from transport/editor failure. Nonzero
           // exit codes are reported faithfully instead of being called errors.
           const exitLabel = cancelled&&!Number.isInteger(exit)?'STOP':failed || !Number.isInteger(exit) ? 'ERR' : String(exit);
+          live.finishedMs=Date.now();live.exitLabel=exitLabel;Object.assign(live.queueRecord,{finishedMs:live.finishedMs,exitLabel,reason:failed?live.summary.title:""});
           const success = !failed && exit === 0;
           status.textContent = `${completedAt} · ${elapsed} `;
           const code = document.createElement('strong');
@@ -1129,9 +1156,9 @@ export function installCodeRunnerButtons(theme = {}) {
   const schedule = () => {
     if (scheduled) return;
     scheduled = true;
-    setTimeout(() => { scheduled = false; if(lastUrl!==location.href){lastUrl=location.href;lastRestore=0;metadataAt=0;pendingPreviews.clear();draftSignature='';preparedSelection=null;draftExpected=[];draftError='';jumpRevision++;w.__ctlOutputNavigationActive=false;w.__ctlOutputNavigationSearching=false;showRestoreProgress('');} decorate();decorateAttachments();renderRestoreProgress();if(w.__ctlOutputNavigationActive&&!w.__ctlOutputNavigationSearching){const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'))||document.scrollingElement;if(thread&&thread.scrollHeight-thread.clientHeight-thread.scrollTop<250)w.__ctlOutputNavigationActive=false;} if(Date.now()-lastRestore>1000){lastRestore=Date.now();void restorePending();} },80);
+    setTimeout(() => { scheduled = false; if(lastUrl!==location.href){lastUrl=location.href;lastRestore=0;metadataAt=0;pendingPreviews.clear();draftSignature='';preparedSelection=null;draftExpected=[];draftError='';jumpRevision++;w.__ctlOutputNavigationActive=false;w.__ctlOutputNavigationSearching=false;showRestoreProgress('');} decorate();decorateAttachments();renderRestoreProgress();if(w.__ctlOutputNavigationActive&&!w.__ctlOutputNavigationSearching){const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'))||document.scrollingElement;if(thread&&thread.scrollHeight-thread.clientHeight-thread.scrollTop<250)w.__ctlOutputNavigationActive=false;} if(Date.now()-lastRestore>(activeRuns.size?5000:1000)){lastRestore=Date.now();void restorePending();} },80);
   };
-  const observer = new MutationObserver(records=>{if(records.some(r=>!r.target.closest?.('[data-chatgpt-ctl-local-ui]')&&!(r.addedNodes.length&&Array.from(r.addedNodes).every(n=>n instanceof Element&&n.matches('[data-chatgpt-ctl-local-ui]')))))schedule();});
+  const observer = new MutationObserver(records=>{if(records.some(r=>!r.target.closest?.('head,[data-chatgpt-ctl-local-ui]')&&[...r.addedNodes,...r.removedNodes].some(n=>!(n instanceof Element&&n.matches('[data-chatgpt-ctl-local-ui]')))))schedule();});
   // Capture before Monaco/native editor keybindings. A live visible glow can
   // select a block when keyboard focus is neutral; never use stale hover.
   window.addEventListener('keydown', event => {

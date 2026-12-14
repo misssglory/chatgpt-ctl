@@ -1,4 +1,4 @@
-# chatgpt-history-watcher v0.2.2
+# chatgpt-history-watcher v0.2.8
 #
 # Login flow (same idea as fomo-trending-watcher):
 #   1. bun run login   → launches NORMAL Chromium with --user-data-dir=profile
@@ -39,6 +39,14 @@ selector_timeout_ms = 20000
 enabled = true
 # Subtle mouse-following highlight on chat surfaces.
 cursor_glow = true
+global_cursor_glow = true
+global_cursor_glow_color = "#e65b68"
+global_cursor_glow_radius = 85
+# Toggle a reading anchor at the hovered answer text; jump back to it.
+reading_anchor_double_click = true
+reading_anchor_ripple = true
+reading_anchor_hotkey = "Alt+Shift+A"
+reading_anchor_jump_hotkey = "Alt+Shift+R"
 
 [appearance.chat]
 background = "#000000"
@@ -105,6 +113,7 @@ aborted = "#b78cff"
 # Per-chat keyboard navigation and question rail. Browser-reserved keys may
 # never reach the page; the arrow-key alternatives work inside the transcript.
 [appearance.navigation]
+sidebar_scroll_chat = true
 enabled = true
 rail = true
 in_editors = false

@@ -19,13 +19,23 @@ export function isConversationMounted(chatId) {
   });
 }
 
-/** Read scroll position without moving the viewport. */
-export function isThreadNearEnd() {
-  const threads = Array.from(document.querySelectorAll('main .thread-scroll-container, main [data-mcp-app-scroll-host="true"]'));
-  const thread = threads.find(el => el.getClientRects().length && !el.closest('[inert]') && getComputedStyle(el).visibility !== 'hidden');
-  // Legacy ChatGPT can use the document as its scroller.
-  const scroller = thread || document.scrollingElement;
-  return !scroller || scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 250;
+/** Read the active transcript scroll position; only explicit recovery may scroll. */
+export function isThreadNearEnd(recover = false) {
+  const visible = el => el.getClientRects().length > 0 && !el.closest('[inert],[data-app-shell-active-page="false"]') && getComputedStyle(el).visibility !== 'hidden';
+  const transcripts = Array.from(document.querySelectorAll('main [data-rail-chat-transcript="true"]')).filter(visible);
+  const messages = Array.from(document.querySelectorAll('main [data-chatgpt-search-message-ids], main [data-message-author-role]')).filter(visible);
+  const anchor = transcripts.at(-1) || messages.at(-1);
+  const candidates = [];
+  for (let el = anchor?.parentElement; el; el = el.parentElement) {
+    if (visible(el) && el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 4 && /auto|scroll|overlay/.test(getComputedStyle(el).overflowY || '')) candidates.push(el);
+  }
+  const threads = Array.from(document.querySelectorAll('main .thread-scroll-container, main [data-mcp-app-scroll-host="true"]')).filter(visible);
+  const owns = el => !anchor || el.contains?.(anchor);
+  const scroller = candidates[0] || threads.find(el => owns(el) && el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 4) || document.scrollingElement;
+  if (!scroller) return !anchor && threads.length === 0;
+  const near = () => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 250;
+  if (recover === true && !near()) scroller.scrollTop = scroller.scrollHeight;
+  return near();
 }
 
 /** Three stable, completed terminal snapshots across ordinary watcher polls. */
