@@ -41,6 +41,26 @@ globalThis.document.querySelectorAll = s=>s.includes('.thread-scroll-container')
 assert.equal(isThreadNearEnd(),true);
 actualTop=500;assert.equal(isThreadNearEnd(),false);assert.equal(actualTop,500);
 assert.equal(isThreadNearEnd(true),true);assert.equal(actualTop,2000);assert.equal(other.scrollTop,0);
+// Layout observed in the Codex-style transcript: the native footer can be
+// at the latest response even with >250px of composer-related scroll space.
+let nativeHidden = 'true', spacerHeight = '0px', complete = true, nativeVisible = true;
+const footerButton = {...node(), getClientRects:()=>nativeVisible?[{}]:[], getAttribute:()=>nativeHidden};
+const footer = {...node(),querySelector:()=>footerButton};
+const endSpacer = {getAttribute:()=> 'true',style:{get height(){return spacerHeight}}};
+const lastTurn = {querySelector:()=>complete?{}:null};
+const selected = {...node({owner:chatId}),parentElement:actual,lastElementChild:endSpacer,querySelectorAll:()=>[lastTurn]};
+actual.querySelectorAll = () => [footer];
+actualTop=1600; // 400 px from the geometric bottom.
+globalThis.document.querySelectorAll = s=>s.includes('.thread-scroll-container')?[actual]:s.includes('data-chatgpt-conversation-selection-target')?[selected]:[];
+assert.equal(isThreadNearEnd(),true);assert.equal(actualTop,1600);
+nativeHidden='false';assert.equal(isThreadNearEnd(),false);
+assert.equal(isThreadNearEnd('mounted'),true);assert.equal(actualTop,1600);
+actualTop=500;assert.equal(isThreadNearEnd('mounted'),true);assert.equal(actualTop,500);
+nativeHidden='true';spacerHeight='200px';assert.equal(isThreadNearEnd(),false);assert.equal(isThreadNearEnd('mounted'),false);assert.equal(actualTop,500);
+actualTop=1999;assert.equal(isThreadNearEnd('mounted'),false);actualTop=500;
+spacerHeight='0px';complete=false;assert.equal(isThreadNearEnd(),false);assert.equal(isThreadNearEnd('mounted'),false);
+complete=true;nativeVisible=false;assert.equal(isThreadNearEnd(),false);
+nativeVisible=true;actual.querySelectorAll=()=>[];assert.equal(isThreadNearEnd(),false);
 const chat={id:chatId,isStreaming:true,messages:[{id:'m',role:'assistant',content:'generating',completed:false}]};
 assert.equal(nextInitialReadySample(undefined,chat,true,chatId),null);
 chat.isStreaming=false;chat.messages[0].completed=true;

@@ -216,6 +216,20 @@ enum Commands {
         chat_option: Option<String>,
     },
 
+    /// Print the latest recorded user question and its assistant answer(s).
+    #[command(visible_alias = "last-exchange")]
+    Last {
+        /// Chat UUID/title/live pane index; defaults to virtual focus
+        #[arg(allow_hyphen_values = true, conflicts_with = "chat_option")]
+        chat: Option<String>,
+        /// Explicit chat selector (negative pane indices supported)
+        #[arg(short = 'c', long = "chat", value_name = "CHAT", allow_hyphen_values = true, conflicts_with = "chat")]
+        chat_option: Option<String>,
+        /// Output a JSON object with question and answers, including completion state
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Output the live HTML DOM of an opened chat (stdout by default).
     Html {
         /// Chat UUID, title, or live open-pane index (negative counts from the end); defaults to virtual focus
@@ -418,7 +432,7 @@ fi
 # Supply UUID candidates (with titles as descriptions) for chat-taking args.
 local _ctl_wants_chat=0
 case "${words[2]:-}" in
-  open|watch|rescan|html)
+  open|watch|rescan|html|last|last-exchange)
     if (( CURRENT == 3 )) && [[ "${PREFIX}" != -* ]]; then
       _ctl_wants_chat=1
     elif (( CURRENT > 2 )) && [[ "${words[CURRENT-1]:-}" == (-c|--chat) ]]; then
@@ -501,7 +515,7 @@ _chatgpt_ctl_dynamic() {
   local root="${COMP_WORDS[1]:-}" sub="${COMP_WORDS[2]:-}"
   local wants_chat=0
   case "$root" in
-    open|watch|rescan|html)
+    open|watch|rescan|html|last|last-exchange)
       if (( COMP_CWORD == 2 )) && [[ "$cur" != -* ]]; then wants_chat=1; fi
       if [[ "$prev" == "-c" || "$prev" == "--chat" ]]; then wants_chat=1; fi
       ;;
@@ -1054,7 +1068,7 @@ async fn fetch_messages(
                     SELECT id, role, content, sequence, completed, completed_at, created_at
                     FROM messages
                     WHERE chat_id = $1 AND completed = true
-                    ORDER BY sequence ASC, completed_at ASC NULLS LAST
+                    ORDER BY sequence ASC, first_seen_at ASC, id ASC
                     LIMIT $2
                     "#,
                     &[&chat_id, &limit],
@@ -1067,7 +1081,7 @@ async fn fetch_messages(
                     SELECT id, role, content, sequence, completed, completed_at, created_at
                     FROM messages
                     WHERE chat_id = $1 AND completed = true
-                    ORDER BY sequence ASC, completed_at ASC NULLS LAST
+                    ORDER BY sequence ASC, first_seen_at ASC, id ASC
                     "#,
                     &[&chat_id],
                 )
@@ -1080,7 +1094,7 @@ async fn fetch_messages(
                 SELECT id, role, content, sequence, completed, completed_at, created_at
                 FROM messages
                 WHERE chat_id = $1
-                ORDER BY sequence ASC
+                ORDER BY sequence ASC, first_seen_at ASC, id ASC
                 LIMIT $2
                 "#,
                 &[&chat_id, &limit],
@@ -1093,7 +1107,7 @@ async fn fetch_messages(
                 SELECT id, role, content, sequence, completed, completed_at, created_at
                 FROM messages
                 WHERE chat_id = $1
-                ORDER BY sequence ASC
+                ORDER BY sequence ASC, first_seen_at ASC, id ASC
                 "#,
                 &[&chat_id],
             )
@@ -1112,6 +1126,43 @@ async fn fetch_messages(
             created_at: r.get(6),
         })
         .collect())
+}
+
+/// Read only the newest exchange, not every megabyte of a long conversation.
+/// Keep the sort key identical to fetch_messages() and automatic rollover.
+async fn fetch_last_exchange(client: &Client, chat_id: Uuid) -> Result<Vec<MsgRow>> {
+    let rows = client.query(r#"
+        WITH last_question AS (
+            SELECT sequence, first_seen_at, id FROM messages
+            WHERE chat_id = $1 AND role = 'user'
+            ORDER BY sequence DESC, first_seen_at DESC, id DESC LIMIT 1
+        )
+        SELECT m.id, m.role, m.content, m.sequence, m.completed, m.completed_at, m.created_at
+        FROM messages m CROSS JOIN last_question q
+        WHERE m.chat_id = $1 AND m.role IN ('user', 'assistant')
+            AND (m.sequence, m.first_seen_at, m.id) >= (q.sequence, q.first_seen_at, q.id)
+        ORDER BY m.sequence, m.first_seen_at, m.id
+    "#, &[&chat_id]).await?;
+    Ok(rows.into_iter().map(|r| MsgRow {
+        id: r.get(0), role: r.get(1), content: r.get(2), sequence: r.get(3),
+        completed: r.get(4), completed_at: r.get(5), created_at: r.get(6),
+    }).collect())
+}
+
+/// The same chronological contract as continuation-handoff.mjs: select the
+/// final user, then only assistant messages following that user. An unanswered
+/// question is not replaced by an older answered exchange.
+fn last_exchange(messages: &[MsgRow]) -> Option<(&MsgRow, Vec<&MsgRow>)> {
+    let index = messages.iter().rposition(|m| m.role == "user")?;
+    Some((&messages[index], messages[index + 1..].iter().filter(|m| m.role == "assistant").collect()))
+}
+
+fn message_json(m: &MsgRow) -> serde_json::Value {
+    serde_json::json!({
+        "id": m.id, "role": m.role, "content": m.content,
+        "sequence": m.sequence, "completed": m.completed,
+        "completed_at": m.completed_at, "created_at": m.created_at,
+    })
 }
 
 fn print_messages(msgs: &[MsgRow], json: bool) {
@@ -1793,6 +1844,31 @@ async fn main() -> Result<()> {
             println!("rescan-all completed: {ok} scanned, {errors} failed; completed chats persist across runs");
             if errors > 0 { anyhow::bail!("{errors} chats failed; rerun the same command to resume"); }
         }
+        Commands::Last { chat, chat_option, json } => {
+            let chat_id = match chat_option.or(chat) {
+                Some(spec) => resolve_live_chat_selector(&url, &spec).await?,
+                None => watcher_status().1.context("ctl last: no chat under virtual focus; use -c CHAT")?,
+            };
+            let client = connect(&url).await?;
+            let messages = fetch_last_exchange(&client, chat_id).await?;
+            let (question, answers) = last_exchange(&messages)
+                .with_context(|| format!("no recorded user question for {chat_id}; run ctl rescan -c {chat_id}"))?;
+            if json {
+                let value = serde_json::json!({"chat_id": chat_id, "question": message_json(question),
+                    "answers": answers.iter().map(|m| message_json(m)).collect::<Vec<_>>()});
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("=== LAST USER QUESTION ===\n\n{}\n\n=== MODEL ANSWER ===\n", question.content);
+                if answers.is_empty() {
+                    println!("[No answer recorded after this question.]");
+                } else {
+                    for answer in answers {
+                        if !answer.completed { println!("[Incomplete answer; generation may have been interrupted]\n"); }
+                        println!("{}\n", answer.content);
+                    }
+                }
+            }
+        }
         Commands::Watch { chat, chat_option } => {
             let chat_id = match chat_option.or(chat) {
                 Some(spec) => resolve_live_chat_selector(&url, &spec).await?,
@@ -2174,6 +2250,32 @@ mod cli_completion_tests {
             }
             _ => panic!("expected rescan-all"),
         }
+    }
+
+    #[test]
+    fn last_accepts_focus_index_and_json() {
+        let cli = Cli::try_parse_from(["chatgpt-ctl", "last"]).unwrap();
+        assert!(matches!(cli.command, Commands::Last { chat: None, chat_option: None, json: false }));
+        let cli = Cli::try_parse_from(["chatgpt-ctl", "last-exchange", "-c", "-1", "--json"]).unwrap();
+        assert!(matches!(cli.command, Commands::Last { chat: None, chat_option: Some(spec), json: true } if spec == "-1"));
+    }
+
+    #[test]
+    fn last_exchange_never_pairs_an_old_answer_with_a_new_question() {
+        let row = |role: &str, content: &str, sequence: i32| MsgRow {
+            id: Uuid::new_v4(), role: role.into(), content: content.into(), sequence,
+            completed: role == "user", completed_at: None, created_at: None,
+        };
+        let mut messages = vec![row("user", "old", 0), row("assistant", "old answer", 1), row("user", "new", 2)];
+        let (q, a) = last_exchange(&messages).unwrap();
+        assert_eq!(q.content, "new"); assert!(a.is_empty());
+        messages.push(row("assistant", "partial", 3));
+        messages.push(row("tool", "tool result", 4));
+        messages.push(row("assistant", "second part", 5));
+        let (q, a) = last_exchange(&messages).unwrap();
+        assert_eq!(q.content, "new");
+        assert_eq!(a.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), vec!["partial", "second part"]);
+        assert!(!a[0].completed);
     }
 
     #[test]

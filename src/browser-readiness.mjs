@@ -24,16 +24,33 @@ export function isThreadNearEnd(recover = false) {
   const visible = el => el.getClientRects().length > 0 && !el.closest('[inert],[data-app-shell-active-page="false"]') && getComputedStyle(el).visibility !== 'hidden';
   const transcripts = Array.from(document.querySelectorAll('main [data-rail-chat-transcript="true"]')).filter(visible);
   const messages = Array.from(document.querySelectorAll('main [data-chatgpt-search-message-ids], main [data-message-author-role]')).filter(visible);
-  const anchor = transcripts.at(-1) || messages.at(-1);
+  const selection = Array.from(document.querySelectorAll('main [data-chatgpt-conversation-selection-target]')).filter(visible).find(el => el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === location.pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase());
+  const anchor = selection || transcripts.at(-1) || messages.at(-1);
   const candidates = [];
   for (let el = anchor?.parentElement; el; el = el.parentElement) {
     if (visible(el) && el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 4 && /auto|scroll|overlay/.test(getComputedStyle(el).overflowY || '')) candidates.push(el);
   }
   const threads = Array.from(document.querySelectorAll('main .thread-scroll-container, main [data-mcp-app-scroll-host="true"]')).filter(visible);
   const owns = el => !anchor || el.contains?.(anchor);
-  const scroller = candidates[0] || threads.find(el => owns(el) && el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 4) || document.scrollingElement;
+  const scroller = threads.find(el => owns(el) && el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 4) || candidates[0] || document.scrollingElement;
   if (!scroller) return !anchor && threads.length === 0;
-  const near = () => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 250;
+  // Native footer controls reflect the virtualized timeline's own end state.
+  // Code blocks contain identically named buttons: never use those.
+  const nativeEnd = () => {
+    if (!selection || !scroller.contains?.(selection)) return false;
+    const footer = Array.from(scroller.querySelectorAll?.('[data-thread-scroll-footer="true"]') || []).find(visible);
+    const button = footer?.querySelector('button[aria-label="Scroll to bottom"]');
+    const lastTurn = Array.from(selection.querySelectorAll('[data-virtualized-turn]')).at(-1);
+    const trailingSpacer = selection.lastElementChild;
+    return Boolean((recover === "mounted" || (button && visible(button) && button.getAttribute('aria-hidden') === 'true')) &&
+      lastTurn?.querySelector('[data-talvt-turn-state="complete"] [data-final-response]') &&
+      trailingSpacer?.getAttribute('aria-hidden') === 'true' && trailingSpacer.style.height === '0px');
+  };
+  // In mounted mode, a zero trailing virtual spacer and completed final
+  // response prove that the tail is loaded, independently of scroll position.
+  // Historical windows with nonzero spacers still require the real tail.
+  if (recover === "mounted" && selection?.querySelectorAll('[data-virtualized-turn]').length) return nativeEnd();
+  const near = () => scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 250 || nativeEnd();
   if (recover === true && !near()) scroller.scrollTop = scroller.scrollHeight;
   return near();
 }

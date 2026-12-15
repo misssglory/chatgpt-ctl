@@ -15,7 +15,7 @@
 
         chatgpt-ctl = pkgs.rustPlatform.buildRustPackage {
           pname = "chatgpt-ctl";
-          version = "0.2.8";
+          version = "0.2.12";
           src = ./.;
 
           cargoLock.lockFile = ./Cargo.lock;

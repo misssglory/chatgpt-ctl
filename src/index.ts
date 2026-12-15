@@ -1,4 +1,5 @@
-import { continuationHandoff } from "./continuation-handoff.mjs";
+import { mergeConversationOrder, observedConversationIds } from "./conversation-order.mjs";
+import { continuationHandoff, lastExchange } from "./continuation-handoff.mjs";
 import { postgresSafeJson, postgresSafeText } from "./postgres-safe-json.mjs";
 import { recoverHookProgress } from "./hook-state-recovery.mjs";
 import { PersistentShell } from "./persistent-shell.mjs";
@@ -99,6 +100,8 @@ interface ScrapedMessage {
   sequence: number;
   /** Stable ChatGPT turn number when exposed by the DOM; absent means order is unknown. */
   turnOrder?: number;
+  /** Native parent question UUID, when the search unit exposes it. */
+  questionId?: string;
   /** true when the UI no longer shows a streaming / "stop generating" state */
   completed: boolean;
 }
@@ -109,6 +112,8 @@ interface ScrapedChat {
   url: string;
   messages: ScrapedMessage[];
   isStreaming: boolean;
+  /** The mounted window includes the end of the actual transcript. */
+  tailMounted?: boolean;
 }
 
 interface SidebarChat {
@@ -1473,10 +1478,12 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
     // The browser UI mounts previous/alternate conversation surfaces behind
     // display:none. Only scrape the visible thread: hidden clones can contain
     // incomplete message markup and can win UUID de-duplication otherwise.
-    const visibleMain = Array.from(document.querySelectorAll("main")).find((main) =>
-      main.getClientRects().length > 0 && getComputedStyle(main).visibility !== "hidden" &&
-      main.querySelector("[data-chatgpt-search-message-ids]")
+    const visibleMains = Array.from(document.querySelectorAll("main")).filter((main) =>
+      main.getClientRects().length > 0 && !main.closest('[inert], [data-app-shell-active-page="false"]') &&
+      getComputedStyle(main).visibility !== "hidden" && main.querySelector("[data-chatgpt-search-message-ids]")
     );
+    const visibleMain = visibleMains.find(main => Array.from(main.querySelectorAll('[data-chatgpt-conversation-selection-target]')).some(el =>
+      el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === chatId && el.getClientRects().length > 0 && !el.closest('[inert]'))) || visibleMains[0];
     const messageRoot = visibleMain || document;
     // ChatGPT's new conversation layout uses an internal local-chatgpt UUID
     // inside assistant turns, even when the URL identifies the canonical chat.
@@ -1484,13 +1491,19 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
     // selection target. A global UUID comparison drops all assistant turns.
     const activeTranscript = Array.from(messageRoot.querySelectorAll(
       '[data-rail-chat-transcript="true"][data-chatgpt-conversation-selection-target]'
-    )).find((el) => el.getClientRects().length > 0 &&
-      getComputedStyle(el).visibility !== "hidden");
+    )).find((el) => el.getClientRects().length > 0 && !el.closest('[inert], [data-app-shell-active-page="false"]') &&
+      getComputedStyle(el).visibility !== "hidden" &&
+      (el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === chatId ||
+       el.getAttribute('data-chatgpt-conversation-selection-target')?.startsWith('local-chatgpt:')));
     const activeTranscriptAlias = activeTranscript?.getAttribute("data-chatgpt-conversation-selection-target") || "";
+    const selectionRoot = Array.from(messageRoot.querySelectorAll('[data-chatgpt-conversation-selection-target]')).find(el =>
+      el.getClientRects().length > 0 && !el.closest('[inert], [data-app-shell-active-page="false"]') &&
+      getComputedStyle(el).visibility !== 'hidden' && el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === chatId) || activeTranscript;
     const messageNodes = Array.from(
       messageRoot.querySelectorAll("[data-chatgpt-search-message-ids]")
     ).filter((node) => {
-      if (!node.getClientRects().length || getComputedStyle(node).visibility === "hidden") return false;
+      if (!node.getClientRects().length || node.closest('[inert], [data-app-shell-active-page="false"]') || getComputedStyle(node).visibility === "hidden") return false;
+      if (selectionRoot && !selectionRoot.contains(node)) return false;
       const owner =
         node.closest("[data-chatgpt-selection-conversation-id]") ||
         node.querySelector("[data-chatgpt-selection-conversation-id]");
@@ -1508,6 +1521,7 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
          Boolean(activeTranscript?.contains(node)));
     });
 
+    let lastParsedNode: Element | undefined;
     for (const node of messageNodes) {
       const idsAttr = node.getAttribute("data-chatgpt-search-message-ids") || "";
       const ids = idsAttr
@@ -1599,12 +1613,15 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
       if (!content && role !== "user") continue;
 
       const turnMatch = unitKey.match(/(?:fallback-)?turn[-_](\d+)/i);
+      const parentMatch = unitKey.match(/^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):\d+:assistant$/i);
+      lastParsedNode = node;
       messages.push({
         id,
         role,
         content,
         sequence: seq++,
         ...(turnMatch ? { turnOrder: Number(turnMatch[1]) } : {}),
+        ...(parentMatch && role === "assistant" ? {questionId:parentMatch[1]!.toLowerCase()} : {}),
         completed: !isStreaming,
       });
     }
@@ -1618,12 +1635,29 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
       }
     }
 
+    // A native zero-height trailing spacer proves the tail is mounted even
+    // when the user is reading higher up or the final answer is incomplete.
+    const virtualTurns = selectionRoot?.querySelectorAll('[data-virtualized-turn]');
+    const lastNode = lastParsedNode;
+    let tailMounted = false;
+    if (virtualTurns?.length) {
+      const spacer = selectionRoot?.lastElementChild;
+      tailMounted = Boolean(lastNode && virtualTurns[virtualTurns.length - 1]?.contains(lastNode) &&
+        spacer?.getAttribute('aria-hidden') === 'true' && (spacer as HTMLElement).style.height === '0px');
+    } else if (lastNode && !messageRoot.querySelector('[data-virtualized-turn]')) {
+      let scrollHost: Element | null = lastNode.parentElement;
+      while (scrollHost && !(scrollHost.clientHeight > 0 && scrollHost.scrollHeight > scrollHost.clientHeight + 2 &&
+        /auto|scroll|overlay/.test(getComputedStyle(scrollHost).overflowY))) scrollHost = scrollHost.parentElement;
+      scrollHost ||= document.scrollingElement;
+      tailMounted = Boolean(scrollHost && scrollHost.scrollHeight - scrollHost.clientHeight - scrollHost.scrollTop <= 2);
+    }
     return {
       id: chatId,
       title: title || chatId,
       url: location.href,
       messages,
       isStreaming,
+      tailMounted,
     };
   });
 }
@@ -1921,14 +1955,7 @@ async function dump(cfg: Config, configPath: string) {
       return;
     }
     log.info(`[dump] chat=${chat.id} title="${chat.title}" messages=${chat.messages.length}`);
-    await upsertChat(sql, chat);
-    for (const msg of chat.messages) {
-      const status = await upsertMessage(sql, chat.id, msg, reindexSequence);
-      log.info(
-        `[dump] ${status} ${msg.role} seq=${msg.sequence} id=${msg.id.slice(0, 8)}… ` +
-          `completed=${msg.completed} chars=${msg.content.length}`
-      );
-    }
+    await persistChat(sql, chat, 0, new Map());
   } finally {
     await context.close();
     await sql.end();
@@ -1936,34 +1963,59 @@ async function dump(cfg: Config, configPath: string) {
 }
 
 async function persistChat(sql: Sql, chat: ScrapedChat, settleMs: number, prevIncomplete: Map<string, number>, browserName = "default", reindexSequence = false): Promise<Set<string>> {
-  await upsertChat(sql, chat, browserName);
   const newlyCompletedAssistantMessages = new Set<string>();
-  for (const msg of chat.messages) {
-    // Debounce completion: if just flipped to completed, wait settleMs
-    if (msg.completed && prevIncomplete.has(msg.id)) {
-      const firstIncompleteAt = prevIncomplete.get(msg.id)!;
-      if (Date.now() - firstIncompleteAt < settleMs) {
-        // still within settle window — treat as incomplete for this tick
-        msg.completed = false;
+  await sql.begin(async transaction => {
+    const tx = transaction as Sql;
+    // Serialize all order/content writers for the same chat. Readers see either
+    // the old complete order or the new one, never intermediate local indices.
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${"conversation-order:" + chat.id},0))`;
+    await upsertChat(tx, chat, browserName);
+    const existing = await tx`SELECT id::text AS id, role, sequence FROM messages
+      WHERE chat_id=${chat.id}::uuid ORDER BY sequence,first_seen_at,id` as unknown as {id:string;role:string;sequence:number}[];
+    const userIds = new Set([...existing, ...chat.messages].filter(m=>m.role==='user').map(m=>m.id));
+    const observedMessages = chat.messages.filter(m=>m.role!=='assistant' || !m.questionId || userIds.has(m.questionId));
+    const missingParent = observedMessages.length !== chat.messages.length;
+    if (missingParent) log.debug(`[persist] chat=${chat.id} deferring assistant rows whose native parent question is not yet indexed`);
+    const observed = observedConversationIds(observedMessages, existing);
+    const ordered = mergeConversationOrder(existing.map(m=>m.id), observed,
+      {tail:!missingParent && (reindexSequence || chat.tailMounted === true)});
+    const positions = new Map<string,number>(ordered.map((id:string, sequence:number)=>[id,sequence]));
+    const existingById = new Map(existing.map(m=>[m.id,m]));
+    for (const msg of observedMessages) {
+      // Debounce completion: if just flipped to completed, wait settleMs
+      if (msg.completed && prevIncomplete.has(msg.id)) {
+        const firstIncompleteAt = prevIncomplete.get(msg.id)!;
+        if (Date.now() - firstIncompleteAt < settleMs) {
+          // still within settle window — treat as incomplete for this tick
+          msg.completed = false;
+        }
+      }
+      if (!msg.completed) {
+        if (!prevIncomplete.has(msg.id)) prevIncomplete.set(msg.id, Date.now());
+      } else {
+        prevIncomplete.delete(msg.id);
+      }
+
+      const status = await upsertMessage(tx, chat.id, {...msg, sequence:positions.get(msg.id) ?? msg.sequence}, true);
+      if (msg.role === "assistant" && msg.completed && (status === "inserted" || status === "completed")) {
+        newlyCompletedAssistantMessages.add(msg.id);
+      }
+      if (status === "inserted" || status === "completed") {
+        log.info(
+          `[persist] ${status} chat=${chat.id.slice(0, 8)} ${msg.role} ` +
+            `seq=${positions.get(msg.id) ?? msg.sequence} id=${msg.id.slice(0, 8)}… chars=${msg.content.length}`
+        );
       }
     }
-    if (!msg.completed) {
-      if (!prevIncomplete.has(msg.id)) prevIncomplete.set(msg.id, Date.now());
-    } else {
-      prevIncomplete.delete(msg.id);
-    }
-
-    const status = await upsertMessage(sql, chat.id, msg, reindexSequence);
-    if (msg.role === "assistant" && msg.completed && (status === "inserted" || status === "completed")) {
-      newlyCompletedAssistantMessages.add(msg.id);
-    }
-    if (status === "inserted" || status === "completed") {
-      log.info(
-        `[persist] ${status} chat=${chat.id.slice(0, 8)} ${msg.role} ` +
-          `seq=${msg.sequence} id=${msg.id.slice(0, 8)}… chars=${msg.content.length}`
-      );
-    }
-  }
+    // Existing unmounted messages may have shifted as a window was merged.
+    // Update only changed rows, with a single set-based SQL statement.
+    const observedIds = new Set(observedMessages.map(m=>m.id));
+    const shifts = ordered.flatMap((id:string,sequence:number)=>
+      !observedIds.has(id) && existingById.get(id)?.sequence !== sequence ? [{id,sequence}] : []);
+    if (shifts.length) await tx`UPDATE messages AS m SET sequence=x.sequence
+      FROM jsonb_to_recordset(${tx.json(shifts)}::jsonb) AS x(id uuid,sequence integer)
+      WHERE m.chat_id=${chat.id}::uuid AND m.id=x.id AND m.sequence IS DISTINCT FROM x.sequence`;
+  });
   return newlyCompletedAssistantMessages;
 }
 
@@ -2737,19 +2789,19 @@ async function scrollChatHistoryToBottom(page: Page): Promise<void> {
   let remaining = Infinity;
   for (let attempt = 0; attempt < 10; attempt++) {
     const state = await page.evaluate(() => {
-      const visible = (el: Element) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
-      const message = Array.from(document.querySelectorAll<HTMLElement>('[data-chatgpt-search-message-ids]')).find(visible);
-      const main = message?.closest('main') || Array.from(document.querySelectorAll('main')).find(visible);
+      const visible = (el: Element) => el.getClientRects().length > 0 && !el.closest('[inert],[data-app-shell-active-page="false"]') && getComputedStyle(el).visibility !== "hidden";
+      const id = location.pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
+      const roots = Array.from(document.querySelectorAll<HTMLElement>('main [data-chatgpt-conversation-selection-target]')).filter(visible);
+      const transcript = roots.find(el => el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === id) ||
+        roots.find(el => el.matches('[data-rail-chat-transcript="true"]') && el.getAttribute('data-chatgpt-conversation-selection-target')?.startsWith('local-chatgpt:'));
+      const message = transcript?.querySelector<HTMLElement>('[data-chatgpt-search-message-ids]') || Array.from(document.querySelectorAll<HTMLElement>('main [data-chatgpt-search-message-ids]')).find(visible);
+      const anchor = transcript || message;
       const candidates: HTMLElement[] = [];
-      // Prefer the actual transcript scroller over an independently scrolling code block.
-      for (const el of document.querySelectorAll<HTMLElement>('.thread-scroll-container')) {
-        if (visible(el)) candidates.push(el);
-      }
-      for (let el = message?.parentElement || main; el; el = el.parentElement) {
-        if (el instanceof HTMLElement && visible(el) && !candidates.includes(el)) candidates.push(el);
+      for (let el = anchor?.parentElement; el; el = el.parentElement) {
+        if (el instanceof HTMLElement && visible(el)) candidates.push(el);
       }
       if (document.scrollingElement instanceof HTMLElement) candidates.push(document.scrollingElement);
-      const scroller = candidates.find(el => el.scrollHeight > el.clientHeight + 40 &&
+      const scroller = candidates.find(el => el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 2 &&
         (el === document.scrollingElement || /auto|scroll|overlay/.test(getComputedStyle(el).overflowY)));
       if (!scroller) return { remaining: 0, kind: 'no-thread-scroller' };
       scroller.scrollTop = scroller.scrollHeight;
@@ -2763,12 +2815,8 @@ async function scrollChatHistoryToBottom(page: Page): Promise<void> {
     // Give React/virtualization a chance to remount the latest transcript window.
     await page.waitForTimeout(attempt < 3 ? 180 : 300);
     if (attempt >= 3 && remaining <= 3) {
-      // Reapply once after the settling delay, in case scrollHeight grew.
-      await page.evaluate(() => {
-        const el = Array.from(document.querySelectorAll<HTMLElement>('.thread-scroll-container'))
-          .find(node => node.getClientRects().length > 0);
-        if (el) el.scrollTop = el.scrollHeight;
-      });
+      // The next snapshot verifies the mounted tail. Never jump a different
+      // scroll host merely because it appears first in DOM order.
       break;
     }
   }
@@ -2902,18 +2950,23 @@ async function rescanChatHistory(sql: Sql, page: Page, chatId: string, browserNa
   pagesReadingAttachmentHistory.add(page);
   try {
     const seen = new Map<string, ScrapedMessage>();
-    const orderedIds: string[] = [];
+    let orderedIds: string[] = [];
+    // Explicit rescan is a maintenance action: start at the actual newest
+    // turn, even if the user was reading historical messages.
+    await scrollChatHistoryToBottom(page);
+    const initial = await scrapeCurrentChat(page);
+    if (!initial || initial.id !== chatId || !initial.tailMounted || initial.isStreaming)
+      throw new Error('rescan could not verify a settled conversation tail');
     const allFiles = new Map<string, ChatFile>();
     let steps = 0;
     let stagnant = 0;
     let lastCount = -1;
     for (let i = 0; i <= 180; i++) {
-      const chat = await scrapeCurrentChat(page);
+      const chat = i === 0 ? initial : await scrapeCurrentChat(page);
       if (!chat || chat.id !== chatId) throw new Error(`rescan chat mismatch: expected ${chatId}, got ${chat?.id}`);
       // Current window is chronologically ordered. New older messages go in
       // front; already-seen message IDs retain their relative position.
-      const fresh = chat.messages.filter(m => !seen.has(m.id));
-      orderedIds.unshift(...fresh.map(m => m.id));
+      orderedIds = mergeConversationOrder(orderedIds, chat.messages.map(m=>m.id), {tail:chat.tailMounted === true});
       for (const m of chat.messages) seen.set(m.id, m);
       for (const f of await findChatFiles(page, chat.messages)) allFiles.set(f.identity, f);
       if (i === 180) break;
@@ -3902,7 +3955,7 @@ async function saveFocusedHtmlSnapshot(page: Page, browserName: string, director
 let browserZipMonitor: ((page: Page, chatId: string, previous: string, retries: number, forceRetries: boolean) => void) | undefined;
 let browserZipStatus: ((chatId: string) => {remaining:number;forceRetries:boolean} | null) | undefined;
 let browserZipBusy: ((chatId: string) => boolean) | undefined;
-let browserDeferredGate: ((page: Page, requireLatest?: boolean) => Promise<string | null>) | undefined;
+let browserDeferredGate: ((page: Page, requireLatest?: boolean, mountedLatest?: boolean) => Promise<string | null>) | undefined;
 async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus, cfg: Config, sql: Sql, configPath: string) {
   const snapshotShortcut = (cfg.snapshots?.hotkey ?? "Alt+Shift+H").trim();
   const snapshotDirectory = path.resolve(process.cwd(), cfg.snapshots?.directory || ".");
@@ -3972,20 +4025,10 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     finally{if(shellStarting.get(chatId)===startup)shellStarting.delete(chatId);}
   };
   const waitShellReady = async (page:Page, chatId:string, url:string, shell:PersistentShell, signal?:AbortSignal, runId?:string) => {
-    let viewportRecoveryAttempts = 0;
-    let lastViewportRecovery = 0;
     await waitForShellHook({signal,valid:()=>!page.isClosed()&&page.url()===url&&shell.alive,
       check:async()=> {
-        const reason=!shell.initialized ? "Shell initializing" : browserZipBusy?.(chatId) ? "ZIP follow-up active" : browserDeferredGate ? await browserDeferredGate(page,true) : "Hook gate initializing";
-        if (viewportRecoveryAttempts < 3 && Date.now()-lastViewportRecovery >= 3000 && reason === "waiting for latest conversation turns" && !signal?.aborted && page.url()===url && !pagesReadingAttachmentHistory.has(page)) {
-          const busy = await page.evaluate(() => Boolean((window as any).__ctlQuestionNavigationSearching||(window as any).__ctlOutputNavigationSearching || Array.from(document.querySelectorAll('main [data-testid="stop-button"],main [data-composer-navigation-target="stop"]')).some(el=>el.getClientRects().length&&!el.closest('[inert]')))).catch(()=>true);
-          if (!busy && !signal?.aborted && page.url()===url) {
-            viewportRecoveryAttempts++;
-            lastViewportRecovery = Date.now();
-            await page.evaluate(isThreadNearEnd,true).catch(()=>false);
-            log.info(`[shell] restored latest viewport for explicit queued run chat=${chatId}`);
-          }
-        }
+        const reason=!shell.initialized ? "Shell initializing" : browserZipBusy?.(chatId) ? "ZIP follow-up active" : browserDeferredGate ? await browserDeferredGate(page,true,true) : "Hook gate initializing";
+        // Shell readiness must be read-only. Never move the user's viewport.
         const record=runId?codeStops.get(runId):undefined;
         if(record&&record.reason!==(reason??"")){record.reason=reason??"";void page.evaluate(({id,reason})=>(window as any).__ctlCodeWaiting?.(id,reason),{id:runId,reason:record.reason}).catch(()=>{});}
         return reason;
@@ -4737,7 +4780,7 @@ function startControlServer(
   // Inspect the last user turn, not the last assistant turn. Hooks can send
   // a build log as a NEW user message, which must also receive a complete
   // assistant reply before the gate opens.
-  const sendGateReason = async (page: Page, mode: SendWaitMode = "wait-for-hook", requireLatest = false): Promise<string | null> => {
+  const sendGateReason = async (page: Page, mode: SendWaitMode = "wait-for-hook", requireLatest = false, mountedLatest = false): Promise<string | null> => {
     if (mode === "none") return null;
     const chatId = normalizeUuid(page.url());
     if (!chatId) return requireLatest ? "conversation identity unavailable" : null;
@@ -4747,7 +4790,7 @@ function startControlServer(
       if (Array.from(sendGate.pendingZips.keys()).some(key => key.startsWith(`${chatId}:`)))
         return "previous ZIP download/hook is awaiting retry";
     }
-    if (requireLatest && !await page.evaluate(isThreadNearEnd).catch(()=>false)) return "waiting for latest conversation turns";
+    if (requireLatest && !await page.evaluate(isThreadNearEnd, mountedLatest ? "mounted" : false).catch(()=>false)) return "waiting for latest conversation turns";
     const chat = await scrapeCurrentChat(page).catch(() => null);
     if (!chat || chat.id !== chatId) return "previous conversation is still loading";
     if (await hasStreamErrorRetry(page, chatId)) return "previous assistant answer failed: awaiting message-stream Retry";
@@ -4772,11 +4815,11 @@ function startControlServer(
       if (!current || current.id!==chatId || current.isStreaming || current.messages.filter(m=>m.role==='user').at(-1)?.id!==turns[lastUserIndex]?.id || current.messages.filter(m=>m.role==='assistant').at(-1)?.id!==latest.id) return "conversation changed during readiness check";
       if (sendGate.activeHooks.has(chatId) || sendGate.runningHooks.has(chatId)) return "previous hook is running";
       if (Array.from(sendGate.pendingZips.keys()).some(key => key.startsWith(`${chatId}:`))) return "previous ZIP download/hook is awaiting retry";
-      if (requireLatest && !await page.evaluate(isThreadNearEnd).catch(()=>false)) return "waiting for latest conversation turns";
+      if (requireLatest && !await page.evaluate(isThreadNearEnd, mountedLatest ? "mounted" : false).catch(()=>false)) return "waiting for latest conversation turns";
     }
     return null;
   };
-  browserDeferredGate = (page, requireLatest=false) => sendGateReason(page, "wait-for-hook", requireLatest);
+  browserDeferredGate = (page, requireLatest=false, mountedLatest=false) => sendGateReason(page, "wait-for-hook", requireLatest, mountedLatest);
   const waitForSendGate = async (page: Page, chatId: string, mode: SendWaitMode, timeoutMs = 65 * 60_000) => {
     if (mode === "none") return;
     const deadline = Date.now() + timeoutMs;
@@ -5396,8 +5439,7 @@ function startControlServer(
             await page.waitForTimeout(300);
             const firstSnapshot = await scrapeCurrentChat(page).catch(() => null);
             if (firstSnapshot?.id === acquiredChatId && body.new_chat) {
-              await upsertChat(sql, firstSnapshot, runtime.name);
-              for (const message of firstSnapshot.messages) await upsertMessage(sql, acquiredChatId, message);
+              await persistChat(sql, firstSnapshot, 0, new Map(), runtime.name);
             }
           }
           if (zipFollowup && !draft && acquiredChatId) {
@@ -5727,7 +5769,7 @@ async function watch(cfg: Config, configPath: string) {
   const activeRollovers = new Set<string>();
   const rolloverRetryAt = new Map<string, number>();
   const rolloverChats = async (runtime: BrowserRuntime, old: ScrapedChat, hook: ChatHook, oldPage: Page) => {
-    if (activeRollovers.has(old.id) || Date.now() < (rolloverRetryAt.get(old.id) || 0)) return;
+    if (pagesReadingAttachmentHistory.has(oldPage) || activeRollovers.has(old.id) || Date.now() < (rolloverRetryAt.get(old.id) || 0)) return;
     activeRollovers.add(old.id);
     let successor: Page | undefined;
     let handoffDir: string | undefined;
@@ -5742,22 +5784,41 @@ async function watch(cfg: Config, configPath: string) {
         return;
       }
       // Capture the last exchange before creating a new tab or running wcz.
-      // The current DOM may be a virtualized historical viewport, so retain
-      // the database tail as a fallback and never assume it is fully mounted.
-      const nearEnd = await oldPage.evaluate(isThreadNearEnd).catch(() => false);
-      const live = nearEnd ? await scrapeCurrentChat(oldPage).catch(() => null) : null;
-      const useLive = live?.id === old.id && normalizeUuid(oldPage.url()) === old.id;
+      // A stale database order is never sufficient evidence for rollover.
+      let live = await scrapeCurrentChat(oldPage).catch(() => null);
+      if (!live || live.id !== old.id || !live.tailMounted) {
+        // Unlike the shell gate, this is a one-off history handoff before
+        // leaving an exhausted chat. Mount the actual tail, not an old window.
+        pagesReadingAttachmentHistory.add(oldPage);
+        try {
+          await scrollChatHistoryToBottom(oldPage);
+          live = await scrapeCurrentChat(oldPage).catch(() => null);
+        } finally { pagesReadingAttachmentHistory.delete(oldPage); }
+      }
+      if (!live || live.id !== old.id || normalizeUuid(oldPage.url()) !== old.id || !live.tailMounted)
+        throw new Error('cannot verify latest conversation tail; refusing to create a successor with stale history');
+      const liveExchange = lastExchange(live.messages);
+      const lastMessage = live.messages.at(-1);
+      // A tail containing just the answer is valid only if the native key
+      // identifies an existing question. Do not pair it with an arbitrary row.
+      const expectedQuestion = lastMessage?.role === 'assistant' && lastMessage.questionId
+        ? lastMessage.questionId : liveExchange?.question.id;
+      if (!expectedQuestion || (!live.messages.some(m=>m.id===expectedQuestion && m.role==='user') &&
+        !(await sql`SELECT 1 FROM messages WHERE chat_id=${old.id}::uuid AND id=${expectedQuestion}::uuid AND role='user'`).length))
+        throw new Error('cannot identify the last question; rescan the exhausted conversation');
+      await persistChat(sql, live, 0, new Map(), runtime.name);
       const indexed = await sql`WITH last_question AS (
-        SELECT sequence, first_seen_at, id FROM messages
-        WHERE chat_id=${old.id}::uuid AND role='user'
+        SELECT sequence,first_seen_at,id FROM messages WHERE chat_id=${old.id}::uuid AND role='user'
         ORDER BY sequence DESC,first_seen_at DESC,id DESC LIMIT 1
-      ) SELECT m.id::text AS id, m.role, m.content, m.completed FROM messages m
-        CROSS JOIN last_question q
+      ) SELECT m.id::text AS id,m.role,m.content,m.completed FROM messages m CROSS JOIN last_question q
         WHERE m.chat_id=${old.id}::uuid AND m.role IN ('user','assistant')
           AND (m.sequence,m.first_seen_at,m.id) >= (q.sequence,q.first_seen_at,q.id)
         ORDER BY m.sequence,m.first_seen_at,m.id` as unknown as ScrapedMessage[];
+      if (lastExchange(indexed)?.question.id !== expectedQuestion)
+        throw new Error('cannot verify the last question and answer; rescan the exhausted conversation');
       const handoff = continuationHandoff({chatId:old.id,url:old.url,title:old.title,
-        messages:useLive ? live!.messages : [], indexed, nearEnd:useLive});
+        messages:liveExchange?.question.id === expectedQuestion ? live.messages : [], indexed,
+        nearEnd:liveExchange?.question.id === expectedQuestion});
       const archive = await createContinuationArchive(configPath, hook);
       handoffDir = await mkdtemp(path.join(os.tmpdir(), "ctl-continuation-"));
       const handoffPath = path.join(handoffDir, "previous-question-and-answer.txt");
@@ -6105,6 +6166,7 @@ async function watch(cfg: Config, configPath: string) {
 
         await Promise.all(entries.map(async ({ runtime, page }) => {
           try {
+            if (pagesReadingAttachmentHistory.has(page) || activeRollovers.has(normalizeUuid(page.url()) || '')) return;
             // Explicit question navigation can mount previously unseen historical
             // responses. Do not classify them as fresh or retry historical turns.
             // Resume on the terminal viewport, so new completions can be seen.
@@ -6112,14 +6174,14 @@ async function watch(cfg: Config, configPath: string) {
               const w=window as any;
               return Boolean(w.__ctlQuestionNavigationSearching||w.__ctlOutputNavigationSearching);
             }).catch(() => false)) return;
-            if (await page.evaluate(() => Boolean((window as any).__ctlQuestionNavigationHistory||(window as any).__ctlOutputNavigationActive)).catch(()=>false) && !await page.evaluate(isThreadNearEnd).catch(()=>false)) return;
+            if (await page.evaluate(() => Boolean((window as any).__ctlQuestionNavigationHistory||(window as any).__ctlOutputNavigationActive)).catch(()=>false) && !await page.evaluate(isThreadNearEnd, "mounted").catch(()=>false)) return;
             const chat = await scrapeCurrentChat(page);
             if (!chat) return;
             if (await page.evaluate(() => {
               const w=window as any;
               return Boolean(w.__ctlQuestionNavigationSearching||w.__ctlOutputNavigationSearching);
             }).catch(() => false)) return;
-            if (await page.evaluate(() => Boolean((window as any).__ctlQuestionNavigationHistory||(window as any).__ctlOutputNavigationActive)).catch(()=>false) && !await page.evaluate(isThreadNearEnd).catch(()=>false)) return;
+            if (await page.evaluate(() => Boolean((window as any).__ctlQuestionNavigationHistory||(window as any).__ctlOutputNavigationActive)).catch(()=>false) && !await page.evaluate(isThreadNearEnd, "mounted").catch(()=>false)) return;
             // Recover failed assistant generation before the full-history
             // readiness gate and before marking its response as completed.
             // No hook or next ctl send may proceed while the error is visible.
@@ -6163,7 +6225,7 @@ async function watch(cfg: Config, configPath: string) {
               // Sample across ordinary polls instead of blocking every pane.
               // Never scroll a pane for background initialization. A historical
               // viewport cannot safely establish the latest ZIP baseline.
-              const nearEnd = await page.evaluate(isThreadNearEnd).catch(() => false);
+              const nearEnd = await page.evaluate(isThreadNearEnd, "mounted").catch(() => false);
               const sample = nextInitialReadySample(initialReadySamples.get(page), chat, nearEnd, normalizeUuid(page.url()));
               if (!sample) {
                 initialReadySamples.delete(page);

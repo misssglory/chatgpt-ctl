@@ -727,10 +727,11 @@ export function installCodeRunnerButtons(theme = {}) {
     history.host.append(panel); panel.ctlHistoryTab = historyTab;
     const entry = {root,panel,summary,historyTab,include,...states}; history.items.push(entry);
     const activate = () => {const old=history.active;if(old&&old!==entry){old.panel.hidden=true;old.historyTab.setAttribute('aria-selected','false');}history.active=entry;entry.panel.hidden=false;entry.historyTab.setAttribute('aria-selected','true');};
-    historyTab.addEventListener('click',()=>{history.manual=true;activate();entry.requestPreview?.();});
+    entry.reveal=()=>{history.manual=true;activate();panel.open=true;entry.requestPreview?.();};
+    historyTab.addEventListener('click',entry.reveal);
     panel.addEventListener('toggle',()=>{if(panel.open)entry.requestPreview?.();});
     for(const stream of ['stdout','stderr']) states[stream].tab.addEventListener('click',()=>entry.requestPreview?.());
-    if(!restored || !history.manual) activate(); else {panel.hidden=true;historyTab.setAttribute('aria-selected','false');}
+    if(!restored){history.manual=true;activate();} else if(!history.manual) activate(); else {panel.hidden=true;historyTab.setAttribute('aria-selected','false');}
     return entry;
   };
   const bindRunSelection = (runId, live, stdout, stderr) => {
@@ -988,8 +989,9 @@ export function installCodeRunnerButtons(theme = {}) {
           const blocker=[...activeRuns.values()].find(r=>r.pageUrl===location.href&&r.session&&r.startedMs);
           const text=waiting?`Waiting · ${elapsed}${blocker?' · active '+formatElapsed(Date.now()-blocker.startedMs):live.reason?' · '+live.reason:''}`:`Started ${formatClock(new Date(live.startedMs||live.queuedMs))} · ${elapsed}`;
           if(status.textContent!==text)status.textContent=text;
-          status.style.cursor=waiting&&(blocker||live.reason)?'pointer':'';status.title=waiting?(blocker?'Go to running shell code block':live.reason?'Click to return to latest conversation turns':'Waiting for shell'):'';
-          status.onclick=waiting&&blocker?()=>jumpRunningCode(true):waiting&&live.reason?()=>{const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert]'))||document.scrollingElement;thread?.scrollTo({top:thread.scrollHeight,behavior:'instant'});w.__ctlQuestionNavigationHistory=false;w.__ctlOutputNavigationActive=false;}:null;
+          const needsTail=live.reason==='waiting for latest conversation turns'||live.reason==='latest user turn not mounted';
+          status.style.cursor='pointer';status.title=waiting?(blocker?'Go to running shell code block':needsTail?'Click to return to latest conversation turns':live.reason||'Show queued output'):'Show live stdout / stderr';
+          status.onclick=waiting&&blocker?()=>jumpRunningCode(true):waiting&&needsTail?()=>{const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert]'))||document.scrollingElement;thread?.scrollTo({top:thread.scrollHeight,behavior:'instant'});w.__ctlQuestionNavigationHistory=false;w.__ctlOutputNavigationActive=false;}:()=>live.reveal();
           renderRestoreProgress();
           status.style.color = '';
           const tabText=`${formatClock(new Date(live.startedMs||live.queuedMs))} · ${elapsed} · ${waiting?'waiting':'running'}`;if(live.historyTab.textContent!==tabText)live.historyTab.textContent=tabText;

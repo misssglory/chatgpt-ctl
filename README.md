@@ -1722,3 +1722,36 @@ Double-click assistant text to move the reading anchor; an expanding red ripple 
 ### v0.2.8 — shell conversation readiness
 
 Resolve the scroll host from the visible transcript ancestry rather than the first matching pane. Ordinary readiness checks remain read-only. An explicitly queued persistent-shell command can recover a historical viewport by scrolling to the actual conversation end up to three times, spaced at least three seconds apart, when not generating or navigating. Hook checks, ZIP retries, cancellation and FIFO ordering still apply. The watcher uses the same transcript geometry when leaving historical navigation.
+
+### v0.2.9 — native conversation-end detection
+
+Prefer the scroll host containing the route-matched transcript. For the Codex-style virtualized layout, recognize a hidden native footer Scroll to bottom control with a completed final response and a zero-height trailing spacer even when the geometric bottom is more than 250px away. Do not use similarly named code-block buttons. Preserve generation, hook evaluation, pending ZIP and FIFO gates. Correct the TypeScript signature for explicit viewport recovery. Regression coverage uses the observed footer/virtualizer structure, not the live authenticated page.
+
+### v0.2.10
+
+Shell FIFO readiness no longer scrolls the transcript automatically. A mounted completed final turn with a zero trailing virtual spacer can satisfy latest-turn readiness independently of scroll position. Hook, ZIP and cancellation gates remain intact; if the latest turn is unmounted, click its waiting status to return manually.
+
+### v0.2.11
+
+Live reruns retain output selection when saved history is restored. Clicking the running status or run history tab reopens live stdout/stderr without restarting the command.
+
+
+### v0.2.12 — canonical conversation chronology and `ctl last`
+
+Virtualized transcript windows assign local sequence numbers starting at zero. Persisting these numbers directly caused earlier messages to appear at the end of the database history (and at the top of `ctl watch`). The watcher now merges observed chronological windows into a single conversation-wide sequence, with the verified mounted tail taking precedence over legacy ordering. Sequence changes and message writes commit together under a per-chat PostgreSQL advisory transaction lock. No schema migration is required. Existing rows are preserved; disconnected historical windows without known order are conservatively placed before the known suffix.
+
+The automatic rollover captures and persists the actual mounted tail before creating the successor or building its first-message project ZIP. If the tail is unmounted, it explicitly mounts the end once using a bounded history traversal. It will not submit an older indexed exchange when the latest question cannot be verified. An unanswered question is retained; an assistant-only tail can recover its exact already-indexed parent question from the native search key. Normal shell execution and ordinary polling never scroll the transcript for this repair.
+
+```
+ctl last                       # latest recorded exchange of the virtually focused chat
+ctl last -c -1                 # latest exchange of the last open pane
+ctl last -c CHAT_UUID --json   # question, answers, IDs and completion metadata
+ctl last CHAT_UUID > last-exchange.txt
+ctl last-exchange              # alias
+```
+
+`ctl last` is a read-only PostgreSQL query and shares the chronological sort used by `ctl watch` and rollover. It does not navigate, trigger hooks, or wait for generation. An unfinished response is explicitly labeled; an unanswered question does not fall back to an older answered pair. Reopen an existing `ctl watch` TUI to reload the corrected history.
+
+For data indexed by older versions, opening the conversation with its newest turn mounted repairs the observed suffix automatically. Run `ctl rescan -c CHAT_UUID` to rebuild the order across earlier virtualized windows as well, including closed chats. Rescan explicitly starts at the verified settled tail and merges overlapping windows while walking backwards. Historical records from inactive branches or unmounted windows are not deleted; a bounded rescan may not reach every old turn. A legacy closed chat that has not been revisited/rescanned may still contain incorrect sequence numbers.
+
+Regression tests: `npm run test:conversation-order` and `python tests/browser-conversation-tail.py` (offline Chromium with Playwright).
