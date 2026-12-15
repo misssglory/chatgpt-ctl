@@ -1659,7 +1659,7 @@ fn watcher_request(method: &str, path: &str, body: Option<&str>) -> Result<Strin
     let address = std::env::var("CHATGPT_CTL_ADDR").unwrap_or_else(|_| "127.0.0.1:17381".into());
     let mut stream = TcpStream::connect(&address)
         .with_context(|| format!("connect to watcher control server at {address}; start `bun run watch`"))?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(70 * 60)))?;
+    stream.set_read_timeout(if path == "/rescan" { None } else { Some(std::time::Duration::from_secs(70 * 60)) })?;
     let payload = body.unwrap_or("");
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -1774,9 +1774,9 @@ async fn main() -> Result<()> {
             let payload = serde_json::json!({"chat_id": chat_id.to_string()}).to_string();
             let response = watcher_request("POST", "/rescan", Some(&payload))?;
             let value: serde_json::Value = serde_json::from_str(&response)?;
-            println!("Rescanned {}: {} messages, {} files, {} history steps",
+            println!("Rescanned {}: {} messages, {} files, {} history steps (genesis={})",
                 chat_id, value["messages"].as_u64().unwrap_or(0),
-                value["files"].as_u64().unwrap_or(0), value["steps"].as_u64().unwrap_or(0));
+                value["files"].as_u64().unwrap_or(0), value["steps"].as_u64().unwrap_or(0), value["genesis"].as_bool().unwrap_or(false));
         }
         Commands::DefaultProject { project, browser } => {
             // Omit project key when reading existing configuration.

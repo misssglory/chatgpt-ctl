@@ -1755,3 +1755,7 @@ ctl last-exchange              # alias
 For data indexed by older versions, opening the conversation with its newest turn mounted repairs the observed suffix automatically. Run `ctl rescan -c CHAT_UUID` to rebuild the order across earlier virtualized windows as well, including closed chats. Rescan explicitly starts at the verified settled tail and merges overlapping windows while walking backwards. Historical records from inactive branches or unmounted windows are not deleted; a bounded rescan may not reach every old turn. A legacy closed chat that has not been revisited/rescanned may still contain incorrect sequence numbers.
 
 Regression tests: `npm run test:conversation-order` and `python tests/browser-conversation-tail.py` (offline Chromium with Playwright).
+
+### v0.2.13
+- Rescan traverses historical windows until verified genesis, with bounded no-progress detection and partial-history preservation.
+- Persistent-shell readiness accepts an active route-owned transcript independently of composer visibility; tail, streaming and hook checks remain mandatory. Probe failures are reported separately from a missing transcript. No automatic scrolling.

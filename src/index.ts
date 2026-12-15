@@ -1,3 +1,4 @@
+import { historyViewport, scanHistoryWindows, historyWindowIds } from "./history-rescan.mjs";
 import { mergeConversationOrder, observedConversationIds } from "./conversation-order.mjs";
 import { continuationHandoff, lastExchange } from "./continuation-handoff.mjs";
 import { postgresSafeJson, postgresSafeText } from "./postgres-safe-json.mjs";
@@ -40,7 +41,7 @@ import { installCodeRunnerButtons } from "./browser-code-runner.mjs";
 import { installBrowserHookHeader } from "./browser-hook-header.mjs";
 import { normalizedNavigation, installChatNavigation } from "./browser-navigation.mjs";
 import { normalizedChatTheme, chatThemeCss, installChatTheme } from "./browser-theme.mjs";
-import { isConversationMounted, isThreadNearEnd, nextInitialReadySample, type InitialReadySample } from "./browser-readiness.mjs";
+import { isConversationMounted, isShellConversationMounted, isThreadNearEnd, nextInitialReadySample, type InitialReadySample } from "./browser-readiness.mjs";
 
 const log = new Logger({
   type: "pretty",
@@ -2837,6 +2838,7 @@ const pagesReadingAttachmentHistory = new WeakSet<Page>();
  * An empty Set means the rescan is still running (fail closed).
  */
 const rescanHookQuarantine = new Map<string, Set<string>>();
+const activeRescanChats = new Set<string>();
 
 /** Recover an indexed link from ChatGPT's virtualized history. */
 async function findIndexedFileInHistory(page: Page, chatId: string, identity: string): Promise<ChatFile | null> {
@@ -2946,55 +2948,24 @@ async function downloadChatFile(page: Page, expectedChatId: string, identity: st
  * Do not fire ZIP hooks: scrolling is for historical reads, not new output.
  * Accumulate mounted message windows before updating sequence numbers.
  */
-async function rescanChatHistory(sql: Sql, page: Page, chatId: string, browserName: string): Promise<{messages: number; files: number; steps: number}> {
+async function rescanChatHistory(sql: Sql, page: Page, chatId: string, browserName: string): Promise<{messages: number; files: number; steps: number; genesis: true}> {
   pagesReadingAttachmentHistory.add(page);
-  try {
-    const seen = new Map<string, ScrapedMessage>();
-    let orderedIds: string[] = [];
-    // Explicit rescan is a maintenance action: start at the actual newest
-    // turn, even if the user was reading historical messages.
-    await scrollChatHistoryToBottom(page);
-    const initial = await scrapeCurrentChat(page);
-    if (!initial || initial.id !== chatId || !initial.tailMounted || initial.isStreaming)
-      throw new Error('rescan could not verify a settled conversation tail');
-    const allFiles = new Map<string, ChatFile>();
-    let steps = 0;
-    let stagnant = 0;
-    let lastCount = -1;
-    for (let i = 0; i <= 180; i++) {
-      const chat = i === 0 ? initial : await scrapeCurrentChat(page);
-      if (!chat || chat.id !== chatId) throw new Error(`rescan chat mismatch: expected ${chatId}, got ${chat?.id}`);
-      // Current window is chronologically ordered. New older messages go in
-      // front; already-seen message IDs retain their relative position.
-      orderedIds = mergeConversationOrder(orderedIds, chat.messages.map(m=>m.id), {tail:chat.tailMounted === true});
-      for (const m of chat.messages) seen.set(m.id, m);
-      for (const f of await findChatFiles(page, chat.messages)) allFiles.set(f.identity, f);
-      if (i === 180) break;
-      const moved = await scrollChatHistoryUp(page);
-      steps++;
-      log.debug(`[rescan] chat=${chatId} step=${steps} scroller=${moved.kind} top=${moved.before}->${moved.after} moved=${moved.moved} messages=${seen.size} files=${allFiles.size}`);
-      if (!moved.moved) {
-        const element = page.locator('[data-chatgpt-search-message-ids]:visible').first();
-        const box = await element.boundingBox().catch(() => null);
-        if (box) {
-          await page.mouse.move(box.x + Math.min(box.width / 2, 80), box.y + Math.min(box.height / 2, 40));
-          await page.mouse.wheel(0, -700);
-        }
-      }
-      await page.waitForTimeout(moved.moved ? 350 : 700);
-      if (moved.top || !moved.moved) {
-        if (seen.size === lastCount) stagnant++; else stagnant = 0;
-      } else stagnant = 0;
-      lastCount = seen.size;
-      if (stagnant >= 6) break;
-    }
-    // Stable normalized order across all virtualized windows, not per-window seq.
+  const seen = new Map<string, ScrapedMessage>();
+  const allFiles = new Map<string, ChatFile>();
+  let orderedIds: string[] = [];
+  let initial: ScrapedChat | null = null;
+  let staged: ScrapedChat | null = null;
+  let steps = 0;
+  let lastProgressLog = 0;
+  const sample = async () => {
+    if (page.isClosed() || normalizeUuid(page.url()) !== chatId) throw new Error('rescan interrupted: conversation changed or closed');
+    return page.evaluate(historyViewport, {chatId});
+  };
+  const save = async () => {
+    if (!initial || !orderedIds.length) return;
     const messages = orderedIds.map(id => seen.get(id)!).filter(Boolean);
-    const snapshot = await scrapeCurrentChat(page);
-    if (!snapshot) throw new Error('chat unloaded during rescan');
-    const complete: ScrapedChat = { ...snapshot, messages: messages.map((m, sequence) => ({...m, sequence})) };
-    await persistChat(sql, complete, 0, new Map(), browserName, true);
-    // Persist all observed file windows, even those now unmounted from the DOM.
+    // The verified newest suffix is authoritative even if older history stalls.
+    await persistChat(sql, {...initial, messages: messages.map((m, sequence) => ({...m, sequence}))}, 0, new Map(), browserName, true);
     for (const file of allFiles.values()) {
       await sql`INSERT INTO chatgpt_watcher_files
         (chat_id, identity, role, label, message_id, message_order, position, user_excerpt)
@@ -3004,21 +2975,89 @@ async function rescanChatHistory(sql: Sql, page: Page, chatId: string, browserNa
           label=EXCLUDED.label, user_excerpt=EXCLUDED.user_excerpt,
           message_order=EXCLUDED.message_order, position=EXCLUDED.position`;
     }
-    // Arm the post-rescan hook barrier BEFORE lifting the page-level guard.
-    // A regular watcher poll may run as soon as this method returns.
-    rescanHookQuarantine.set(chatId, new Set(messages.filter(m => m.role === "user").map(m => m.id)));
-    log.info(`[rescan] complete chat=${chatId} messages=${messages.length} files=${allFiles.size} steps=${steps}; automatic ZIP hooks quarantined until a NEW user turn`);
-    return { messages: messages.length, files: allFiles.size, steps };
-  } finally {
-    // Rescan explicitly returns to the NEWEST messages, regardless of where
-    // the user was before scanning. Keep hooks suppressed throughout cleanup.
-    try {
-      await scrollChatHistoryToBottom(page);
-    } catch (error) {
-      log.warn(`[rescan] failed to restore chat to bottom: ${formatError(error)}`);
-    } finally {
-      pagesReadingAttachmentHistory.delete(page);
+  };
+  try {
+    // Allow delayed virtualized tail mounting. Only a settled, verified tail
+    // is a valid starting point; no historical window can become the latest.
+    const deadline = Date.now() + 90_000;
+    let lastTail = '', stable = 0;
+    while (Date.now() < deadline) {
+      const state = await sample();
+      if (state.valid) {
+        const chat = await scrapeCurrentChat(page);
+        if (chat?.id === chatId && chat.tailMounted && !chat.isStreaming && chat.messages.length) {
+          const signature = JSON.stringify(chat.messages.map(m => [m.id, m.content.length, m.completed]));
+          stable = signature === lastTail ? stable + 1 : 1;
+          lastTail = signature;
+          if (stable >= 3) { initial = chat; break; }
+        } else { stable = 0; lastTail = ''; }
+        if (!initial) await page.evaluate(historyViewport, {chatId, move:'bottom'});
+      }
+      await page.waitForTimeout(500);
     }
+    if (!initial) throw new Error('rescan could not verify a settled conversation tail');
+    // Seed from the verified tail; then visit only overlapping mounted windows.
+    const record = async (chat: ScrapedChat) => {
+      orderedIds = mergeConversationOrder(orderedIds, historyWindowIds(chat.messages), {tail:false});
+      for (const m of chat.messages) seen.set(m.id, m);
+      for (const f of await findChatFiles(page, chat.messages)) allFiles.set(f.identity, f);
+    };
+    await record(initial);
+    const stats = await scanHistoryWindows({
+      sample,
+      initialIds: historyWindowIds(initial.messages),
+      capture: async () => {
+        staged = await scrapeCurrentChat(page);
+        if (!staged || staged.id !== chatId) throw new Error('rescan chat mismatch');
+        if (staged.isStreaming) throw new Error('rescan interrupted: conversation started generating');
+        // Include the known parent key so an assistant-only remount can still
+        // overlap the same turn. Do not invent a missing question record.
+        return historyWindowIds(staged.messages);
+      },
+      accept: async () => { if (staged) await record(staged); },
+      move: async direction => page.evaluate(historyViewport, {chatId, move:direction}),
+      wait: ms => page.waitForTimeout(ms),
+      progress: ({steps:current, state}) => {
+        steps = current;
+        if (Date.now() - lastProgressLog >= 10_000) {
+          lastProgressLog = Date.now();
+          log.info(`[rescan] progress chat=${chatId} steps=${steps} top=${Math.round(state.top)} leading_gap=${Math.round(state.gap)} loading_older=${state.loading} messages=${seen.size} files=${allFiles.size} viewport_covered=${state.covered}`);
+        }
+      },
+    });
+    steps = stats.steps;
+    // Verify the stable head again before committing the completion marker.
+    const finalState = await sample();
+    if (!finalState.valid || !finalState.head) throw new Error('rescan incomplete: conversation head changed before completion');
+    const head = await scrapeCurrentChat(page);
+    if (!head || head.id !== chatId || head.isStreaming || !head.messages.length || !head.messages.some(m=>seen.has(m.id)))
+      throw new Error('rescan incomplete: final head snapshot unavailable');
+    await record(head);
+    const confirmedHead = await sample();
+    if (!confirmedHead.head || JSON.stringify(confirmedHead.keys) !== JSON.stringify(finalState.keys))
+      throw new Error('rescan incomplete: history changed while confirming genesis');
+    if (orderedIds.some(id => { const m=seen.get(id); return m?.role==='assistant' && m.questionId && !seen.has(m.questionId); }))
+      throw new Error('rescan incomplete: an assistant turn is missing its native parent question');
+    await save();
+    log.info(`[rescan] complete chat=${chatId} genesis=true messages=${seen.size} files=${allFiles.size} steps=${steps}`);
+    return {messages:seen.size, files:allFiles.size, steps, genesis:true};
+  } catch (error) {
+    // Keep successfully captured history, but NEVER report an incomplete scan
+    // as complete or advance its project inventory completion marker.
+    if (initial && seen.size) {
+      try { await save(); } catch (persistError) { log.error(`[rescan] partial persistence failed: ${formatError(persistError)}`); }
+    }
+    log.warn(`[rescan] incomplete chat=${chatId} messages=${seen.size} steps=${steps}: ${formatError(error)}`);
+    throw error;
+  } finally {
+    if (initial) {
+      const known = await sql`SELECT id::text AS id FROM messages WHERE chat_id=${chatId}::uuid AND role='user'`.catch(()=>[]);
+      rescanHookQuarantine.set(chatId,new Set([...known.map(row=>String(row.id)),...Array.from(seen.values()).filter(m=>m.role==='user').map(m=>m.id)]));
+    }
+    try {
+      if (!page.isClosed() && normalizeUuid(page.url()) === chatId) await scrollChatHistoryToBottom(page);
+    } catch (error) { log.warn(`[rescan] failed to restore chat to bottom: ${formatError(error)}`); }
+    finally { pagesReadingAttachmentHistory.delete(page); }
   }
 }
 
@@ -4784,7 +4823,12 @@ function startControlServer(
     if (mode === "none") return null;
     const chatId = normalizeUuid(page.url());
     if (!chatId) return requireLatest ? "conversation identity unavailable" : null;
-    if (!await page.evaluate(isConversationMounted, chatId).catch(()=>false)) return "conversation is still loading";
+    try {
+      const mounted = await page.evaluate(isConversationMounted, chatId);
+      if (!mounted && !(mountedLatest && await page.evaluate(isShellConversationMounted, chatId))) return "conversation is still loading (active transcript not verified)";
+    } catch (error) {
+      return `conversation readiness probe failed: ${String(error).slice(0, 180)}`;
+    }
     if (mode === "wait-for-hook") {
       if (sendGate.activeHooks.has(chatId)) return "previous hook is running";
       if (Array.from(sendGate.pendingZips.keys()).some(key => key.startsWith(`${chatId}:`)))
@@ -4976,7 +5020,7 @@ function startControlServer(
     port: CONTROL_PORT,
     async fetch(request, server) {
       const url = new URL(request.url);
-      if (url.pathname === "/hook/run") server.timeout(request, 0);
+      if (["/hook/run", "/rescan", "/rescan-all/list"].includes(url.pathname)) server.timeout(request, 0);
       const opened = openConversationPages(runtimes);
       if (request.method === "GET" && url.pathname === "/hook/status") {
         const chatId = normalizeUuid(url.searchParams.get("chat_id") || "");
@@ -5078,17 +5122,26 @@ function startControlServer(
           const existing = requestedId
             ? openConversationPages(runtimes).find(item => item.chatId === requestedId && (!body.browser_name || item.runtime.name===body.browser_name))
             : (() => { try { return getVirtualFocus(focus, runtimes); } catch { return undefined; } })();
-          const chatId = requestedId ?? existing?.chatId;
+          const chatId = requestedId ?? (existing ? normalizeUuid(existing.page.url()) : null);
           if (!chatId) return Response.json({error:'no chat selected or under virtual focus'}, {status:404});
           // Guard by chat, not just by page: a poll already in flight, or the
           // first poll after traversal, must never apply historical archives.
-          rescanHookQuarantine.set(chatId, new Set());
+          if (activeRescanChats.has(chatId)) return Response.json({error:'rescan already running for this chat'}, {status:409});
+          if (existing && pagesReadingAttachmentHistory.has(existing.page)) return Response.json({error:'another history operation is using this chat'}, {status:409});
           const selectedRuntime = body.browser_name ? runtimes.find(r=>r.name===body.browser_name) : undefined;
           if (body.browser_name && !selectedRuntime) throw new Error(`browser '${body.browser_name}' not running`);
-          const runtime = existing?.runtime ?? selectedRuntime ?? await ensureRuntimeForChat(chatId);
+          activeRescanChats.add(chatId);
+          const previousQuarantine = rescanHookQuarantine.get(chatId);
+          rescanHookQuarantine.set(chatId, new Set());
           const temporary = !existing;
-          const page = existing?.page ?? await runtime.context.newPage();
+          let page: Page | undefined;
+          let runtime: BrowserRuntime | undefined;
           try {
+            runtime = existing?.runtime ?? selectedRuntime ?? await ensureRuntimeForChat(chatId);
+            page = existing?.page ?? await runtime.context.newPage();
+            pagesReadingAttachmentHistory.add(page);
+            await sql`UPDATE chatgpt_watcher_project_scans SET scanned_at=NULL,last_error=NULL,updated_at=NOW()
+              WHERE browser_name=${runtime.name} AND chat_id=${chatId}::uuid`;
             if (temporary) {
               configurePage(page,cfg);
               await page.goto(new URL(body.project_id ? `/g/${body.project_id}/c/${chatId}` : `/c/${chatId}`, cfg.chatgpt.url).toString(), {
@@ -5112,13 +5165,16 @@ function startControlServer(
             }
             return Response.json({ok:true,chat_id:chatId,...stats});
           } catch (error) {
-            if (body.project_id && projectSlugPattern.test(body.project_id)) {
-              await sql`UPDATE chatgpt_watcher_project_scans SET last_error=${String(error).slice(0,2000)},updated_at=NOW()
-                WHERE browser_name=${runtime.name} AND project_id=${body.project_id} AND chat_id=${chatId}::uuid`.catch(()=>{});
-            }
+            if (runtime) await sql`UPDATE chatgpt_watcher_project_scans SET scanned_at=NULL,last_error=${String(error).slice(0,2000)},updated_at=NOW()
+                WHERE browser_name=${runtime.name} AND chat_id=${chatId}::uuid`.catch(()=>{});
             throw error;
           } finally {
-            if (temporary) { pagesReadingAttachmentHistory.delete(page); await page.close().catch(() => {}); }
+            if (page) { pagesReadingAttachmentHistory.delete(page); if (temporary) await page.close().catch(() => {}); }
+            if (rescanHookQuarantine.get(chatId)?.size === 0) {
+              if (previousQuarantine?.size) rescanHookQuarantine.set(chatId,previousQuarantine);
+              else rescanHookQuarantine.delete(chatId);
+            }
+            activeRescanChats.delete(chatId);
           }
         }
         if (url.pathname === "/html") {
@@ -6166,7 +6222,7 @@ async function watch(cfg: Config, configPath: string) {
 
         await Promise.all(entries.map(async ({ runtime, page }) => {
           try {
-            if (pagesReadingAttachmentHistory.has(page) || activeRollovers.has(normalizeUuid(page.url()) || '')) return;
+            if (pagesReadingAttachmentHistory.has(page) || activeRescanChats.has(normalizeUuid(page.url()) || '') || activeRollovers.has(normalizeUuid(page.url()) || '')) return;
             // Explicit question navigation can mount previously unseen historical
             // responses. Do not classify them as fresh or retry historical turns.
             // Resume on the terminal viewport, so new completions can be seen.
@@ -6288,9 +6344,9 @@ async function watch(cfg: Config, configPath: string) {
             // virtualized history can reveal an older user turn instead.
             const quarantinedUserIds = rescanHookQuarantine.get(chat.id);
             if (quarantinedUserIds) {
-              const genuinelyNewUser = quarantinedUserIds.size > 0 && chat.messages.some(
-                m => m.role === "user" && !quarantinedUserIds.has(m.id)
-              );
+              const newestUser = chat.messages.filter(m=>m.role === "user").at(-1);
+              const genuinelyNewUser = !activeRescanChats.has(chat.id) && chat.tailMounted === true &&
+                quarantinedUserIds.size > 0 && Boolean(newestUser && !quarantinedUserIds.has(newestUser.id));
               if (!genuinelyNewUser) {
                 // Quarantine is normal idle state, not a per-poll diagnostic.
                 // Its activation was already logged once by rescanChatHistory.

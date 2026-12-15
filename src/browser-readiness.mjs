@@ -19,6 +19,19 @@ export function isConversationMounted(chatId) {
   });
 }
 
+/** Shell execution does not submit a message: a mounted, route-owned
+ * transcript is sufficient here. Tail and hook checks remain separate. */
+export function isShellConversationMounted(chatId) {
+  const route = location.pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
+  if (route !== chatId.toLowerCase()) return false;
+  const visible = el => !el.closest('[inert],[hidden],[data-app-shell-active-page="false"]') && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+  return Array.from(document.querySelectorAll('main')).filter(visible).some(root => {
+    const owners = Array.from(root.querySelectorAll('[data-chatgpt-conversation-selection-target]')).filter(visible);
+    if (owners.length) return owners.some(el => el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === route && !!el.querySelector('[data-virtualized-turn], [data-message-author-role], [data-chatgpt-search-message-ids]'));
+    return Array.from(root.querySelectorAll('[data-chatgpt-selection-conversation-id]')).some(el => visible(el) && el.getAttribute('data-chatgpt-selection-conversation-id')?.toLowerCase() === route);
+  });
+}
+
 /** Read the active transcript scroll position; only explicit recovery may scroll. */
 export function isThreadNearEnd(recover = false) {
   const visible = el => el.getClientRects().length > 0 && !el.closest('[inert],[data-app-shell-active-page="false"]') && getComputedStyle(el).visibility !== 'hidden';
