@@ -7,3 +7,10 @@ export function codeExecution(language, source) {
   while (lines.has(marker)) marker += '_';
   return {language:'bash', source:`python3 - <<'${marker}'\n${source}${source.endsWith('\n')?'':'\n'}${marker}\n`};
 }
+
+export function sqlSessionCommand(command, source, marker) {
+  if (!/^[a-zA-Z0-9_]+$/.test(marker)) throw new Error('Invalid SQL heredoc marker');
+  while (source.split(/\r?\n/).includes(marker)) marker += '_';
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  return command.map(quote).join(' ') + " <<'" + marker + "'\n" + source + (source.endsWith('\n')?'':'\n') + marker + '\n';
+}

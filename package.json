@@ -1,6 +1,6 @@
 {
   "name": "chatgpt-history-watcher",
-  "version": "0.2.13",
+  "version": "0.2.17",
   "private": true,
   "type": "module",
   "scripts": {
@@ -20,7 +20,7 @@
     "test:hook-virtual-focus": "node tests/hook-run-virtual-focus.mjs",
     "test:zip-selection": "node tests/zip-target-selection.mjs",
     "test:chromium-sandbox": "node tests/chromium-sandbox.mjs",
-    "test:browser-ui": "node tests/browser-readiness.mjs && node tests/browser-theme.mjs && node tests/browser-navigation.mjs && node tests/code-execution.mjs && node tests/monaco-build.mjs",
+    "test:browser-ui": "node tests/browser-readiness.mjs && node tests/browser-theme.mjs && node tests/browser-navigation.mjs && node tests/code-execution.mjs && node tests/wcc-connections.mjs && node tests/monaco-build.mjs",
     "test:conversation-order": "node tests/conversation-order.mjs && node tests/continuation-handoff.mjs",
     "monaco:check": "bun scripts/monaco-check.ts"
   },

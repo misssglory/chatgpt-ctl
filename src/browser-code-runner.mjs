@@ -25,6 +25,48 @@ export function installCodeRunnerButtons(theme = {}) {
     return labels.find(x=>canonicalLanguage(x)) || labels.find(x=>/^[a-z0-9_+#.-]{1,32}$/.test(x)) || 'plaintext';
   };
   const language = root => canonicalLanguage(rawLanguage(root));
+  // Wcc owns connection persistence; share the folder snapshot across mounted blocks.
+  const sqlStates=new Map();
+  const sqlKey=()=>location.pathname.match(/\/c\/([0-9a-f-]{36})/i)?.[1]?.toLowerCase();
+  const connectionValue=c=>JSON.stringify([c.user,c.database]);
+  const refreshSqlPeers=()=>{for(const root of activeRoots())if(root.dataset.ctlCodeLanguage==='sql')refreshSqlTarget(root);};
+  const loadSqlConnections=async(key,selection)=>{
+    const state=sqlStates.get(key)||{connections:[],folder:'',at:0};sqlStates.set(key,state);
+    if(state.busy)return;
+    state.busy=true;state.error='';refreshSqlPeers();
+    try{
+      const bridge=w.__chatgptCtlSqlConnections;
+      if(typeof bridge!=='function')throw new Error('Wcc connection interface unavailable');
+      const result=await bridge({pageUrl:location.href,...(selection?{selection}:{})});
+      state.connections=result.connections;state.folder=result.folder;state.at=Date.now();
+    }catch(error){state.error=String(error?.message||error);state.at=Date.now();}
+    finally{state.busy=false;refreshSqlPeers();}
+  };
+  const refreshSqlTarget=root=>{
+    const key=sqlKey();let row=root.querySelector('[data-ctl-sql-target]');
+    if(!key||language(root)!=='sql'){row?.remove();return;}
+    const controls=root.querySelector('[data-code-block-controls="true"]');if(!controls)return;
+    const headerCandidates=[controls.parentElement,controls.parentElement?.parentElement].filter(Boolean);
+    const label=headerCandidates.flatMap(header=>Array.from(header.children)).find(el=>!el.contains(controls)&&!el.closest('[data-ctl-sql-target]')&&/^sql$/i.test(el.textContent.trim()));
+    if(!row||row.dataset.ctlSqlKey!==key){
+      row?.remove();row=document.createElement('span');row.dataset.ctlSqlTarget='true';row.dataset.ctlSqlKey=key;row.dataset.chatgptCtlLocalUi='true';
+      const field=document.createElement('select');field.setAttribute('aria-label','SQL database');
+      field.addEventListener('change',()=>{if(sqlKey()!==key)return;const state=sqlStates.get(key);const choice=state?.connections.find(c=>connectionValue(c)===field.value);if(choice)void loadSqlConnections(key,{user:choice.user,database:choice.database});});
+      const reload=document.createElement('button');reload.type='button';reload.textContent='↻';reload.title='Refresh wcc connections';reload.setAttribute('aria-label','Refresh SQL databases');reload.addEventListener('click',()=>{if(sqlKey()===key)void loadSqlConnections(key);});
+      row.append(field,reload);
+    }
+    if(label&&label!==controls&&label!==root&&label.parentElement?.contains(controls)&&!label.contains(controls)){
+      label.dataset.ctlSqlLabel='true';if(row.previousElementSibling!==label)label.after(row);
+    }else if(row.parentElement!==controls)controls.prepend(row);
+    const state=sqlStates.get(key);const field=row.querySelector('select');
+    const entries=state?.connections||[];const signature=JSON.stringify([entries,state?.error||'',!!state?.busy&&!entries.length]);
+    if(row.dataset.signature!==signature){row.dataset.signature=signature;field.replaceChildren();if(!entries.length||state?.error){const option=new Option(state?.error?'Unavailable':state?.busy?'Loading…':'No saved databases','');field.add(option);}else for(const c of entries)field.add(new Option(`${c.user} / ${c.database}`,connectionValue(c)));}
+    if(entries.length&&!state?.error)field.value=connectionValue(entries[0]);
+    field.disabled=!!state?.busy||!!state?.error||!entries.length;row.querySelector('button').disabled=!!state?.busy;
+    row.title=state?.error|| (state?.busy?'Loading / saving wcc connection…':state?.folder)||'Wcc connections for the hook working directory';
+    if(!state||(!state.busy&&document.visibilityState==='visible'&&document.hasFocus()&&Date.now()-state.at>30000))void loadSqlConnections(key);
+  };
+
   const monacoLanguage = lang => ({bash:'shell',sh:'shell',js:'javascript',ts:'typescript',yml:'yaml',md:'markdown',txt:'plaintext',text:'plaintext','c++':'cpp','c#':'csharp',rs:'rust',dockerfile:'dockerfile'})[lang] || lang;
   const editors = new Map();
   function disposeMonaco(host) {
@@ -76,6 +118,11 @@ export function installCodeRunnerButtons(theme = {}) {
     const style = document.createElement('style');
     style.id = cssId;
     style.textContent = `
+      [data-ctl-sql-label] {flex:0 0 auto!important;}
+      [data-ctl-sql-target] {display:inline-flex;align-items:center;gap:4px;flex:0 1 auto;min-width:0;margin-inline:6px;color:var(--ctl-code-border);font:11px ${uiMono};vertical-align:middle;}
+      [data-ctl-sql-target] select {min-width:0;max-width:min(42vw,360px);background:#000;color:inherit;border:1px solid #665479;border-radius:4px;padding:3px 5px;font:inherit;}
+      [data-ctl-sql-target] button {color:inherit;background:#000;border:0;padding:2px 4px;cursor:pointer;font:inherit;min-width:0!important;min-height:0!important;}
+
       [data-ctl-code-language] {background:${theme.background ?? "#000000"}!important;border:${theme.border_width ?? 1}px solid var(--ctl-code-border)!important;border-radius:8px;box-sizing:border-box;}
       [data-ctl-code-language] pre, [data-ctl-code-language] [data-code-block-content], [data-ctl-code-language] [data-code-block-controls],
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls]),
@@ -784,6 +831,7 @@ export function installCodeRunnerButtons(theme = {}) {
         header.append(name,controls);root.prepend(header);
       }
       if (!controls) continue;
+      refreshSqlTarget(root);
       if (controls.querySelector('[data-chatgpt-ctl-edit]') && (!executable || controls.querySelector('[data-chatgpt-ctl-run]'))) {root.__ctlRefreshMonaco?.();root.__ctlRendererStatus?.();refreshShellButton(root);continue;}
       // A native toolbar replacement or an initially unrecognized language can leave a stale editor.
       for(const host of root.querySelectorAll('.ctl-monaco-host')){if(!host.closest('.chatgpt-ctl-editor')){disposeMonaco(host);host.remove();}}
@@ -970,10 +1018,19 @@ export function installCodeRunnerButtons(theme = {}) {
         if (editorPanel) { window.alert('Save or cancel the open editor before running.'); return; }
         const source = editors.get(monacoView)?.model.getValue() ?? getEditedCode(root, lang);
         if (!source.trim()) return;
+        let sqlConnection,sqlFolder;
+        if(lang==='sql'){
+          const state=sqlStates.get(sqlKey());const choice=state?.connections[0];
+          if(!state||state.busy||state.error||!choice||!state.folder){
+            status.textContent=state?.error?'SQL connections unavailable':state?.busy?'Wait for SQL connection selection':'Select a saved wcc database';
+            status.title=state?.error||'Refresh the selector or configure a connection using wcc in the hook folder';return;
+          }
+          sqlConnection={user:choice.user,database:choice.database};sqlFolder=state.folder;
+        }
         const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2)}`;
         const live = makeStreamPanel(root);
         live.historyTab.textContent = `${new Date().toLocaleString()} · ${session?'queued / running':'running'}`;
-        live.pageUrl=location.href;live.runId=runId;live.blockKey=blockKey(root,lang);live.language=lang;live.code=source;live.session=session;live.queuedMs=Date.now();live.startedMs=session?0:Date.now();activeRuns.set(runId, live);live.queueRecord={pageUrl:live.pageUrl,runId,blockKey:live.blockKey,language:lang,code:source.slice(0,8192),session,queuedMs:live.queuedMs,startedMs:live.startedMs,finishedMs:0,reason:session?"Waiting for shell":""};recentRuns.push(live.queueRecord);if(recentRuns.length>200){const i=recentRuns.findIndex(r=>r.finishedMs);if(i>=0)recentRuns.splice(i,1);}btn.dataset.ctlRunning=runId;renderRestoreProgress();
+        live.pageUrl=location.href;live.runId=runId;live.blockKey=blockKey(root,lang);live.language=lang;live.code=source;live.session=session;live.queuedMs=Date.now();live.startedMs=session||lang==='sql'?0:Date.now();activeRuns.set(runId, live);live.queueRecord={pageUrl:live.pageUrl,runId,blockKey:live.blockKey,language:lang,code:source.slice(0,8192),session,queuedMs:live.queuedMs,startedMs:live.startedMs,finishedMs:0,reason:session?"Waiting for shell":lang==='sql'?"Waiting for wcc SQL connection":""};recentRuns.push(live.queueRecord);if(recentRuns.length>200){const i=recentRuns.findIndex(r=>r.finishedMs);if(i>=0)recentRuns.splice(i,1);}btn.dataset.ctlRunning=runId;renderRestoreProgress();
         btn.replaceChildren();
         const spinner = document.createElement('span');
         spinner.className = 'chatgpt-ctl-run-spinner';
@@ -984,9 +1041,9 @@ export function installCodeRunnerButtons(theme = {}) {
         const startedAt = new Date();
         const started = performance.now();
         const updateRunning = () => {
-          const waiting=session&&!live.startedMs;
+          const waiting=!live.startedMs;
           const elapsed=formatElapsed(Date.now()-(live.startedMs||live.queuedMs));
-          const blocker=[...activeRuns.values()].find(r=>r.pageUrl===location.href&&r.session&&r.startedMs);
+          const blocker=session?[...activeRuns.values()].find(r=>r.pageUrl===location.href&&r.session&&r.startedMs):null;
           const text=waiting?`Waiting · ${elapsed}${blocker?' · active '+formatElapsed(Date.now()-blocker.startedMs):live.reason?' · '+live.reason:''}`:`Started ${formatClock(new Date(live.startedMs||live.queuedMs))} · ${elapsed}`;
           if(status.textContent!==text)status.textContent=text;
           const needsTail=live.reason==='waiting for latest conversation turns'||live.reason==='latest user turn not mounted';
@@ -1004,7 +1061,7 @@ export function installCodeRunnerButtons(theme = {}) {
         try {
           const exec = w.__chatgptCtlRunCodeBlock;
           if (typeof exec !== 'function') throw new Error('Watcher code runner unavailable');
-          const result = await exec({ language: lang, code: source, pageUrl: location.href, runId, blockKey:blockKey(root,lang), session });
+          const result = await exec({ language: lang, code: source, pageUrl: location.href, runId, blockKey:blockKey(root,lang), session, ...(sqlConnection?{sqlConnection,sqlFolder}:{}) });
           if (!result || !result.streams) throw new Error('Invalid runner result');
           exit = Number(result.exit_code);cancelled=Boolean(result.cancelled);
           runViews.set(runId,live);
@@ -1048,7 +1105,7 @@ export function installCodeRunnerButtons(theme = {}) {
       };
       btn.addEventListener('click',event=>void run(event,btn));
       sessionBtn.addEventListener('click',event=>void run(event,sessionBtn,true));
-      const native = controls.querySelector('button:not([data-chatgpt-ctl-run]):not([data-chatgpt-ctl-edit])');
+      const native = controls.querySelector('button:not([data-chatgpt-ctl-run]):not([data-chatgpt-ctl-edit]):not([data-ctl-sql-target] button)');
       if(native) { controls.style.setProperty("--ctl-native-button-size", `${native.offsetHeight || 36}px`); for (const b of [edit, btn, sessionBtn]) b.className = native.className; }
       controls.appendChild(edit);
       controls.appendChild(btn);
@@ -1158,7 +1215,7 @@ export function installCodeRunnerButtons(theme = {}) {
   const schedule = () => {
     if (scheduled) return;
     scheduled = true;
-    setTimeout(() => { scheduled = false; if(lastUrl!==location.href){lastUrl=location.href;lastRestore=0;metadataAt=0;pendingPreviews.clear();draftSignature='';preparedSelection=null;draftExpected=[];draftError='';jumpRevision++;w.__ctlOutputNavigationActive=false;w.__ctlOutputNavigationSearching=false;showRestoreProgress('');} decorate();decorateAttachments();renderRestoreProgress();if(w.__ctlOutputNavigationActive&&!w.__ctlOutputNavigationSearching){const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'))||document.scrollingElement;if(thread&&thread.scrollHeight-thread.clientHeight-thread.scrollTop<250)w.__ctlOutputNavigationActive=false;} if(Date.now()-lastRestore>(activeRuns.size?5000:1000)){lastRestore=Date.now();void restorePending();} },80);
+    setTimeout(() => { scheduled = false; if(lastUrl!==location.href){lastUrl=location.href;sqlStates.delete(sqlKey());lastRestore=0;metadataAt=0;pendingPreviews.clear();draftSignature='';preparedSelection=null;draftExpected=[];draftError='';jumpRevision++;w.__ctlOutputNavigationActive=false;w.__ctlOutputNavigationSearching=false;showRestoreProgress('');} decorate();decorateAttachments();renderRestoreProgress();if(w.__ctlOutputNavigationActive&&!w.__ctlOutputNavigationSearching){const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'))||document.scrollingElement;if(thread&&thread.scrollHeight-thread.clientHeight-thread.scrollTop<250)w.__ctlOutputNavigationActive=false;} if(Date.now()-lastRestore>(activeRuns.size?5000:1000)){lastRestore=Date.now();void restorePending();} },80);
   };
   const observer = new MutationObserver(records=>{if(records.some(r=>!r.target.closest?.('head,[data-chatgpt-ctl-local-ui]')&&[...r.addedNodes,...r.removedNodes].some(n=>!(n instanceof Element&&n.matches('[data-chatgpt-ctl-local-ui]')))))schedule();});
   // Capture before Monaco/native editor keybindings. A live visible glow can
@@ -1182,7 +1239,7 @@ export function installCodeRunnerButtons(theme = {}) {
     }
     if (!root || !activeRoots().includes(root)) return;
     // Do not execute from an output history control or the legacy unsaved editor.
-    if (target.closest('.ctl-run-history, .chatgpt-ctl-editor')) return;
+    if (target.closest('.ctl-run-history, .chatgpt-ctl-editor, [data-ctl-sql-target]')) return;
     const button = root.querySelector((shellState()?.configured||shellState()?.active||shellState()?.starting) ? '[data-ctl-session-run]' : '[data-chatgpt-ctl-run]');
     if (!button) return;
     event.preventDefault();

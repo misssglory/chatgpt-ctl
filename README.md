@@ -1759,3 +1759,28 @@ Regression tests: `npm run test:conversation-order` and `python tests/browser-co
 ### v0.2.13
 - Rescan traverses historical windows until verified genesis, with bounded no-progress detection and partial-history preservation.
 - Persistent-shell readiness accepts an active route-owned transcript independently of composer visibility; tail, streaming and hook checks remain mandatory. Probe failures are reported separately from a missing transcript. No automatic scrolling.
+
+
+## v0.2.14 — Persistent SQL connection override
+
+SQL blocks include a Connection field above the code, shared across SQL blocks in the same conversation. It saves immediately in browser localStorage, survives reloads in the same browser profile, and is isolated by conversation UUID. Reset clears the override and restores the existing `wcc -t sql -o --stream` path. Normal Play and the persistent shell both snapshot the connection at submission; editing the field does not change an already queued run. Enter in the field does not run SQL. Bash and Python are unchanged.
+
+The field accepts libpq connection parameters, e.g. `service=hydra`, `postgresql://localhost/hydra`, `host=/run/postgresql dbname=hydra user=mg`, or a database name. Because the wcc SQL connection override interface is not part of this source tree, explicit overrides use `psql -X -w -v ON_ERROR_STOP=1 --dbname=...` with SQL on stdin, in the existing hook cwd / Nix environment. The existing watcher output capture, selection, history and cancellation paths are retained; wcc-specific formatting is not used for explicit overrides. `psql` must be available in the execution environment. Authentication must be noninteractive. The persistent shell retains its previous output delivery behavior (capture at completion). No target is saved into watcher run metadata, but browser localStorage and process arguments are not secret stores: do not enter passwords; use `.pgpass` (0600) or a local libpq service. The override does not change the watcher's own database or wcc's saved default. Each new chat starts with no override.
+
+Regression: `node tests/code-execution.mjs`, `python tests/browser-sql-connection.py` (mocked storage and execution in offline Chromium), browser UI, shell gate, Monaco and live rerun tests. No new package dependencies or database migrations. Live PostgreSQL/psql and Nix integration not tested.
+
+## v0.2.15 — wcc SQL connection selector
+
+Replaces the v0.2.14 browser-local libpq text field with a compact native select beside the SQL language label and a refresh button. Connections are read using `wcc connection list --json` from the exact code-execution directory (`hook.folder` resolved relative to config, plus `hook.child_folder`), in the hook's configured Nix environment when applicable. The first entry in the MRU list is selected. Changing the option invokes `wcc connection set USER DATABASE`, verifies the resulting list, and synchronizes mounted SQL blocks. No new browser-local connection storage is used; persistence belongs to wcc. Reloading a pane reads the saved list again. A focused pane also refreshes at most every 30 seconds; the manual refresh button is available for external changes. Previous browser-local URI overrides are ignored.
+
+Both Run and persistent-shell SQL use `wcc -t sql -o --stream`, not direct psql. The selected user/database and folder are captured on submission, checked against the current saved list, and reasserted with `wcc connection set` immediately before the SQL process starts. The SQL source is passed via stdin; names are arguments, not interpolated shell code. Persistent-shell SQL runs in a subshell rooted at the hook directory even if an earlier Bash command changed its working directory. A failed selection, missing list, changed hook folder, or empty history will not silently execute against an unknown default. Populate an empty list using the installed wcc connection commands in the hook directory.
+
+Because wcc may share a global default, watcher-managed SQL execution and connection changes are serialized across all chats. This can delay a selection until another SQL command finishes. External wcc processes and manually authored Bash commands are outside this lock. The watcher does not read or return passwords. Requires the wcc release supporting `connection list --json` and `connection set USER DATABASE`. No new package dependencies or database migrations. Tests: `node tests/wcc-connections.mjs`, `python tests/browser-sql-connection.py`, browser UI regressions. Real wcc/PostgreSQL and Nix integration require local verification.
+
+### v0.2.16 — SQL connection diagnostics
+
+Filter watcher output for `[sql-connections]` to inspect request validation, hook paths, subprocess arguments, exit status, bounded stdout/stderr, timing and parse/folder validation errors. Review logs before sharing, as subprocess output may contain private information. Connection behavior is unchanged.
+
+### v0.2.17 — host-side wcc connection discovery
+
+All `wcc connection list --json` calls (initial load, refresh, selection validation, post-selection verification and pre-execution validation) run directly using the watcher process PATH and the resolved hook working directory, even when the hook enables Nix. Connection selection (`set`) and SQL execution retain their configured execution environment. Debug logs distinguish hook_nix from discovery_nix. The host and Nix wcc installations must use compatible connection storage.

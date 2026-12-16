@@ -5,7 +5,8 @@ import { postgresSafeJson, postgresSafeText } from "./postgres-safe-json.mjs";
 import { recoverHookProgress } from "./hook-state-recovery.mjs";
 import { PersistentShell } from "./persistent-shell.mjs";
 import { waitForShellHook } from "./shell-hook-gate.mjs";
-import { codeExecution } from "./code-execution.mjs";
+import { codeExecution, sqlSessionCommand } from "./code-execution.mjs";
+import { parseWccConnections, wccConnectionChoice, wccSqlCommand, createWccConnectionQueue, type WccConnection } from "./wcc-connections.mjs";
 /**
  * chatgpt-history-watcher
  *
@@ -21,7 +22,7 @@ import { TOML } from "bun";
 import packageJson from "../package.json";
 import { chromium, type BrowserContext, type Download, type Page } from "playwright-core";
 import { Logger } from "tslog";
-import { access, constants, lstat, mkdir, mkdtemp, readdir, rename, rm, readFile, writeFile, open, stat } from "node:fs/promises";
+import { access, constants, lstat, mkdir, mkdtemp, readdir, rename, rm, readFile, writeFile, open, stat, realpath } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -4346,10 +4347,67 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     });
   });
 
+  // The SQL selector and both runners use the same validated hook directory.
+  const queueWccSql = createWccConnectionQueue();
+  const invokeWccConnection = async (cwd:string,nix:boolean|undefined,args:string[],signal?:AbortSignal) => {
+    if(signal?.aborted)throw new Error("SQL connection operation cancelled");
+    const command=["wcc","connection",...args];
+    const isolated=process.platform==="linux";
+    const argv=nix?["nix","develop",cwd,"-c",...command]:command;
+    const context=`cwd=${cwd} nix=${!!nix}`;
+    const started=Date.now();
+    log.debug(`[sql-connections] spawn ${context} argv=${JSON.stringify(argv)}`);
+    const proc=Bun.spawn(isolated?["setsid",...argv]:argv,{cwd,stdin:"ignore",stdout:"pipe",stderr:"pipe"});
+    let expired=false;
+    const stop=()=>{try{if(isolated)process.kill(-proc.pid,"SIGKILL");else proc.kill("SIGKILL");}catch{try{proc.kill("SIGKILL");}catch{}}};
+    const timer=setTimeout(()=>{expired=true;stop();},45000);
+    signal?.addEventListener("abort",stop,{once:true});if(signal?.aborted)stop();
+    try{
+      const [out,err,code]=await Promise.all([new Response(proc.stdout).text(),new Response(proc.stderr).text(),proc.exited]);
+      log.debug(`[sql-connections] result ${context} exit=${code} elapsed_ms=${Date.now()-started} timeout=${expired} stdout=${JSON.stringify(out.slice(0,4000))} stderr=${JSON.stringify(err.slice(0,4000))}`);
+      if(expired)throw new Error(`wcc connection ${args[0]} timed out`);
+      if(signal?.aborted)throw new Error("SQL connection operation cancelled");
+      if(code!==0)throw new Error(`wcc connection ${args[0]} failed (exit ${code}); check wcc version and hook environment`);
+      return out;
+    }finally{clearTimeout(timer);signal?.removeEventListener("abort",stop);}
+  };
+  // Discovery always uses the watcher host PATH, not the hook build shell.
+  const listWccConnections = async (cwd:string,signal?:AbortSignal) => {
+    const result=parseWccConnections(await invokeWccConnection(cwd,false,["list","--json"],signal));
+    log.debug(`[sql-connections] parsed folder=${result.folder} expected=${cwd} count=${result.connections.length}`);
+    if(!path.isAbsolute(result.folder)||await realpath(result.folder)!==await realpath(cwd))throw new Error("wcc returned a connection list for a different folder");
+    return result;
+  };
+  await runtime.context.exposeBinding("__chatgptCtlSqlConnections", async (source, request: {pageUrl:string;selection?:WccConnection}) => {
+    const page=source.page, chatId=normalizeUuid(page.url());
+    log.debug(`[sql-connections] request chat=${chatId??"unknown"} operation=${request?.selection===undefined?"list":"set"} main_frame=${source.frame===page.mainFrame()} route_matches=${request?.pageUrl===page.url()}`);
+    try {
+    if(!chatId||page.isClosed()||source.frame!==page.mainFrame()||!page.url().startsWith("https://chatgpt.com/")||request?.pageUrl!==page.url())throw new Error("SQL connections require an active conversation");
+    const hook=await loadChatHook(sql,chatId);if(!hook)throw new Error("No chat hook configured");
+    const project=path.resolve(resolveFromConfig(configPath,hook.folder)), cwd=path.resolve(project,hook.child_folder||".");
+    const relative=path.relative(project,cwd);if(relative.startsWith("..")||path.isAbsolute(relative)||!(await stat(cwd)).isDirectory())throw new Error("Invalid hook directory");
+    const nix=hook.stages.find(stage=>stage.type==="build")?.nix_flake??hook.nix_flake;
+    log.debug(`[sql-connections] hook chat=${chatId} project=${project} cwd=${cwd} hook_nix=${!!nix} discovery_nix=false`);
+    if(request.selection===undefined)return await listWccConnections(cwd);
+    return await queueWccSql(async()=>{
+      if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed");
+      const choice=wccConnectionChoice(await listWccConnections(cwd),request.selection);
+      if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed");
+      await invokeWccConnection(cwd,nix,["set",choice.user,choice.database]);
+      const result=await listWccConnections(cwd);
+      if(result.connections[0]?.user!==choice.user||result.connections[0]?.database!==choice.database)throw new Error("wcc did not confirm the selected connection as most recently used; refresh and try again");
+      return result;
+    });
+    } catch(error) {
+      log.warn(`[sql-connections] request failed chat=${chatId??"unknown"}: ${formatError(error)}`);
+      throw error;
+    }
+  });
+
   // UI execution is explicitly triggered by clicking a Run button. Never
   // execute assistant-supplied code merely because it was rendered or scraped.
   await runtime.context.exposeBinding("__chatgptCtlRunCodeBlock", async (source, request: {
-    language: "bash" | "sql" | "python"; code: string; pageUrl: string; runId: string; blockKey?: string; session?: boolean;
+    language: "bash" | "sql" | "python"; code: string; pageUrl: string; runId: string; blockKey?: string; session?: boolean; sqlConnection?: WccConnection; sqlFolder?: string;
   }) => {
     const page = source.page;
     const chatId = normalizeUuid(page.url());
@@ -4359,6 +4417,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(request.runId)) throw new Error("Invalid code-run identifier");
     if (typeof request.code !== "string" || !request.code.trim() || request.code.length > 200_000)
       throw new Error("Empty or excessively large code block");
+    if(request.language==="sql"&&(!request.sqlConnection||typeof request.sqlFolder!=="string"))throw new Error("Select a saved wcc connection before running SQL");
     if(codeStops.has(request.runId))throw new Error("Duplicate code-run identifier");
     const abort=new AbortController();
     const runState={chatId,page,abort,queuedMs:Date.now(),startedMs:0,reason:request.session?"Shell initializing":"Preparing execution",session:!!request.session};
@@ -4368,8 +4427,9 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if(abort.signal.aborted)throw new Error("Execution cancelled before start");
     if(request.session) shellManualStops.delete(page);
     runState.reason=request.session?"Waiting for preceding shell command":"Preparing execution";
-    const execute = async () => {
+    const executeUnlocked = async () => {
     if(abort.signal.aborted)throw new Error("Queued execution cancelled");
+    if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed before queued execution");
     const hook = await loadChatHook(sql, chatId);
     if (!hook) throw new Error(`No chat hook configured for ${chatId}`);
     const projectDir = path.resolve(resolveFromConfig(configPath, hook.folder));
@@ -4380,12 +4440,19 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const buildStage = hook.stages.find(stage => stage.type === "build");
     const useNixFlake = buildStage?.nix_flake ?? hook.nix_flake;
     const execution = codeExecution(request.language, request.code);
-    const command = ["wcc", "-t", execution.language, "-o", "--stream"];
+    let choice:WccConnection|undefined;
+    if(request.language==="sql"){
+      const listed=await listWccConnections(cwd,abort.signal);
+      if(request.sqlFolder!==listed.folder)throw new Error("Hook SQL folder changed; refresh the connection selector");
+      choice=wccConnectionChoice(listed,request.sqlConnection);
+    }
+    const command = choice?wccSqlCommand(choice):["wcc", "-t", execution.language, "-o", "--stream"];
     const args = useNixFlake ? ["nix", "develop", cwd, "-c", ...command] : command;
     log.info(`[code-runner] START chat=${chatId} lang=${request.language} cwd=${cwd} nix_flake=${useNixFlake} bytes=${Buffer.byteLength(request.code)}`);
     if (typeof request.blockKey !== "string" || request.blockKey.length > 512 || !request.blockKey) throw new Error("Invalid block key");
     if (activeCodeRunIds.has(request.runId) || await loadCodeRun(chatId, request.runId)) throw new Error("Duplicate code-run identifier");
     if(abort.signal.aborted)throw new Error("Execution cancelled before start");
+    if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed before execution");
     activeCodeRunIds.add(request.runId);
     let startedAt = new Date().toISOString();
     runState.startedMs=Date.parse(startedAt);runState.reason="";
@@ -4449,10 +4516,8 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       if(request.session){
         const shell=selectedShell;
         if(!shell?.alive)throw new Error("Persistent shell is not active");
-        let marker=`CTL_SQL_${request.runId}`;
-        while(execution.source.split(/\r?\n/).includes(marker))marker+="_";
-        const result=await shell.run(execution.language==="sql" ? `wcc -t sql -o --stream <<'${marker}'\n${execution.source}\n${marker}\n` : execution.source, abort.signal);
-        cwd=result.cwd;startedAt=result.startedAt;
+        const result=await shell.run(execution.language==="sql" ? "(cd -- " + "'" + cwd.replaceAll("'", "'\\''") + "'" + " && \n" + sqlSessionCommand(command, execution.source, `CTL_SQL_${request.runId.replaceAll("-", "_")}`) + ")\n" : execution.source, abort.signal);
+        if(execution.language!=="sql")cwd=result.cwd;startedAt=result.startedAt;
         const stream=(data:Uint8Array)=>new ReadableStream<Uint8Array>({start(controller){controller.enqueue(data);controller.close();}});
         [out,err]=await Promise.all([drain(stream(result.stdout),"stdout"),drain(stream(result.stderr),"stderr")]);code=result.code;
       }else{
@@ -4485,6 +4550,12 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       abort.signal.removeEventListener("abort", stop);
 
     }
+    };
+    const execute=()=>{
+      if(request.language!=="sql")return executeUnlocked();
+      runState.reason="Waiting for wcc SQL connection";
+      void page.evaluate(({id,reason})=>(window as any).__ctlCodeWaiting?.(id,reason),{id:request.runId,reason:runState.reason}).catch(()=>{});
+      return queueWccSql(executeUnlocked,abort.signal);
     };
     if(!selectedShell)return await execute();
     const shell=selectedShell;

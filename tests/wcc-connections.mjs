@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import {mkdtempSync,writeFileSync,rmSync,readFileSync,mkdirSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {spawnSync} from 'node:child_process';
+import {parseWccConnections,wccConnectionChoice,wccSqlCommand,createWccConnectionQueue} from '../src/wcc-connections.mjs';
+import {sqlSessionCommand} from '../src/code-execution.mjs';
+const first={user:'uniswap',database:'uniswap_vx_hydrator',last_used:'2026-12-16T15:15:23.390194070+00:00'};
+const second={user:'uniswap',database:'uniswap_vx_hydrator_v030',last_used:'2026-12-16T14:54:28.674801762+00:00'};
+const list=parseWccConnections(JSON.stringify({folder:'/home/mg/gh/wcc',connections:[{...first,password:'secret'},second,first]}));
+assert.deepEqual(list,{folder:'/home/mg/gh/wcc',connections:[first,second]});
+assert.deepEqual(wccConnectionChoice(list,second),{user:second.user,database:second.database});
+assert.throws(()=>wccConnectionChoice(list,{user:'unknown',database:'db'}));
+assert.throws(()=>wccConnectionChoice(list,{user:'--help',database:'db'}));
+assert.throws(()=>parseWccConnections('invalid'));
+assert.throws(()=>parseWccConnections(JSON.stringify({folder:'/tmp',connections:[{user:'u',database:'db\n'}]})));
+const dir=mkdtempSync(join(tmpdir(),'ctl-wcc-test-'));
+try {
+ const bin=join(dir,'bin');mkdirSync(bin);const log=join(dir,'log');
+ writeFileSync(join(bin,'wcc'),`#!/bin/bash\nif [[ "$1" == connection && "$2" == set ]]; then\n printf 'set:%s:%s:%s\\n' "$3" "$4" "$PWD" >> "$LOG"\n if [[ "$4" == fail ]]; then echo 'connection failed' >&2; exit 42; fi\n echo 'selection output'\nelse\n printf 'run:%s:%s\\n' "$*" "$PWD" >> "$LOG"\n cat\nfi\n`,{mode:0o700});
+ const env={...process.env,PATH:bin+':'+process.env.PATH,LOG:log};
+ const choice={user:"u ' $HOME",database:"db $(echo BAD) `echo BAD`"};
+ const text="SELECT '$HOME';\nCTL_SQL_TEST\nSELECT 2;\n";
+ const args=wccSqlCommand(choice);const result=spawnSync(args[0],args.slice(1),{cwd:dir,input:text,env,encoding:'utf8'});
+ assert.equal(result.status,0,result.stderr);assert.equal(result.stdout,text);
+ assert.match(readFileSync(log,'utf8'),/run:-t sql -o --stream/);
+ assert.ok(readFileSync(log,'utf8').includes('set:'+choice.user+':'+choice.database+':'+dir));
+ const shell=spawnSync('bash',[],{cwd:dir,env,input:sqlSessionCommand(args,text,'CTL_SQL_TEST'),encoding:'utf8'});assert.equal(shell.status,0,shell.stderr);assert.equal(shell.stdout,text);
+ const fail=wccSqlCommand({user:'u',database:'fail'});const failed=spawnSync(fail[0],fail.slice(1),{cwd:dir,env,input:text,encoding:'utf8'});assert.equal(failed.status,42);assert.equal(failed.stdout,'');assert.match(failed.stderr,/connection failed/);
+ assert.equal(readFileSync(log,'utf8').split('run:').length-1,2);
+}finally{rmSync(dir,{recursive:true,force:true});}
+const queue=createWccConnectionQueue(), order=[];let release;
+const firstRun=queue(async()=>{order.push('first');await new Promise(r=>release=r);order.push('first finished');});
+const abort=new AbortController();const cancelled=queue(async()=>order.push('must not execute'),abort.signal);const next=queue(async()=>order.push('next'));
+await Promise.resolve();abort.abort();await assert.rejects(cancelled,/cancelled/);assert.deepEqual(order,['first']);release();await firstRun;await next;assert.deepEqual(order,['first','first finished','next']);
+await assert.rejects(queue(async()=>{throw new Error('test failure');}),/test failure/);await queue(async()=>order.push('recovered'));assert.equal(order.at(-1),'recovered');
+console.log('wcc connection JSON, validation, exact argument/stdin handling, failed set, and serialized/cancelled execution passed');
