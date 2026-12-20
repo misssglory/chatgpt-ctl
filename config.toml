@@ -1,4 +1,4 @@
-# chatgpt-history-watcher v0.2.17
+# chatgpt-history-watcher v0.2.18
 #
 # Login flow (same idea as fomo-trending-watcher):
 #   1. bun run login   → launches NORMAL Chromium with --user-data-dir=profile
@@ -159,3 +159,38 @@ failure_report_max_chars = 6500
 always_attach_files = true
 prepare_on_selection = true
 open_previews = false
+
+# Local notification playback; paplay must be on the watcher host PATH.
+[sounds]
+enabled = true
+player = "paplay"
+
+[sounds.answer_complete]
+enabled = true
+volume = 0.6
+
+[sounds.answer_hook_transition]
+enabled = true
+volume = 0.7
+
+[sounds.hook_complete]
+enabled = true
+volume = 0.8
+
+[sounds.hook_failed]
+enabled = true
+volume = 0.8
+
+[sounds.code_complete]
+enabled = true
+volume = 0.4
+
+[sounds.code_failed]
+enabled = true
+volume = 0.6
+
+# Optional file = "/path/to/custom.wav" in each event table.
+# Default sounds are bundled in sounds/ next to src/.
+[favicon]
+animate = true
+interval_ms = 200

@@ -9,4 +9,5 @@ ctl/target/
 .DS_Store
 *.bkp
 .chatgpt-ctl-downloads
+.chatgpt-ctl-code-outputs
 

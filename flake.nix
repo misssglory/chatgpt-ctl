@@ -14,7 +14,7 @@
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
           pname = "chatgpt-ctl";
-          version = "0.2.17";
+          version = "0.2.18";
           src = ./ctl;
 
           cargoLock = {
@@ -150,6 +150,7 @@
         devShells.watcher = pkgs.mkShell {
           packages = with pkgs; [
             bun
+            pulseaudio # paplay notification sounds
             typescript
             postgresql
             rustc

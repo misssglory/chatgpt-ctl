@@ -1,3 +1,4 @@
+import { createSoundPlayer, createAnswerSounds, normalizeSounds, type SoundConfig, type SoundEvent } from "./notification-sounds.mjs";
 import { historyViewport, scanHistoryWindows, historyWindowIds } from "./history-rescan.mjs";
 import { mergeConversationOrder, observedConversationIds } from "./conversation-order.mjs";
 import { continuationHandoff, lastExchange } from "./continuation-handoff.mjs";
@@ -88,6 +89,8 @@ interface Config {
     name?: string;
   };
   debug?: { network?: boolean };
+  sounds?: SoundConfig;
+  favicon?: { animate?: boolean; interval_ms?: number };
   appearance?: Parameters<typeof normalizedChatTheme>[0] & { navigation?: Parameters<typeof normalizedNavigation>[0] };
   downloads?: { directory?: string };
   outputs?: { always_attach_files?: boolean; prepare_on_selection?: boolean; open_previews?: boolean };
@@ -243,6 +246,9 @@ async function loadConfig(configPath: string): Promise<Config> {
   }
   normalizedNavigation(cfg.appearance?.navigation, cfg.snapshots?.hotkey);
   for (const key of ["always_attach_files", "prepare_on_selection", "open_previews"] as const) if (cfg.outputs?.[key] !== undefined && typeof cfg.outputs[key] !== "boolean") throw new Error(`outputs.${key} must be boolean`);
+  normalizeSounds(cfg.sounds, configPath);
+  if (cfg.favicon?.animate !== undefined && typeof cfg.favicon.animate !== "boolean") throw new Error("favicon.animate must be boolean");
+  if (cfg.favicon?.interval_ms !== undefined && (!Number.isInteger(cfg.favicon.interval_ms) || cfg.favicon.interval_ms < 150 || cfg.favicon.interval_ms > 2000)) throw new Error("favicon.interval_ms must be 150..2000");
   normalizedChatTheme(cfg.appearance); // Fail fast on invalid colors/font before launching Chromium.
   return cfg;
 }
@@ -369,6 +375,8 @@ function hookTraceStats(events: HookTraceEvent[]): { lines: number; words: numbe
     words: text.trim() ? text.trim().split(/\s+/u).length : 0 };
 }
 
+let playNotification: (event: SoundEvent) => void = () => {};
+
 function startHookProgress(chatId: string, assistantId?: string): void {
   const now = new Date().toISOString();
   hookProgressByChat.set(chatId, { status: "running", started_at: now,
@@ -383,7 +391,7 @@ function setHookStage(chatId: string, stage: string, zip?: string): void {
   if (zip) progress.zip = zip;
   recordHookTrace(chatId, "hook stage started", `${stage}${zip ? ` ZIP ${zip}` : ""}`);
 }
-function finishHookProgress(chatId: string, status: "completed" | "failed" | "aborted", error?: unknown): void {
+function finishHookProgress(chatId: string, status: "completed" | "failed" | "aborted", error?: unknown, notify = true): void {
   const progress = hookProgressByChat.get(chatId);
   if (!progress || progress.status !== "running") return;
   progress.status = status;
@@ -391,6 +399,7 @@ function finishHookProgress(chatId: string, status: "completed" | "failed" | "ab
   if (error !== undefined) progress.error = String(error).slice(0, 500);
   recordHookTrace(chatId, `hook ${status}`, error === undefined ? progress.stage : String(error),
     Date.parse(progress.completed_at) - Date.parse(progress.started_at));
+  if (notify && status !== "aborted") playNotification(status === "completed" ? "hook_complete" : "hook_failed");
 }
 
 type RunningHook = {
@@ -4542,6 +4551,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         await tx`INSERT INTO chat_code_runs(run_id,chat_id,block_key,finished_at,metadata,stdout,stderr)
           VALUES(${request.runId},${chatId}::uuid,${request.blockKey},${finishedAt}::timestamptz,${tx.json(postgresSafeJson(metadata))},${outData!},${errData!})`;
       });
+      if (!abort.signal.aborted) playNotification(code === 0 ? "code_complete" : "code_failed");
       log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${code} stdout_bytes=${out.bytes} stderr_bytes=${err.bytes}`);
       return { exit_code: code, cancelled:abort.signal.aborted, cwd, nix_flake: selectedShell?.nix ?? useNixFlake, streams: {stdout: {bytes:out.bytes,truncated:out.truncated},stderr:{bytes:err.bytes,truncated:err.truncated}} };
     } finally {
@@ -4616,6 +4626,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   });
   await runtime.context.addInitScript(installChatNavigation, navigation);
   const uiTheme = normalizedChatTheme(cfg.appearance);
+  const headerTheme = {...uiTheme.hook, animate:cfg.favicon?.animate ?? true, interval_ms:cfg.favicon?.interval_ms ?? 200};
   const codeTheme = {...uiTheme.code, font_family:uiTheme.font_family, always_attach_files:cfg.outputs?.always_attach_files ?? true, prepare_on_selection:cfg.outputs?.prepare_on_selection ?? true, open_previews:cfg.outputs?.open_previews ?? false};
   let monacoScript: string | undefined;
   if (uiTheme.code.monaco || uiTheme.code.monaco_other) {
@@ -4628,7 +4639,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     }
   }
   await runtime.context.addInitScript(installCodeRunnerButtons, codeTheme);
-  await runtime.context.addInitScript(installBrowserHookHeader, uiTheme.hook);
+  await runtime.context.addInitScript(installBrowserHookHeader, headerTheme);
   const appearanceCss = chatThemeCss(cfg.appearance);
   if (appearanceCss) await runtime.context.addInitScript(installChatTheme, appearanceCss);
 
@@ -4675,7 +4686,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     void page.evaluate(installListeners, shortcutOptions).catch(() => undefined);
     if (monacoScript) void page.evaluate(monacoScript).catch(error=>log.debug(`[monaco] ${String(error)}`));
     void page.evaluate(installCodeRunnerButtons, codeTheme).catch(() => undefined);
-    void page.evaluate(installBrowserHookHeader, uiTheme.hook).catch(() => undefined);
+    void page.evaluate(installBrowserHookHeader, headerTheme).catch(() => undefined);
     if (appearanceCss) void page.evaluate(installChatTheme, appearanceCss).catch(() => undefined);
     const markWhenActuallyFocused = async () => {
       const focused = await page.evaluate(() =>
@@ -4705,7 +4716,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       if (new URL(page.url()).origin !== new URL(cfg.chatgpt.url).origin) return;
       hookHeaderBusy = true;
       try {
-        await page.evaluate(installBrowserHookHeader, uiTheme.hook);
+        await page.evaluate(installBrowserHookHeader, headerTheme);
         if (chatId) {
           const native = await page.locator('[data-app-shell-header-toolbar] .px-conversation-title-inline:visible').last().textContent({timeout:500}).catch(()=>null);
           if (native?.trim() && normalizeUuid(page.url()) === chatId) await sql`UPDATE chats SET title=${native.trim()},title_override=NULL WHERE id=${chatId}::uuid AND (title IS DISTINCT FROM ${native.trim()} OR title_override IS NOT NULL)`;
@@ -4717,7 +4728,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         if (page.isClosed() || normalizeUuid(page.url()) !== chatId) return;
         // The shell can be replaced during navigation; re-establish the bridge
         // before delivering status rather than silently dropping the update.
-        await page.evaluate(installBrowserHookHeader, uiTheme.hook);
+        await page.evaluate(installBrowserHookHeader, headerTheme);
         await page.evaluate(({ chatId, data }) => {
           const update = (window as any).__chatgptCtlHookHeaderUpdate;
           if (typeof update === "function") update(chatId, data);
@@ -5856,6 +5867,8 @@ async function watch(cfg: Config, configPath: string) {
   const sql = openDb(cfg);
   await ensureHookSchema(sql);
   await restoreHookStates(sql);
+  playNotification = createSoundPlayer(cfg.sounds, configPath, message => log.warn(message));
+  const answerSounds = createAnswerSounds(event => playNotification(event));
   await ensureChatLinkSchema(sql);
   await ensureRetrySchema(sql);
   await ensureBrowserSchema(sql);
@@ -6415,6 +6428,7 @@ async function watch(cfg: Config, configPath: string) {
             // virtualized history can reveal an older user turn instead.
             const quarantinedUserIds = rescanHookQuarantine.get(chat.id);
             if (quarantinedUserIds) {
+              answerSounds.discard(chat.id);
               const newestUser = chat.messages.filter(m=>m.role === "user").at(-1);
               const genuinelyNewUser = !activeRescanChats.has(chat.id) && chat.tailMounted === true &&
                 quarantinedUserIds.size > 0 && Boolean(newestUser && !quarantinedUserIds.has(newestUser.id));
@@ -6439,6 +6453,10 @@ async function watch(cfg: Config, configPath: string) {
               return;
             }
             const newAssistantMessages = await persistChat(sql, chat, settleMs, prevIncomplete, runtime.name);
+            const soundAssistant = latestAssistantFromMessages(chat.messages);
+            if (chat.tailMounted && !chat.isStreaming && soundAssistant?.completed && newAssistantMessages.has(soundAssistant.id)) {
+              answerSounds.observe(chat.id, soundAssistant.id, Boolean(hook?.enabled));
+            }
             // Preserve eligibility for a completed assistant answer when ChatGPT
             // mounts its ZIP control in a later poll. UUID-style turn keys have
             // no numeric turnOrder, so freshness cannot be reconstructed from
@@ -6585,6 +6603,7 @@ async function watch(cfg: Config, configPath: string) {
                   const execution = createHookExecution(chat.id);
                   runningHooks.set(chat.id, execution);
                   activeHookChats.add(chat.id);
+                  answerSounds.transition(chat.id, newest.messageId ?? undefined);
                   startHookProgress(chat.id, newest.messageId ?? undefined);
                   let downloaded = false;
                   try {
@@ -6614,7 +6633,7 @@ async function watch(cfg: Config, configPath: string) {
                     await runHookForZip(page, chat.id, hook, archive, configPath, execution.controller.signal);
                     finishHookProgress(chat.id, "completed");
                   } catch (hookError) {
-                    finishHookProgress(chat.id, execution.controller.signal.aborted ? "aborted" : "failed", hookError);
+                    finishHookProgress(chat.id, execution.controller.signal.aborted ? "aborted" : "failed", hookError, downloaded);
                     if (execution.controller.signal.aborted) {
                       // Cancellation is not a transient download failure. Reset
                       // retry eligibility so explicit hook run can start fresh.
@@ -6636,6 +6655,7 @@ async function watch(cfg: Config, configPath: string) {
                           pendingZipDownloads.delete(`${chat.id}:${identity}`);
                         }
                         if (newest.messageId) pendingHookMessages.get(chat.id)?.delete(newest.messageId);
+                        playNotification("hook_failed");
                         log.error(`[hook] auto ZIP exhausted after ${next.attempts} attempts chat=${chat.id} file='${newest.label}': ${formatError(hookError)}`);
                       } else {
                         pendingZipDownloads.set(hookKey, next);
@@ -6660,7 +6680,10 @@ async function watch(cfg: Config, configPath: string) {
             if (!chat.isStreaming && !activeHookChats.has(chat.id) &&
                 !Array.from(pendingZipDownloads.keys()).some(key => key.startsWith(`${chat.id}:`))) {
               const latestAssistant = latestAssistantFromMessages(chat.messages);
-              if (latestAssistant?.completed) hookCheckedAssistantByChat.set(chat.id, latestAssistant.id);
+              if (latestAssistant?.completed) {
+                hookCheckedAssistantByChat.set(chat.id, latestAssistant.id);
+                if (chat.tailMounted) answerSounds.settled(chat.id, latestAssistant.id);
+              }
             }
           } catch (pageError) {
             if (page.isClosed() || closedContexts.has(runtime.context) || isClosedTargetError(pageError)) return;

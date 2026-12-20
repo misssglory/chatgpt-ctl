@@ -1784,3 +1784,12 @@ Filter watcher output for `[sql-connections]` to inspect request validation, hoo
 ### v0.2.17 — host-side wcc connection discovery
 
 All `wcc connection list --json` calls (initial load, refresh, selection validation, post-selection verification and pre-execution validation) run directly using the watcher process PATH and the resolved hook working directory, even when the hook enables Nix. Connection selection (`set`) and SQL execution retain their configured execution environment. Debug logs distinguish hook_nix from discovery_nix. The host and Nix wcc installations must use compatible connection storage.
+
+
+### v0.2.18 — completion sounds and animated favicon
+
+Six original synthesized PCM WAV sounds are bundled in `sounds/`. The watcher plays them on the host using `paplay` (included in the watcher Nix development shell), never inside a hook's Nix environment. The `[sounds]` table controls global enable and player; event subtables independently control `enabled`, `volume` (0..1), and optional `file` (relative to config or absolute). The executable must support paplay arguments. Missing player/audio server is logged without blocking execution. Existing configs without these tables use bundled defaults. Set `[sounds] enabled = false` to mute all notifications. Regenerate the sounds with `python3 scripts/generate-notification-sounds.py`.
+
+Answer completion is announced after live persistence. Hook-enabled answers wait for the eight-second late ZIP window and a successful hook check. Automatic hook transitions play a distinct sound once per assistant message; a ZIP arriving after the grace window can produce both the earlier plain answer sound and the later transition. Hook success and terminal failure have separate sounds; transient download retries and cancellation are silent. Code block success/nonzero exit chimes occur after output persistence, not on history restoration; cancellations and pre-execution failures are silent. Startup baselines and historical rescans do not emit completion sounds. Concurrent sounds may overlap. Actual playback needs an accessible PulseAudio/PipeWire audio server.
+
+`[favicon] animate = true`, `interval_ms = 200` (150..2000) animate blue answer, amber hook, yellow code and purple loading rings. Terminal icons are static; reduced-motion preference disables animation. Chromium may throttle background tab timers. No database migration. Tests: `node tests/notification-sounds.mjs`, `python tests/browser-favicon-animation.py`.
