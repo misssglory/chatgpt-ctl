@@ -525,7 +525,7 @@ function openDb(cfg: Config): Sql {
   return postgres(url, { max: 4, idle_timeout: 20 });
 }
 
-type HookStage = { type: "build" | "git-add" | "git-commit" | "custom"; command?: string; nix_flake?: boolean };
+type HookStage = { type: "build" | "git-add" | "git-commit" | "custom" | "after-merge"; command?: string; nix_flake?: boolean };
 
 type ChatHook = {
   folder: string;
@@ -1064,7 +1064,7 @@ async function ensureHookSchema(sql: Sql): Promise<void> {
   await sql.unsafe("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS stages jsonb");
 }
 
-function parseHookStages(raw: unknown, buildCommand: string | null): HookStage[] {
+function parseHookStages(raw: unknown, buildCommand: string | null, pr = false): HookStage[] {
   const decoded = typeof raw === "string" ? JSON.parse(raw) : raw;
   // NULL means a pre-pipeline hook: migrate its behavior to build + git-add.
   if (decoded == null) return [
@@ -1074,14 +1074,14 @@ function parseHookStages(raw: unknown, buildCommand: string | null): HookStage[]
   if (!Array.isArray(decoded)) throw new Error("hook stages must be a JSON array");
   return decoded.map((step, index) => {
     if (!step || typeof step !== "object" ||
-      !["build", "git-add", "git-commit", "custom"].includes(step.type) ||
-      (step.type === "custom" && (typeof step.command !== "string" || !step.command.trim())) ||
+      (!["build", "git-add", "git-commit", "custom"].includes(step.type) && !(pr && step.type === "after-merge")) ||
+      ((step.type === "custom" || step.type === "after-merge") && (typeof step.command !== "string" || !step.command.trim())) ||
       (step.nix_flake !== undefined && (typeof step.nix_flake !== "boolean" || !["build", "custom"].includes(step.type)))) {
       throw new Error(`invalid hook stage at index ${index}`);
     }
     return {
       type: step.type,
-      ...(step.type === "custom" ? { command: step.command } : {}),
+      ...((step.type === "custom" || step.type === "after-merge") ? { command: step.command } : {}),
       ...(step.nix_flake !== undefined ? { nix_flake: step.nix_flake } : {}),
     } as HookStage;
   });
@@ -1103,7 +1103,7 @@ async function loadChatHook(sql: Sql, chatId: string): Promise<ChatHook | null> 
     nix_flake: Boolean(row.nix_flake),
     clipboard_command: Array.isArray(command) && command.length ? command : ["wl-paste", "-n"],
     build_command: row.build_command == null ? null : String(row.build_command),
-    prStages: row.pr_stages == null ? undefined : parseHookStages(row.pr_stages, null),
+    prStages: row.pr_stages == null ? undefined : parseHookStages(row.pr_stages, null, true),
     stages: parseHookStages(row.stages, row.build_command),
     enabled: Boolean(row.enabled),
   };
@@ -3659,11 +3659,14 @@ async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr:
   // Older ctl versions saved every PR token as a custom shell command.
   // Resolve build markers before inserting a default stage. Preserve the
   // original merge opt-in for command-only pipelines.
-  const legacy = hook.prStages.some(s=>s.command?.trim()==="gh-merge-latest -y");
-  const verified = legacy || hook.prStages.some(s=>s.type==="build");
+  const afterMerge = hook.prStages.filter(s=>s.type==="after-merge");
+  const checks = hook.prStages.filter(s=>s.type!=="after-merge");
+  const legacy = checks.some(s=>s.command?.trim()==="gh-merge-latest -y");
+  const verified = legacy || checks.some(s=>s.type==="build");
   const zipBuild = hook.stages.find(s=>s.type==="build");
   const stages: HookStage[] = [];
-  for (const stage of hook.prStages) {
+  if (afterMerge.length && !verified) throw new Error("Post-merge commands require a verified build");
+  for (const stage of checks) {
     const token = stage.command?.trim();
     if (token === "gh-merge-latest -y") continue;
     if (stage.type === "build" || token === "build" || token === "build@nix" || token === "build@no-nix") {
@@ -3698,7 +3701,13 @@ async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr:
     },({headRefOid,isDraft})=>{
       const progress=hookProgressByChat.get(id);
       if (progress?.pr===pr) progress.revision={headRefOid,isDraft};
-    });
+    },afterMerge.length ? async dir=>{
+      assertHookActive(signal);
+      const current = await loadChatHook(sql,id);
+      if (!current?.enabled || JSON.stringify(current)!==JSON.stringify(hook))
+        throw new Error("Hook configuration changed before post-merge commands");
+      await runHookPipeline(page,id,{...hook,prStages:afterMerge},null,configPath,signal,dir);
+    } : undefined);
     await sql`UPDATE chat_pull_requests SET state='MERGED',checked_at=now() WHERE chat_id=${id} AND url=${pr}`;
     finishHookProgress(id,"completed");
   } else {
@@ -3859,8 +3868,10 @@ async function runHookPipeline(
   const stages = archive === null ? hook.prStages! : hook.stages;
   for (let index = 0; index < stages.length; index++) {
     assertHookActive(hookSignal);
-    const stage = stages[index]!;
-    const label = `${index + 1}/${stages.length} ${archive === null ? "PR " : ""}${stage.type}`;
+    const configured = stages[index]!;
+    const postMerge = configured.type === "after-merge";
+    const stage: HookStage = postMerge ? {type:"custom",command:configured.command,nix_flake:false} : configured;
+    const label = `${index + 1}/${stages.length} ${archive === null ? "PR " : ""}${configured.type}`;
     const started = performance.now();
     setHookStage(chatId, label);
     log.info(`[hook] stage START chat=${chatId} stage=${label} cwd=${stage.type === "custom" || stage.type === "build" ? buildDir : projectDir}`);
@@ -3889,7 +3900,7 @@ async function runHookPipeline(
         shellCommand.trim() === defaultBuildCommand || shellCommand.trim() === "wcc build -o";
       if (result.code !== 0) {
         // Other stages still stop the pipeline and retain their popup trace.
-        if (stage.type === "build" || (checkout && isBuild)) {
+        if (stage.type === "build" || (checkout && !postMerge && isBuild)) {
           // `wcc build -o` prints the same clean output that wcc copies to the
           // clipboard. stdout is the primary source; stderr is only a fallback.
           // Never invoke wl-paste: its output is stale and can block on Wayland.

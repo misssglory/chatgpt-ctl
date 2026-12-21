@@ -14,7 +14,7 @@ export function pullLinks(message) {
 
 const busy = new Set();
 
-export async function buildAndMerge(pr, folder, run, stage, build, observe = () => {}) {
+export async function buildAndMerge(pr, folder, run, stage, build, observe = () => {}, afterMerge) {
   const git = (...args) => run(['git', ...args], folder);
   const root = (await git('rev-parse','--show-toplevel')).trim();
   if (busy.has(root)) throw new Error('Another PR build is using '+root);
@@ -39,6 +39,7 @@ export async function buildAndMerge(pr, folder, run, stage, build, observe = () 
     observe(info);
     stage('PR checkout');
     const branch = (await git('branch','--show-current')).trim();
+    if (afterMerge && branch !== 'main') throw new Error('Post-merge commands require main checked out before building');
     const original = (await git('rev-parse','HEAD')).trim();
     if ((await git('status','--porcelain','--untracked-files=no')).trim())
       throw new Error('Commit or stash tracked changes in '+root+' before building a PR');
@@ -80,11 +81,18 @@ export async function buildAndMerge(pr, folder, run, stage, build, observe = () 
     if ((await view()).state !== 'MERGED') throw new Error('GitHub has not confirmed the merge');
     stage('Sync main');
     try {
-      if (branch === 'main' && (await git('branch','--show-current')).trim() === 'main')
+      const onMain = branch === 'main' && (await git('branch','--show-current')).trim() === 'main';
+      if (afterMerge && !onMain) throw new Error('Checkout changed before sync');
+      if (onMain)
         await git('pull','--ff-only','--no-rebase','origin','main');
       else await git('fetch','origin','main');
     } catch (error) {
       throw new Error('PR #'+number+' merged, but local main sync failed: '+error);
+    }
+    if (afterMerge) {
+      stage('PR after-merge');
+      try { await afterMerge(folder); }
+      catch (error) { throw new Error('PR #'+number+' merged, but post-merge command failed: '+error); }
     }
   } finally { busy.delete(root); }
 }

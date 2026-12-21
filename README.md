@@ -812,10 +812,18 @@ chatgpt-ctl hook show "My project chat"
 chatgpt-ctl hook pr "My project chat"
 # Optional additional check after the configured build, before merging
 chatgpt-ctl hook pr "My project chat" --stage build --stage 'cargo test'
+# Run a command automatically after every confirmed merge and main sync
+chatgpt-ctl hook pr "My project chat" --stage build --after-merge 'hydra-zellij reset'
 # Explicitly run an existing link from this chat
 chatgpt-ctl hook run "My project chat" --pr https://github.com/OWNER/REPO/pull/42
 chatgpt-ctl hook pr "My project chat" --disable
 ```
+
+Use repeated `--after-merge` flags for ordered commands in the configured build
+directory. This requires the project to start on `main`. Commands run via
+`sh -lc` after GitHub confirms the merge and the local fast-forward succeeds.
+A failure stops remaining commands and appears in the popup. The PR stays
+merged. Existing `--stage` commands remain pre-merge checks.
 
 **Enabling the default PR hook allows unattended builds and squash merges.**
 Only enable it for trusted projects. A newly completed assistant answer with

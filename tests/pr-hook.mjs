@@ -28,8 +28,8 @@ try {
   git(project,'update-ref','refs/pull/5/head',sha);
   git(project,'checkout','-q','main');
   await writeFile(path.join(project,'.local-settings'),'preserve');
-  for(const scenario of ['fail','changed','fork','dirty','cancel','other','success']){
-    let built=false,merged=false,draft=true,cancelled=false,synced=false;
+  for(const scenario of ['fail','changed','fork','dirty','cancel','other','syncFailure','success']){
+    let post=false,built=false,merged=false,draft=true,cancelled=false,synced=false;
     const branch=scenario==='other'?'work':'main';
     if(branch==='work')git(project,'checkout','-qb','work');
     if(scenario==='dirty')await writeFile(path.join(project,'source'),'local changes');
@@ -44,6 +44,7 @@ try {
         }else if(['pull','fetch'].includes(local[0])){
           assert.ok(merged);
           assert.deepEqual(local,branch==='main'?['pull','--ff-only','--no-rebase','origin','main']:['fetch','origin','main']);
+          if(scenario==='syncFailure')throw new Error('pull failed');
           synced=true;
           return '';
         }
@@ -74,13 +75,18 @@ try {
       if(scenario==='fail')throw new Error('compiler error');
       if(scenario==='cancel'){cancelled=true;throw new Error('cancelled');}
       built=true;
+    },undefined,scenario==='other'?undefined:async dir=>{
+      assert.equal(dir,project);
+      assert.ok(merged && synced);
+      post=true;
     });
     const success=['success','other'].includes(scenario);
     if(success)await attempt;
-    else await assert.rejects(attempt, {fail:/compiler error/,changed:/changed during build/,fork:/configured repository/,dirty:/stash/,cancel:/cancelled/}[scenario]);
-    assert.equal(merged,success);
+    else await assert.rejects(attempt, {syncFailure:/main sync failed/,fail:/compiler error/,changed:/changed during build/,fork:/configured repository/,dirty:/stash/,cancel:/cancelled/}[scenario]);
+    assert.equal(post,scenario==='success');
+    assert.equal(merged,success || scenario==='syncFailure');
     assert.equal(synced,success);
-    assert.equal(draft,!success);
+    assert.equal(draft,!merged);
     assert.equal(git(project,'branch','--show-current'),branch);
     assert.equal(git(project,'rev-parse','HEAD'),base);
     if(scenario==='dirty'){

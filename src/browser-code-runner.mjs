@@ -10,7 +10,7 @@ export function installCodeRunnerButtons(theme = {}) {
 
   const shellState=()=>w.__ctlShellState?.url===location.href?w.__ctlShellState:null;
   const refreshShellButton=root=>{const b=root.querySelector('[data-ctl-session-run]');if(!b)return;const state=shellState();b.hidden=!(state?.configured||state?.active||state?.starting)&&!b.dataset.ctlRunning;if(!b.dataset.ctlRunning){const glyph=state?.nix?'❄':'$_';if(b.textContent!==glyph)b.textContent=glyph;b.title=`Run in persistent ${state?.nix?'Nix':'Bash'} session (wait for hook and FIFO; Ctrl+Enter)`;}};
-  const originalCodeOf = root => root.querySelector('pre code, [data-code-block-content] code, .chatgpt-code-scrollport code, :scope > code, code[class*="language-"]');
+  const originalCodeOf = root => root.querySelector('pre code, [data-code-block-source] code, [data-code-block-content] code, .chatgpt-code-scrollport code, :scope > code, code[class*="language-"]');
   const canonicalLanguage = raw => /^(bash|sh|shell|zsh)$/i.test(raw) ? 'bash' : /^sql$/i.test(raw) ? 'sql' : /^(python|py|python3)$/i.test(raw) ? 'python' : null;
   const languageLabel = root => {
     const toolbar = root.querySelector('[data-code-block-controls="true"]');
@@ -124,7 +124,7 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-sql-target] button {color:inherit;background:#000;border:0;padding:2px 4px;cursor:pointer;font:inherit;min-width:0!important;min-height:0!important;}
 
       [data-ctl-code-language] {background:${theme.background ?? "#000000"}!important;border:${theme.border_width ?? 1}px solid var(--ctl-code-border)!important;border-radius:8px;box-sizing:border-box;}
-      [data-ctl-code-language] pre, [data-ctl-code-language] [data-code-block-content], [data-ctl-code-language] [data-code-block-controls],
+      [data-ctl-code-language] pre, [data-ctl-code-language] [data-code-block-source], [data-ctl-code-language] [data-code-block-content], [data-ctl-code-language] [data-code-block-controls],
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls]),
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::before,
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::after {background:${theme.background ?? "#000000"}!important;}

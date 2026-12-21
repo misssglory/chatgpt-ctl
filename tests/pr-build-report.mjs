@@ -47,7 +47,7 @@ try {
     recordHookTrace:(_,label,detail)=>events.push([label,detail]),
     setHookStage(){}, assertHookActive:signal=>signal?.throwIfAborted(),
     MAX_HOOK_TRACE_CHARS:30000,
-    buildAndMerge:async (_,dir,run,stage,build)=>{await build(dir);assert.ok(success);merged=true;},
+    buildAndMerge:async (_,dir,run,stage,build,observe,after)=>{await build(dir);assert.ok(success);merged=true;await after?.(dir);},
     loadChatHook:async()=>hook, finishHookProgress(){},
     commandOutput:async argv=>{
       commands.push(argv);
@@ -75,6 +75,14 @@ try {
   assert.ok(merged);
   assert.deepEqual(commands.map(a=>a.at(-1)),['wcc build -o','hydra-zellij reset']);
   assert.deepEqual(commands.map(a=>a[0]),['nix','sh']);
+  assert.equal(await page.locator('#messages > div').count(),0);
+  merged=false;
+  commands.length=0;
+  hook.prStages=[{type:'build'},{type:'after-merge',command:'hydra-zellij reset'},
+    {type:'after-merge',command:'fail'}];
+  await assert.rejects(invoke(),/after-merge failed/);
+  assert.ok(merged);
+  assert.deepEqual(commands.map(a=>a.at(-1)),['wcc build -o','hydra-zellij reset','fail']);
   assert.equal(await page.locator('#messages > div').count(),0);
   success=false;
   failBuild=true;
