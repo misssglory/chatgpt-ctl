@@ -788,6 +788,14 @@ ZIP/build hook. The setting is stored in `chat_retry_settings` and takes effect 
 poll; no watcher restart is required. Automatic clicking only applies while the watcher is on that
 conversation and a visible, enabled exact-name `Retry` button is present.
 
+### Local conversations
+
+Use `ctl open https://chatgpt.com/local/UUID` to open a local conversation in
+the watcher profile that owns it. The watcher retains the local route during
+session restore, history scans and subsequent opens by ID. To index older
+turns in the focused conversation, run `ctl rescan`. Rescanning also indexes
+PR links without starting historical builds.
+
 ### Optional pull request pipeline
 
 The watcher indexes GitHub PR links in assistant replies. The question rail
@@ -816,14 +824,22 @@ Multiple links require an explicit choice. Use the header run button for the
 latest open PR or pass its canonical URL to `hook run --pr`. Plain `hook run`
 still targets ZIP files.
 
-For an open, non-draft PR from the configured repository the watcher fetches
-the PR head into a temporary checkout. It runs the general hook's build command
-in its configured child folder with its hook-wide Nix setting. The checkout
-does not include local changes or untracked files. Build commands have the
-watcher's host permissions. On failure it sends stdout and stderr to the chat,
-attaching long logs, and stops. All stages must succeed before the watcher runs
-`gh pr merge NUMBER --repo OWNER/REPO --match-head-commit SHA --squash --delete-branch`.
-The original checkout stays untouched. GitHub must confirm the merge.
+For an open PR targeting `main` from the configured repository, including
+drafts, the watcher fetches the exact PR head and checks it out detached **in
+the general hook's local folder**. It runs the configured build in the child
+folder with the hook's Nix setting. Local settings and caches are available.
+Build commands have the watcher's host permissions. Keep tracked files clean
+and avoid editing or switching branches during the build.
+
+On failure the hook sends stdout and stderr to the chat, attaching long logs.
+It restores the original branch or detached commit on success, failure and
+cancellation. If Git cannot restore without overwriting files, the hook stops
+and reports the checkout error. It never forces a reset.
+
+After all checks pass, the watcher rechecks the head, runs `gh pr ready` for a
+draft, then runs `gh pr merge NUMBER --repo OWNER/REPO --match-head-commit SHA
+--squash --delete-branch`. After GitHub confirms the merge, it fast-forwards
+local `main` when checked out, or fetches `origin main` on other branches.
 
 The old standalone `gh-merge-latest -y` stage now selects this verified workflow.
 Custom-only pipelines without that helper or a `build` stage continue running

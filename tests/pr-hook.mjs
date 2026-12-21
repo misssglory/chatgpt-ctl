@@ -14,46 +14,80 @@ const project=await mkdtemp(path.join(os.tmpdir(),'pr-test-'));
 try {
   const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
   const remote='https://github.com/example/project.git';
-  git(project,'init','-q');
+  git(project,'init','-q','-b','main');
   git(project,'remote','add','origin',remote);
-  await writeFile(path.join(project,'source'),'verified');
-  git(project,'add','source');
-  git(project,'-c','user.name=test','-c','user.email=test@example.com','commit','-qm','PR head');
-  const sha=git(project,'rev-parse','HEAD');
+  const commit=async text=>{
+    await writeFile(path.join(project,'source'),text);
+    git(project,'add','source');
+    git(project,'-c','user.name=test','-c','user.email=test@example.com','commit','-qm',text);
+    return git(project,'rev-parse','HEAD');
+  };
+  const base=await commit('base');
+  git(project,'checkout','-qb','feature');
+  const sha=await commit('verified');
   git(project,'update-ref','refs/pull/5/head',sha);
-  await writeFile(path.join(project,'source'),'local changes');
-  for(const scenario of ['fail','changed','fork','success']){
-    let built=false,merged=false,checkout;
-    const run=async (args,cwd)=>{
+  git(project,'checkout','-q','main');
+  await writeFile(path.join(project,'.local-settings'),'preserve');
+  for(const scenario of ['fail','changed','fork','dirty','cancel','other','success']){
+    let built=false,merged=false,draft=true,cancelled=false,synced=false;
+    const branch=scenario==='other'?'work':'main';
+    if(branch==='work')git(project,'checkout','-qb','work');
+    if(scenario==='dirty')await writeFile(path.join(project,'source'),'local changes');
+    const run=async (args,cwd,restoring)=>{
+      assert.equal(cwd,project);
+      if(cancelled&&!restoring)throw new Error('cancelled');
       if(args[0]==='git'){
         const local=args.slice(1);
-        if(local[0]==='fetch'){
-          assert.equal(local[2],remote);
+        if(local[0]==='fetch'&&local[1]==='--no-tags'){
+          assert.equal(local[2],'origin');
           local[2]=project;
+        }else if(['pull','fetch'].includes(local[0])){
+          assert.ok(merged);
+          assert.deepEqual(local,branch==='main'?['pull','--ff-only','--no-rebase','origin','main']:['fetch','origin','main']);
+          synced=true;
+          return '';
         }
         return git(cwd,...local);
       }
       if(args[2]==='view'){
         assert.equal(args[3],pr);
-        return JSON.stringify({state:merged?'MERGED':'OPEN',isDraft:false,isCrossRepository:scenario==='fork',
+        return JSON.stringify({state:merged?'MERGED':'OPEN',baseRefName:'main',isDraft:draft,isCrossRepository:scenario==='fork',
           headRefOid:built&&scenario==='changed'?'a'.repeat(40):sha});
       }
       assert.equal(built,true);
+      assert.equal(git(project,'branch','--show-current'),branch);
+      if(args[2]==='ready'){
+        assert.deepEqual(args,['gh','pr','ready',pr]);
+        draft=false;
+        return '';
+      }
+      assert.equal(draft,false);
       assert.deepEqual(args,['gh','pr','merge','5','--repo','example/project','--match-head-commit',sha,'--squash','--delete-branch']);
       merged=true;
       return '';
     };
     const attempt=buildAndMerge(pr,project,run,()=>{},async dir=>{
-      checkout=dir;
+      assert.equal(dir,project);
+      assert.equal(git(dir,'rev-parse','HEAD'),sha);
       assert.equal(await readFile(path.join(dir,'source'),'utf8'),'verified');
+      assert.equal(await readFile(path.join(dir,'.local-settings'),'utf8'),'preserve');
       if(scenario==='fail')throw new Error('compiler error');
+      if(scenario==='cancel'){cancelled=true;throw new Error('cancelled');}
       built=true;
     });
-    if(scenario==='success')await attempt;
-    else await assert.rejects(attempt, {fail:/compiler error/,changed:/changed during build/,fork:/non-draft/}[scenario]);
-    assert.equal(merged,scenario==='success');
-    if(checkout)await assert.rejects(lstat(checkout),{code:'ENOENT'});
-    assert.equal(await readFile(path.join(project,'source'),'utf8'),'local changes');
+    const success=['success','other'].includes(scenario);
+    if(success)await attempt;
+    else await assert.rejects(attempt, {fail:/compiler error/,changed:/changed during build/,fork:/configured repository/,dirty:/stash/,cancel:/cancelled/}[scenario]);
+    assert.equal(merged,success);
+    assert.equal(synced,success);
+    assert.equal(draft,!success);
+    assert.equal(git(project,'branch','--show-current'),branch);
+    assert.equal(git(project,'rev-parse','HEAD'),base);
+    if(scenario==='dirty'){
+      assert.equal(await readFile(path.join(project,'source'),'utf8'),'local changes');
+      await writeFile(path.join(project,'source'),'base');
+    }
+    if(branch==='work')git(project,'checkout','-q','main');
   }
 } finally { await rm(project,{recursive:true,force:true}); }
 

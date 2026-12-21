@@ -2,15 +2,18 @@
  * directly to Playwright, so it must not close over Node-side variables. */
 export function historyViewport({chatId, move = null}) {
   const invalid = {valid:false, top:0, height:0, viewport:0, head:false, loading:false, gap:0, covered:false, keys:[], kind:'no-active-thread'};
-  if (location.pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase() !== chatId) return invalid;
+  if (location.pathname.match(/\/(?:c|local)\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase() !== chatId) return invalid;
   const visible = el => el.getClientRects().length > 0 && !el.closest('[inert],[hidden],[data-app-shell-active-page="false"]') && getComputedStyle(el).visibility !== 'hidden';
   const roots = [...document.querySelectorAll('main [data-chatgpt-conversation-selection-target]')].filter(visible);
   const selection = roots.find(el => el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === chatId) ||
     roots.find(el => el.matches('[data-rail-chat-transcript="true"]') && el.getAttribute('data-chatgpt-conversation-selection-target')?.startsWith('local-chatgpt:'));
   if (roots.length && !selection) return invalid;
-  const root = selection || [...document.querySelectorAll('main')].find(el => visible(el) && el.querySelector('[data-chatgpt-search-message-ids]'));
+  const selector = location.pathname.startsWith('/local/')
+    ? '[data-chatgpt-search-message-ids], [data-message-author-role][data-message-id]'
+    : '[data-chatgpt-search-message-ids]';
+  const root = selection || [...document.querySelectorAll('main')].find(el => visible(el) && el.querySelector(selector));
   if (!root) return invalid;
-  const nodes = [...root.querySelectorAll('[data-chatgpt-search-message-ids]')].filter(visible);
+  const nodes = [...root.querySelectorAll(selector)].filter(visible);
   if (!nodes.length) return invalid;
   const ancestors = [];
   for (let el = nodes[0].parentElement; el; el = el.parentElement) if (visible(el) && el.clientHeight > 0) ancestors.push(el);
@@ -41,7 +44,7 @@ export function historyViewport({chatId, move = null}) {
     visible(el) && !el.closest('[data-virtualized-turn], [data-chatgpt-search-message-ids]') &&
     /loading\s+(?:older|previous|earlier|more)\s+(?:messages|history)|loading\s+history/i.test(el.textContent || el.getAttribute('aria-label') || ''));
   const top = Math.max(0, scroller.scrollTop);
-  const keys = [...new Set(nodes.map(el => el.getAttribute('data-chatgpt-search-message-ids')).filter(Boolean))];
+  const keys = [...new Set(nodes.map(el => el.getAttribute('data-chatgpt-search-message-ids') || el.getAttribute('data-message-id')).filter(Boolean))];
   const viewportRect = scroller === document.scrollingElement ? {top:0,bottom:innerHeight} : scroller.getBoundingClientRect();
   const firstRect = (firstTurn || nodes[0]).getBoundingClientRect();
   const lastRect = (turns.at(-1) || nodes.at(-1)).getBoundingClientRect();

@@ -701,6 +701,12 @@ async fn list_chats(client: &Client, limit: i64, query: Option<&str>) -> Result<
         .collect())
 }
 
+fn local_chat_id(spec: &str) -> Option<Uuid> {
+    let path = spec.strip_prefix("https://chatgpt.com").unwrap_or(spec);
+    let id = path.strip_prefix("/local/")?.split(['?', '#']).next()?.trim_end_matches('/');
+    Uuid::parse_str(id).ok()
+}
+
 async fn resolve_chat_id(client: &Client, spec: &str) -> Result<Uuid> {
     ensure_browser_map_table(client).await?;
     if spec.eq_ignore_ascii_case("current") || spec.is_empty() {
@@ -2096,7 +2102,10 @@ async fn main() -> Result<()> {
             let command_started = std::time::Instant::now();
             // UUIDs require no DB lookup. All other selectors need a DB query;
             // fzf is launched only when no argument is provided.
-            let chat_id = match chat_option.or(chat) {
+            let selector = chat_option.or(chat);
+            let local = selector.as_deref().and_then(local_chat_id);
+            let chat_id = match selector {
+                Some(_) if local.is_some() => local.unwrap(),
                 Some(spec) => resolve_live_chat_selector(&url, &spec).await?,
                 None => {
                     let client = connect(&url).await?;
@@ -2113,7 +2122,7 @@ async fn main() -> Result<()> {
                     command_started.elapsed().as_millis());
                 return Ok(());
             }
-            let body = serde_json::json!({ "chat_id": chat_id }).to_string();
+            let body = serde_json::json!({ "chat_id": chat_id, "local": local.is_some() }).to_string();
             let response = watcher_request("POST", "/open", Some(&body))?;
             let value: serde_json::Value = serde_json::from_str(&response)?;
             let already_open = value.get("already_open").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -2224,6 +2233,14 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod cli_completion_tests {
     use super::*;
+
+    #[test]
+    fn opens_local_chat_urls() {
+        let id = Uuid::nil();
+        assert_eq!(local_chat_id(&format!("https://chatgpt.com/local/{id}?x=1")),Some(id));
+        assert_eq!(local_chat_id(&format!("/local/{id}")),Some(id));
+        assert_eq!(local_chat_id(&format!("https://example.com/local/{id}")),None);
+    }
 
     #[test]
     fn zsh_completion_supports_path_invocations_and_dynamic_chat_targets() {

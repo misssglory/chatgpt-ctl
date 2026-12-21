@@ -1,6 +1,6 @@
 /** Self-contained predicates for Playwright page.evaluate / waitForFunction. */
 export function isConversationMounted(chatId) {
-  if (location.pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase() !== chatId) return false;
+  if (location.pathname.match(/\/(?:c|local)\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase() !== chatId) return false;
   const visible = el => el.getClientRects().length > 0 && !el.closest('[inert]') && getComputedStyle(el).visibility !== 'hidden';
   const roots = Array.from(document.querySelectorAll('main')).filter(visible);
   return roots.some(root => {
@@ -12,7 +12,7 @@ export function isConversationMounted(chatId) {
     const transcript = transcripts.length
       ? transcripts.some(el => {
           const owner = el.getAttribute('data-chatgpt-conversation-selection-target') || '';
-          return owner.toLowerCase() === chatId || (owner.startsWith('local-chatgpt:') && el.matches('[data-rail-chat-transcript="true"]'));
+          return owner.toLowerCase() === chatId || owner.toLowerCase() === 'local-chatgpt:'+chatId || (owner.startsWith('local-chatgpt:') && el.matches('[data-rail-chat-transcript="true"]'));
         })
       : Array.from(root.querySelectorAll('[data-message-author-role], [data-chatgpt-search-message-ids], [data-chatgpt-selection-conversation-id]')).some(visible);
     return composer && transcript;
@@ -22,13 +22,13 @@ export function isConversationMounted(chatId) {
 /** Shell execution does not submit a message: a mounted, route-owned
  * transcript is sufficient here. Tail and hook checks remain separate. */
 export function isShellConversationMounted(chatId) {
-  const route = location.pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
+  const route = location.pathname.match(/\/(?:c|local)\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
   if (route !== chatId.toLowerCase()) return false;
   const visible = el => !el.closest('[inert],[hidden],[data-app-shell-active-page="false"]') && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
   return Array.from(document.querySelectorAll('main')).filter(visible).some(root => {
     const owners = Array.from(root.querySelectorAll('[data-chatgpt-conversation-selection-target]')).filter(visible);
-    if (owners.length) return owners.some(el => el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === route && !!el.querySelector('[data-virtualized-turn], [data-message-author-role], [data-chatgpt-search-message-ids]'));
-    return Array.from(root.querySelectorAll('[data-chatgpt-selection-conversation-id]')).some(el => visible(el) && el.getAttribute('data-chatgpt-selection-conversation-id')?.toLowerCase() === route);
+    if (owners.length) return owners.some(el => el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase().replace(/^local-chatgpt:/,'') === route && !!el.querySelector('[data-virtualized-turn], [data-message-author-role], [data-chatgpt-search-message-ids]'));
+    return Array.from(root.querySelectorAll('[data-chatgpt-selection-conversation-id]')).some(el => visible(el) && el.getAttribute('data-chatgpt-selection-conversation-id')?.toLowerCase().replace(/^local-chatgpt:/,'') === route);
   });
 }
 
@@ -37,7 +37,7 @@ export function isThreadNearEnd(recover = false) {
   const visible = el => el.getClientRects().length > 0 && !el.closest('[inert],[data-app-shell-active-page="false"]') && getComputedStyle(el).visibility !== 'hidden';
   const transcripts = Array.from(document.querySelectorAll('main [data-rail-chat-transcript="true"]')).filter(visible);
   const messages = Array.from(document.querySelectorAll('main [data-chatgpt-search-message-ids], main [data-message-author-role]')).filter(visible);
-  const selection = Array.from(document.querySelectorAll('main [data-chatgpt-conversation-selection-target]')).filter(visible).find(el => el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === location.pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase());
+  const selection = Array.from(document.querySelectorAll('main [data-chatgpt-conversation-selection-target]')).filter(visible).find(el => el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase().replace(/^local-chatgpt:/,'') === location.pathname.match(/\/(?:c|local)\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase());
   const anchor = selection || transcripts.at(-1) || messages.at(-1);
   const candidates = [];
   for (let el = anchor?.parentElement; el; el = el.parentElement) {
