@@ -141,7 +141,7 @@ export function installBrowserHookHeader(theme = {}) {
     return s >= 3600 ? `${Math.floor(s/3600)}h${Math.floor(s%3600/60)}m` : s >= 60 ? `${Math.floor(s/60)}m${s%60}s` : `${s}s`;
   }
   function age(iso, now) { const t=Date.parse(iso || ''); return Number.isFinite(t) ? `${duration(Math.max(0,now-t))} ago` : ''; }
-  function activeChat() { return location.pathname.match(/\/c\/([0-9a-f]{8}-[0-9a-f-]{27,})/i)?.[1]?.toLowerCase() || ''; }
+  function activeChat() { return location.pathname.match(/\/(?:c|local)\/([0-9a-f]{8}-[0-9a-f-]{27,})/i)?.[1]?.toLowerCase() || ''; }
   function findToolbar() {
     // Modern Codex/ChatGPT browser shell: the title toolbar is a DIV, not a
     // HEADER or a legacy Toolbar-* class. Multiple mounted pages can exist;

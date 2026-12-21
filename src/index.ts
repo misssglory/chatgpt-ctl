@@ -669,7 +669,7 @@ async function persistOpenChatSession(
   runtimes: BrowserRuntime[],
   focus: VirtualFocus,
 ): Promise<number> {
-  const snapshot: SavedOpenChat[] = [];
+  const snapshot: (SavedOpenChat & {route:string})[] = [];
   const savedKeys = new Set<string>();
   for (const runtime of runtimes) {
     let paneOrder = 0;
@@ -690,6 +690,7 @@ async function persistOpenChatSession(
       snapshot.push({
         browser_name: runtime.name,
         chat_id: chatId,
+        route: new URL(page.url()).pathname,
         pane_order: paneOrder++,
         focused_at: focusedAt,
       });
@@ -707,8 +708,9 @@ async function persistOpenChatSession(
       // foreign key cannot make shutdown lose the entire snapshot.
       await tx`
         INSERT INTO chats (id, title, url, created_at, updated_at)
-        VALUES (${item.chat_id}::uuid, '', ${`/c/${item.chat_id}`}, NOW(), NOW())
-        ON CONFLICT (id) DO NOTHING
+        VALUES (${item.chat_id}::uuid, '', ${item.route}, NOW(), NOW())
+        ON CONFLICT (id) DO UPDATE SET url=EXCLUDED.url
+        WHERE EXCLUDED.url LIKE '/local/%' AND COALESCE(chats.url,'') NOT LIKE '%/local/%'
       `;
       await tx`
         INSERT INTO chatgpt_watcher_chat_browsers (chat_id, browser_name, updated_at)
@@ -835,6 +837,13 @@ function createOpenChatSessionPersistence(
   };
 }
 
+// Keep the configured origin. Only the route type comes from storage.
+async function conversationUrl(sql:Sql, cfg:Config, chatId:string):Promise<string> {
+  const [row] = await sql`SELECT url FROM chats WHERE id=${chatId}::uuid`;
+  const local = new URL(row?.url || "/",cfg.chatgpt.url).pathname.replace(/\/$/,"").toLowerCase() === `/local/${chatId}`;
+  return new URL(`/${local ? "local" : "c"}/${chatId}`,cfg.chatgpt.url).toString();
+}
+
 async function restoreOpenChatSession(
   sql: Sql,
   runtimes: BrowserRuntime[],
@@ -879,7 +888,7 @@ async function restoreOpenChatSession(
         reusablePage = undefined;
         configurePage(page, cfg);
         attachNetworkDebug(page, cfg);
-        const target = new URL(`/c/${item.chat_id}`, cfg.chatgpt.url).toString();
+        const target = await conversationUrl(sql,cfg,item.chat_id);
         try {
           await page.goto(target, {
             waitUntil: "domcontentloaded",
@@ -1353,7 +1362,7 @@ async function scrapeSidebarChats(page: Page, scrollAll = false): Promise<Sideba
   return await page.evaluate(async (shouldScroll) => {
     const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
     const chats = new Map<string, { id: string; title: string; url: string }>();
-    const links = () => Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/c/"]'));
+    const links = () => Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/c/"], a[href*="/local/"]'));
 
     const collect = () => {
       for (const link of links()) {
@@ -1446,7 +1455,7 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
 
     // --- conversation id: URL first (stable), then page attributes ---
     let chatId = "";
-    const pathMatch = location.pathname.match(/\/c\/([0-9a-f-]{36})/i);
+    const pathMatch = location.pathname.match(/\/(?:c|local)\/([0-9a-f-]{36})/i);
     if (pathMatch) chatId = extractUuid(pathMatch[1]);
 
     if (!chatId) {
@@ -1466,7 +1475,7 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
     // Do not use the first [aria-current="page"]: ChatGPT's *Home* navigation
     // button carries this attribute, even when a conversation is open.
     const headerTitle = Array.from(document.querySelectorAll('[data-app-shell-header-toolbar] .px-conversation-title-inline, [data-app-shell-header-toolbar] [class*="conversation-title"]')).find(el=>el.getClientRects().length && el.textContent?.trim())?.textContent?.trim();
-    const matchingNav = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/c/"]'))
+    const matchingNav = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href*="/c/"], a[href*="/local/"]'))
       .find((link) => extractUuid(link.getAttribute("href")) === chatId);
     const sidebarTitle = matchingNav?.querySelector('[data-thread-title]')?.textContent?.trim()
       || matchingNav?.textContent?.trim();
@@ -1500,12 +1509,19 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
     // The browser UI mounts previous/alternate conversation surfaces behind
     // display:none. Only scrape the visible thread: hidden clones can contain
     // incomplete message markup and can win UUID de-duplication otherwise.
+    const messageSelector = location.pathname.startsWith("/local/")
+      ? '[data-chatgpt-search-message-ids], [data-message-author-role="user"][data-message-id], [data-message-author-role="assistant"][data-message-id]'
+      : '[data-chatgpt-search-message-ids]';
     const visibleMains = Array.from(document.querySelectorAll("main")).filter((main) =>
       main.getClientRects().length > 0 && !main.closest('[inert], [data-app-shell-active-page="false"]') &&
-      getComputedStyle(main).visibility !== "hidden" && main.querySelector("[data-chatgpt-search-message-ids]")
+      getComputedStyle(main).visibility !== "hidden" && main.querySelector(messageSelector)
     );
+    const routeOwner = (el:Element) => {
+      const owner = el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase();
+      return owner===chatId || owner==="local-chatgpt:"+chatId;
+    };
     const visibleMain = visibleMains.find(main => Array.from(main.querySelectorAll('[data-chatgpt-conversation-selection-target]')).some(el =>
-      el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === chatId && el.getClientRects().length > 0 && !el.closest('[inert]'))) || visibleMains[0];
+      routeOwner(el) && el.getClientRects().length > 0 && !el.closest('[inert]'))) || visibleMains[0];
     const messageRoot = visibleMain || document;
     // ChatGPT's new conversation layout uses an internal local-chatgpt UUID
     // inside assistant turns, even when the URL identifies the canonical chat.
@@ -1515,14 +1531,14 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
       '[data-rail-chat-transcript="true"][data-chatgpt-conversation-selection-target]'
     )).find((el) => el.getClientRects().length > 0 && !el.closest('[inert], [data-app-shell-active-page="false"]') &&
       getComputedStyle(el).visibility !== "hidden" &&
-      (el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === chatId ||
+      (routeOwner(el) ||
        el.getAttribute('data-chatgpt-conversation-selection-target')?.startsWith('local-chatgpt:')));
     const activeTranscriptAlias = activeTranscript?.getAttribute("data-chatgpt-conversation-selection-target") || "";
     const selectionRoot = Array.from(messageRoot.querySelectorAll('[data-chatgpt-conversation-selection-target]')).find(el =>
       el.getClientRects().length > 0 && !el.closest('[inert], [data-app-shell-active-page="false"]') &&
-      getComputedStyle(el).visibility !== 'hidden' && el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === chatId) || activeTranscript;
+      getComputedStyle(el).visibility !== 'hidden' && routeOwner(el)) || activeTranscript;
     const messageNodes = Array.from(
-      messageRoot.querySelectorAll("[data-chatgpt-search-message-ids]")
+      messageRoot.querySelectorAll(messageSelector)
     ).filter((node) => {
       if (!node.getClientRects().length || node.closest('[inert], [data-app-shell-active-page="false"]') || getComputedStyle(node).visibility === "hidden") return false;
       if (selectionRoot && !selectionRoot.contains(node)) return false;
@@ -1545,7 +1561,8 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
 
     let lastParsedNode: Element | undefined;
     for (const node of messageNodes) {
-      const idsAttr = node.getAttribute("data-chatgpt-search-message-ids") || "";
+      if (!node.hasAttribute("data-chatgpt-search-message-ids") && node.closest("[data-chatgpt-search-message-ids]")) continue;
+      const idsAttr = node.getAttribute("data-chatgpt-search-message-ids") || node.getAttribute("data-message-id") || "";
       const ids = idsAttr
         .split(/\s+/)
         .map((x) => extractUuid(x))
@@ -1562,7 +1579,7 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
         "";
       let role: "user" | "assistant" | "system" | "tool" = "assistant";
       if (
-        /:user$/i.test(unitKey) ||
+        /:user$/i.test(unitKey) || node.getAttribute("data-message-author-role")==="user" ||
         node.querySelector("[data-user-message-bubble]") ||
         node.closest(".group\\/user-message")
       ) {
@@ -1768,8 +1785,8 @@ async function openChatGPT(page: Page, cfg: Config) {
 
   let target = cfg.chatgpt.url;
   if (cfg.chatgpt.conversation_id) {
-    const id = cfg.chatgpt.conversation_id.replace(/^\/c\//, "");
-    target = new URL(`/c/${id}`, cfg.chatgpt.url).toString();
+    const id = cfg.chatgpt.conversation_id.replace(/^\/(?:c|local)\//, "");
+    target = new URL(cfg.chatgpt.conversation_id.startsWith("/local/") ? `/local/${id}` : `/c/${id}`, cfg.chatgpt.url).toString();
   }
 
   log.info(`[nav] goto ${target}`);
@@ -2861,7 +2878,7 @@ async function scrollChatHistoryToBottom(page: Page): Promise<void> {
   for (let attempt = 0; attempt < 10; attempt++) {
     const state = await page.evaluate(() => {
       const visible = (el: Element) => el.getClientRects().length > 0 && !el.closest('[inert],[data-app-shell-active-page="false"]') && getComputedStyle(el).visibility !== "hidden";
-      const id = location.pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
+      const id = location.pathname.match(/\/(?:c|local)\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
       const roots = Array.from(document.querySelectorAll<HTMLElement>('main [data-chatgpt-conversation-selection-target]')).filter(visible);
       const transcript = roots.find(el => el.getAttribute('data-chatgpt-conversation-selection-target')?.toLowerCase() === id) ||
         roots.find(el => el.matches('[data-rail-chat-transcript="true"]') && el.getAttribute('data-chatgpt-conversation-selection-target')?.startsWith('local-chatgpt:'));
@@ -3036,6 +3053,7 @@ async function rescanChatHistory(sql: Sql, page: Page, chatId: string, browserNa
     const messages = orderedIds.map(id => seen.get(id)!).filter(Boolean);
     // The verified newest suffix is authoritative even if older history stalls.
     await persistChat(sql, {...initial, messages: messages.map((m, sequence) => ({...m, sequence}))}, 0, new Map(), browserName, true);
+    await indexPullRequests(sql,{...initial,messages});
     for (const file of allFiles.values()) {
       await sql`INSERT INTO chatgpt_watcher_files
         (chat_id, identity, role, label, message_id, message_order, position, user_excerpt)
@@ -3590,14 +3608,14 @@ async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr:
       const explicit = stages.find(s=>s.command?.trim()===hook.build_command?.trim() || s.command?.trim()==="wcc build -o");
       if (!explicit) stages.unshift({type:"build"});
     }
-    const run = async (args:string[], cwd:string) => {
-      assertHookActive(signal);
+    const run = async (args:string[], cwd:string, restoring=false) => {
+      if (!restoring) assertHookActive(signal);
       recordHookTrace(id,"command",args.join(" "));
-      const result = await commandOutput(args,cwd,undefined,120000,signal);
+      const result = await commandOutput(args,cwd,undefined,120000,restoring ? undefined : signal);
       if (result.stdout && args[1]!=="remote") recordHookTrace(id,"stdout",result.stdout);
       if (result.stderr) recordHookTrace(id,"stderr",result.stderr);
       recordHookTrace(id,"command exit",`exit [${result.code}]`);
-      assertHookActive(signal);
+      if (!restoring) assertHookActive(signal);
       if (result.code) throw new Error(result.stderr || `${args[0]} failed`);
       return result.stdout;
     };
@@ -4701,7 +4719,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   await runtime.context.exposeBinding("__ctlNavigationMessages", async (source, requested: string) => {
     const page = source.page;
     if (source.frame !== page.mainFrame() || page.isClosed() || new URL(page.url()).origin !== new URL(cfg.chatgpt.url).origin) return [];
-    const chatId = new URL(page.url()).pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
+    const chatId = new URL(page.url()).pathname.match(/\/(?:c|local)\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
     if (!chatId || chatId !== requested) return [];
     const rows = await sql`SELECT id::text AS id, role, left(content,1200) AS text, created_at, first_seen_at, completed_at FROM messages WHERE chat_id=${chatId}::uuid AND role IN ('user','assistant') ORDER BY sequence,first_seen_at,id`;
     const prs = await sql`SELECT message_id,question_id,url,state FROM chat_pull_requests WHERE chat_id=${chatId}`;
@@ -4822,7 +4840,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     let hookHeaderBusy = false;
     const refreshBrowserHookHeader = async () => {
       if (page.isClosed() || hookHeaderBusy) return;
-      const chatId = page.url().match(/\/c\/([0-9a-f-]{36})(?:[/?#]|$)/i)?.[1]?.toLowerCase() ?? null;
+      const chatId = page.url().match(/\/(?:c|local)\/([0-9a-f-]{36})(?:[/?#]|$)/i)?.[1]?.toLowerCase() ?? null;
       if (new URL(page.url()).origin !== new URL(cfg.chatgpt.url).origin) return;
       hookHeaderBusy = true;
       try {
@@ -4969,7 +4987,7 @@ async function enumerateProjectChats(page: Page, projectId: string, baseUrl: str
   const result: ProjectChat[] = [];
   const ids = new Set<string>();
   for (const row of rows) {
-    const id = row.url.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1];
+    const id = row.url.match(/\/(?:c|local)\/([0-9a-f-]{36})(?:\/|$)/i)?.[1];
     if (!id || ids.has(id)) continue;
     ids.add(id);
     result.push({id,title:row.title,order:result.length});
@@ -5258,7 +5276,7 @@ function startControlServer(
       if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
       try {
         const body = await request.json().catch(() => ({})) as {
-          pr?: string; reject_running?: boolean; chat_id?: string; message_id?: string; chat?: string; directory?: string; extract_to?: string; identity?: string;
+          local?: boolean; pr?: string; reject_running?: boolean; chat_id?: string; message_id?: string; chat?: string; directory?: string; extract_to?: string; identity?: string;
           text?: string; files?: string[]; new_chat?: boolean; continue_from?: string; draft?: boolean; zip_followup?: boolean; zip_retries?: number; zip_force_retries?: boolean; wait?: string; browser_name?: string; project?: string; project_id?: string; project_order?: number;
         };
         if (url.pathname === "/project/default") {
@@ -5337,7 +5355,7 @@ function startControlServer(
               WHERE browser_name=${runtime.name} AND chat_id=${chatId}::uuid`;
             if (temporary) {
               configurePage(page,cfg);
-              await page.goto(new URL(body.project_id ? `/g/${body.project_id}/c/${chatId}` : `/c/${chatId}`, cfg.chatgpt.url).toString(), {
+              await page.goto(body.project_id ? new URL(`/g/${body.project_id}/c/${chatId}`,cfg.chatgpt.url).toString() : await conversationUrl(sql,cfg,chatId), {
                 waitUntil:'domcontentloaded', timeout:cfg.browser?.navigation_timeout_ms ?? 45_000
               });
               // Suppress hooks before any historical navigation.
@@ -5406,7 +5424,7 @@ function startControlServer(
           const runtime = existing?.runtime ?? await ensureRuntimeForChat(chatId);
           const page = existing?.page ?? await makePage(runtime);
           if (!existing) {
-            await page.goto(new URL(`/c/${chatId}`, cfg.chatgpt.url).toString(), {
+            await page.goto(await conversationUrl(sql,cfg,chatId), {
               waitUntil: "domcontentloaded", timeout: cfg.browser?.navigation_timeout_ms ?? 45_000,
             });
             await waitForConversationOpen(page, chatId, cfg.browser?.navigation_timeout_ms ?? 45_000);
@@ -5454,7 +5472,7 @@ function startControlServer(
           const runtime = existing?.runtime ?? await ensureRuntimeForChat(chatId);
           const page = existing?.page ?? await makePage(runtime);
           if (!existing) {
-            await page.goto(new URL(`/c/${chatId}`,cfg.chatgpt.url).toString(), {waitUntil:"domcontentloaded"});
+            await page.goto(await conversationUrl(sql,cfg,chatId), {waitUntil:"domcontentloaded"});
             await waitForConversationOpen(page,chatId);
           }
           await page.bringToFront();
@@ -5485,9 +5503,14 @@ function startControlServer(
           const alreadyOpen = Boolean(existing);
           const page = existing?.page ?? await makePage(runtime);
           if (!alreadyOpen) {
-            const target = new URL(`/c/${chatId}`, cfg.chatgpt.url).toString();
+            const target = body.local === true ? new URL(`/local/${chatId}`,cfg.chatgpt.url).toString()
+              : await conversationUrl(sql,cfg,chatId);
             await page.goto(target, { waitUntil: "domcontentloaded", timeout: cfg.browser?.navigation_timeout_ms ?? 45_000 });
             await waitForConversationOpen(page, chatId, cfg.browser?.navigation_timeout_ms ?? 45_000);
+            if (body.local === true) {
+              await sql`INSERT INTO chats(id,title,url) VALUES(${chatId}::uuid,'',${page.url()})
+                ON CONFLICT(id) DO UPDATE SET url=EXCLUDED.url`;
+            }
             await recordChatBrowser(sql, chatId, runtime.name);
           }
           // An already loaded pane is already past the expensive readiness gate.
@@ -5610,7 +5633,7 @@ function startControlServer(
             const existingPane = openConversationPages([runtime]).find((item) => item.chatId === requestedChatId);
             page = existingPane?.page ?? await makePage(runtime);
             if (!existingPane) {
-              const target = new URL(`/c/${requestedChatId}`, cfg.chatgpt.url).toString();
+              const target = await conversationUrl(sql,cfg,requestedChatId);
               if (normalizeUuid(page.url()) !== requestedChatId) {
                 await page.goto(target, { waitUntil: "domcontentloaded", timeout: cfg.browser?.navigation_timeout_ms ?? 45_000 });
               }
@@ -5665,7 +5688,7 @@ function startControlServer(
           const submission = await sendInPage(page, text, undefined, files, !draft);
           if (body.new_chat) {
             await page.waitForFunction(() =>
-              /\/c\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(location.pathname),
+              /\/(?:c|local)\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(location.pathname),
               null,
               { timeout: 45_000 },
             );
@@ -5733,7 +5756,7 @@ function startControlServer(
           try {
             if (temporary) {
               configurePage(targetPage, cfg);
-              const target = new URL(`/c/${chatId}`, cfg.chatgpt.url).toString();
+              const target = await conversationUrl(sql,cfg,chatId);
               await targetPage.goto(target, { waitUntil: "domcontentloaded", timeout: cfg.browser?.navigation_timeout_ms ?? 45_000 });
               await waitForConversationReady(targetPage, chatId, cfg.browser?.navigation_timeout_ms ?? 45_000);
             }
@@ -5774,7 +5797,7 @@ function startControlServer(
             setVirtualFocus(focus, runtime, page, "ctl");
             void page.bringToFront().catch((error) => log.warn(`[hook] focus failed: ${formatError(error)}`));
           }
-          const target = new URL(`/c/${requestedChatId}`, cfg.chatgpt.url).toString();
+          const target = await conversationUrl(sql,cfg,requestedChatId);
           await page.goto(target, { waitUntil: "domcontentloaded", timeout: cfg.browser?.navigation_timeout_ms ?? 45_000 });
           if (url.pathname !== "/hook/run") {
             await waitForConversationReady(page, requestedChatId, cfg.browser?.navigation_timeout_ms ?? 45_000);
@@ -6095,7 +6118,7 @@ async function watch(cfg: Config, configPath: string) {
       await successor.goto(target, {waitUntil:"domcontentloaded", timeout:cfg.browser?.navigation_timeout_ms ?? 45000});
       await successor.locator('#prompt-textarea:visible, [data-composer-markdown][contenteditable="true"]:visible, [contenteditable="true"][role="textbox"]:visible, textarea:visible').last()
         .waitFor({state:"visible",timeout:30000});
-      const opening = `Continuing the previous conversation: ${new URL(`/c/${old.id}`, cfg.chatgpt.url)}. ` +
+      const opening = `Continuing the previous conversation: ${await conversationUrl(sql,cfg,old.id)}. ` +
         `The previous chat reached its length limit. The current project snapshot is attached. ` +
         `The separate previous-question-and-answer.txt contains the last recorded exchange from the old chat. ` +
         `Read it for context, then continue development using the attached ZIP as the project baseline. ` +
@@ -6103,12 +6126,12 @@ async function watch(cfg: Config, configPath: string) {
       try {
         await sendInPage(successor, opening, undefined, [archive, handoffPath], true);
       } catch (error) {
-        await successor.waitForFunction(() => /\/c\/[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(location.pathname),
+        await successor.waitForFunction(() => /\/(?:c|local)\/[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(location.pathname),
           null, {timeout:7000}).catch(() => undefined);
         if (!normalizeUuid(successor.url()) || normalizeUuid(successor.url()) === old.id) throw error;
         log.warn(`[rollover] first message acknowledgement uncertain but new URL exists: ${successor.url()}`);
       }
-      await successor.waitForFunction(() => /\/c\/[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(location.pathname), null, {timeout:45000});
+      await successor.waitForFunction(() => /\/(?:c|local)\/[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(location.pathname), null, {timeout:45000});
       const nextId = normalizeUuid(successor.url());
       if (!nextId || nextId === old.id) throw new Error('successor chat has no distinct UUID after first message');
       await upsertChat(sql, {id:nextId, title:`Continuation of ${old.title}`,
@@ -6525,9 +6548,16 @@ async function watch(cfg: Config, configPath: string) {
               // Never scroll a pane for background initialization. A historical
               // viewport cannot safely establish the latest ZIP baseline.
               const nearEnd = await page.evaluate(isThreadNearEnd, "mounted").catch(() => false);
-              const sample = nextInitialReadySample(initialReadySamples.get(page), chat, nearEnd, normalizeUuid(page.url()));
+              // Local turns can have a mounted tail without the cloud final-response marker.
+              const local = new URL(chat.url).pathname.startsWith("/local/");
+              const sample = nextInitialReadySample(initialReadySamples.get(page), chat,
+                nearEnd || (local && chat.tailMounted === true), normalizeUuid(page.url()));
               if (!sample) {
                 initialReadySamples.delete(page);
+                // Persist local turns even during hydration/streaming. No hook eligibility
+                // is granted until a stable terminal snapshot has established a baseline.
+                if (local && chat.messages.length && normalizeUuid(page.url())===chat.id)
+                  await persistChat(sql,chat,settleMs,prevIncomplete,runtime.name);
                 return;
               }
               initialReadySamples.set(page, sample);

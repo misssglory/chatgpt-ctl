@@ -43,7 +43,7 @@ export function installChatNavigation(config) {
     }catch{}
   }
   function saveEvidence(){try{localStorage.setItem(evidenceKey(),JSON.stringify({pairs:[...observedPairs.values()].slice(-10000),first:firstObserved,last:lastObserved}));}catch{}}
-  const route=()=>config.origin && location.origin!==config.origin?'':location.pathname.match(/\/c\/([a-f0-9-]{36})(?:\/|$)/i)?.[1]?.toLowerCase()||'';
+  const route=()=>config.origin && location.origin!==config.origin?'':location.pathname.match(/\/(?:c|local)\/([a-f0-9-]{36})(?:\/|$)/i)?.[1]?.toLowerCase()||'';
   const visible=el=>el.getClientRects().length && !el.closest('[inert], [data-app-shell-active-page="false"]') && getComputedStyle(el).visibility!=='hidden';
   const uuid=value=>String(value||'').match(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/i)?.[0]?.toLowerCase()||'';
   const transcript=()=>Array.from(document.querySelectorAll('main [data-rail-chat-transcript="true"]')).find(visible);
