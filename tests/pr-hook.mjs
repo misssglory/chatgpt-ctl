@@ -28,7 +28,7 @@ try {
   git(project,'update-ref','refs/pull/5/head',sha);
   git(project,'checkout','-q','main');
   await writeFile(path.join(project,'.local-settings'),'preserve');
-  for(const scenario of ['fail','changed','fork','dirty','cancel','other','syncFailure','success']){
+  for(const scenario of ['fail','changed','fork','dirty','cancel','other','syncFailure','success','resetFailure']){
     let post=false,built=false,merged=false,draft=true,cancelled=false,synced=false;
     const branch=scenario==='other'?'work':'main';
     if(branch==='work')git(project,'checkout','-qb','work');
@@ -45,6 +45,7 @@ try {
           assert.ok(merged);
           assert.deepEqual(local,branch==='main'?['pull','--ff-only','--no-rebase','origin','main']:['fetch','origin','main']);
           if(scenario==='syncFailure')throw new Error('pull failed');
+          if(scenario==='resetFailure')git(project,'merge','--ff-only',sha);
           synced=true;
           return '';
         }
@@ -79,8 +80,17 @@ try {
       assert.equal(dir,project);
       assert.ok(merged && synced);
       post=true;
+      if(scenario==='resetFailure')throw new Error('hydra-zellij reset exited 1');
     });
     const success=['success','other'].includes(scenario);
+    if(scenario==='resetFailure'){
+      await assert.rejects(attempt,/merged, but post-merge command failed: .*hydra-zellij reset/);
+      assert.ok(merged && synced && post);
+      assert.equal(git(project,'branch','--show-current'),'main');
+      assert.equal(git(project,'rev-parse','main'),sha);
+      assert.equal(await readFile(path.join(project,'source'),'utf8'),'verified');
+      continue;
+    }
     if(success)await attempt;
     else await assert.rejects(attempt, {syncFailure:/main sync failed/,fail:/compiler error/,changed:/changed during build/,fork:/configured repository/,dirty:/stash/,cancel:/cancelled/}[scenario]);
     assert.equal(post,scenario==='success');
