@@ -196,7 +196,8 @@ export function installBrowserHookHeader(theme = {}) {
     if (root) root.dataset.status = progress?.status || 'idle';
     const parts=[];
     const clock = iso => { const t = Date.parse(iso || ''); return Number.isFinite(t) ? new Date(t).toLocaleTimeString([], {hour12:false}) : ''; };
-    if (latest?.label) parts.push(`ZIP ${latest.label} (${clock(latest.saved_at)}; ${age(latest.saved_at,now)})`);
+    if (progress?.pr) parts.push('PR #'+progress.pr.split('/').pop());
+    else if (latest?.label) parts.push(`ZIP ${latest.label} (${clock(latest.saved_at)}; ${age(latest.saved_at,now)})`);
     else parts.push(progress?.status==='running' ? 'ZIP: downloading…' : snapshot ? 'ZIP: none' : 'ZIP: checking…');
     if (progress?.status==='running') {
       parts.push(`RUNNING ${duration(now-Date.parse(progress.started_at))} since ${clock(progress.started_at)}`);
@@ -233,7 +234,9 @@ export function installBrowserHookHeader(theme = {}) {
     // Legacy persisted events remain visible in Overview; only new events
     // carry unambiguous run/stage identity. Never mix output from older runs.
     const current = events.filter(e => run && e.run_started_at === run);
-    const stages = [...new Set([...(run ? ["download"] : []), ...current.map(e=>e.stage).filter(Boolean), ...(progress?.stage ? [progress.stage] : [])])];
+    const stages = [...new Set([...(run && !progress?.pr ? ["download"] : []), ...current.map(e=>e.stage).filter(Boolean), ...(progress?.stage ? [progress.stage] : [])])];
+    const lastPr = events.findLast(e=>e.stage==='PR' && e.label==='hook started')?.run_started_at;
+    if(lastPr) stages.push('Last PR');
     const pending = manualPending.has(chat);
     const shell=g.__ctlShellState?.url===location.href?g.__ctlShellState:null;
     if(shell?.active)stages.push('terminal');
@@ -281,7 +284,8 @@ export function installBrowserHookHeader(theme = {}) {
     const content=document.createElement('div');content.setAttribute('role','tabpanel');
     if(selectedStage==='runs'){content.append(runsPanel(runs));pane.append(content);updateRunTimers(now);pane.scrollTop=oldScroll;return;}
     if(selectedStage==='terminal'&&shell?.active){content.append(terminalPanel(chat,shell));pane.append(content);const out=content.querySelector('.ctl-terminal-output');out.scrollTop=out.scrollHeight;if(focused){const input=content.querySelector('textarea');input.focus({preventScroll:true});if(selection)input.setSelectionRange(...selection);}return;}
-    const shown=selectedStage==='overview'?events.filter(e=>!['stdout','stderr','command','hook command output'].includes(e.label)):current.filter(e=>e.stage===selectedStage);
+    const shown=selectedStage==='Last PR' ? events.filter(e=>e.run_started_at===lastPr)
+      : selectedStage==='overview'?events.filter(e=>!['stdout','stderr','command','hook command output'].includes(e.label)):current.filter(e=>e.stage===selectedStage);
     if(!shown.length)content.textContent=selectedStage==='overview'?'No hook events yet':'No recorded output for this stage';
     for(const e of shown){
       const row=document.createElement('div');row.className='ctl-hook-log-line';

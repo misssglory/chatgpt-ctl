@@ -319,6 +319,17 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 enum HookAction {
+    /// Configure an additional PR pipeline for an existing chat hook
+    Pr {
+        #[arg(allow_hyphen_values = true)]
+        chat: String,
+        /// Run ordered shell commands instead of the default gh-merge-latest -y
+        #[arg(long = "stage", value_name = "COMMAND", conflicts_with = "disable")]
+        stages: Vec<String>,
+        /// Remove only the PR pipeline
+        #[arg(long)]
+        disable: bool,
+    },
     /// Create or replace a hook for a chat
     Set {
         /// Chat UUID, unique title substring, or live pane index (negative from end)
@@ -836,6 +847,7 @@ async fn ensure_hook_table(client: &Client) -> Result<()> {
     ).await?;
     // Additive migration for databases created by older watcher versions.
     client.execute("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS build_command text DEFAULT 'wcc build'", &[]).await?;
+    client.execute("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS pr_stages jsonb", &[]).await?;
     client.execute("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS stages jsonb", &[]).await?;
     Ok(())
 }
@@ -906,6 +918,20 @@ async fn run_hook_request(chat: Option<String>, database_url: &str) -> Result<()
 async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
     ensure_hook_table(client).await?;
     match action {
+        HookAction::Pr { chat, mut stages, disable } => {
+            let id = resolve_chat_id(client, &chat).await?;
+            if stages.is_empty() { stages.push("gh-merge-latest -y".into()); }
+            if stages.iter().any(|cmd| cmd.trim().is_empty()) {
+                anyhow::bail!("empty PR stage");
+            }
+            let pipeline = (!disable).then(|| serde_json::Value::Array(stages.iter()
+                .map(|cmd| serde_json::json!({"type":"custom","command":cmd,"nix_flake":false}))
+                .collect()));
+            if client.execute("UPDATE chat_hooks SET pr_stages=$2, updated_at=now() WHERE chat_id=$1", &[&id, &pipeline]).await? == 0 {
+                anyhow::bail!("configure the project folder with hook set first");
+            }
+            println!("PR pipeline for {id}: {}", pipeline.map(|v| v.to_string()).unwrap_or_else(|| "disabled".into()));
+        }
         HookAction::Set { chat, folder, child_folder, build_command, stages, nix_flake, clipboard_command, clipboard_args } => {
             let id = resolve_chat_id(client, &chat).await?;
             let folder = folder.canonicalize().with_context(|| format!("resolve hook folder {}", folder.display()))?;
@@ -961,6 +987,8 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
                    ON CONFLICT (chat_id) DO UPDATE SET folder=EXCLUDED.folder,
                      child_folder=EXCLUDED.child_folder, nix_flake=EXCLUDED.nix_flake,
                      clipboard_command=EXCLUDED.clipboard_command, build_command=EXCLUDED.build_command,
+                     pr_stages=CASE WHEN chat_hooks.folder=EXCLUDED.folder AND chat_hooks.child_folder=EXCLUDED.child_folder
+                                    THEN chat_hooks.pr_stages ELSE NULL END,
                      stages=EXCLUDED.stages, enabled=true, updated_at=now()"#,
                 &[&id, &folder_text, &child_folder, &nix_flake, &command_json, &build_command, &stages_json],
             ).await?;
@@ -982,10 +1010,12 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
         HookAction::Show { chat } => {
             let spec = chat.context("hook show: no chat specified or resolved")?;
             let id = resolve_chat_id(client, &spec).await?;
-            let row = client.query_opt("SELECT folder, child_folder, nix_flake, clipboard_command, enabled, build_command, stages FROM chat_hooks WHERE chat_id=$1", &[&id]).await?.context("no hook configured for this chat")?;
+            let row = client.query_opt("SELECT folder, child_folder, nix_flake, clipboard_command, enabled, build_command, stages, pr_stages FROM chat_hooks WHERE chat_id=$1", &[&id]).await?.context("no hook configured for this chat")?;
             let command: serde_json::Value = row.get(3);
             let build_command: Option<String> = row.get(5);
             let stages: Option<serde_json::Value> = row.get(6);
+            let pr: Option<serde_json::Value> = row.get(7);
+            println!("PR stages: {}", pr.map(|v| v.to_string()).unwrap_or_else(|| "disabled".into()));
             println!("chat: {id}\nfolder: {}\nchild_folder: {}\nbuild_command: {}\nnix_flake: {}\nenabled: {}\nclipboard_command: {}\nstages: {}", row.get::<_, String>(0), row.get::<_, String>(1), build_command.as_deref().unwrap_or("none"), row.get::<_, bool>(2), row.get::<_, bool>(4), command, stages.map(|v| v.to_string()).unwrap_or_else(|| "legacy default: build + git-add".into()));
         }
         HookAction::Run { chat } => {

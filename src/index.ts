@@ -33,6 +33,7 @@ import { zipTargetsAfterCursor, zipTargetIsAfterCursor } from "./zip-cursor.mjs"
 import { shouldMarkZipHandled } from "./historical-zip-eligibility.mjs";
 import { autoZipCandidates } from "./auto-zip-candidates.mjs";
 import { nextZipAutoRetry, pendingZipCandidates } from "./auto-zip-retry.mjs";
+import { observePullRequest } from "./pr-hook.mjs";
 import { freshZipCandidates } from "./fresh-zip-candidates.mjs";
 import { rememberCompletedAssistantZipMessages, eligibleLateZipMessageIds } from "./late-zip-eligibility.mjs";
 import { conversationLengthLimitPattern } from "./conversation-length-limit.mjs";
@@ -277,6 +278,7 @@ type HookProgress = {
   completed_at?: string;
   stage: string;
   stage_started_at: string;
+  pr?: string;
   zip?: string;
   zip_saved_at?: string;
   assistant_id?: string;
@@ -377,11 +379,11 @@ function hookTraceStats(events: HookTraceEvent[]): { lines: number; words: numbe
 
 let playNotification: (event: SoundEvent) => void = () => {};
 
-function startHookProgress(chatId: string, assistantId?: string): void {
+function startHookProgress(chatId: string, assistantId?: string, pr?: string): void {
   const now = new Date().toISOString();
   hookProgressByChat.set(chatId, { status: "running", started_at: now,
-    stage: "download", stage_started_at: now, assistant_id: assistantId });
-  recordHookTrace(chatId, "hook started", "Downloading assistant attachment");
+    pr, stage: pr ? "PR" : "download", stage_started_at: now, assistant_id: assistantId });
+  recordHookTrace(chatId, "hook started", pr ?? "Downloading assistant attachment");
 }
 function setHookStage(chatId: string, stage: string, zip?: string): void {
   const progress = hookProgressByChat.get(chatId);
@@ -530,6 +532,7 @@ type ChatHook = {
   clipboard_command: string[];
   build_command: string | null;
   stages: HookStage[];
+  prStages?: HookStage[];
   enabled: boolean;
 };
 
@@ -1041,6 +1044,7 @@ async function ensureHookSchema(sql: Sql): Promise<void> {
   `);
   // Keep existing installations compatible; this is a non-destructive additive migration.
   await sql.unsafe("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS build_command text DEFAULT 'wcc build'");
+  await sql.unsafe("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS pr_stages jsonb");
   await sql.unsafe("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS stages jsonb");
 }
 
@@ -1069,7 +1073,7 @@ function parseHookStages(raw: unknown, buildCommand: string | null): HookStage[]
 
 async function loadChatHook(sql: Sql, chatId: string): Promise<ChatHook | null> {
   const rows = await sql`
-    SELECT folder, child_folder, nix_flake, clipboard_command, enabled, build_command, stages
+    SELECT folder, child_folder, nix_flake, clipboard_command, enabled, build_command, stages, pr_stages
     FROM chat_hooks WHERE chat_id = ${chatId}::uuid
   `;
   if (!rows.length) return null;
@@ -1083,6 +1087,7 @@ async function loadChatHook(sql: Sql, chatId: string): Promise<ChatHook | null> 
     nix_flake: Boolean(row.nix_flake),
     clipboard_command: Array.isArray(command) && command.length ? command : ["wl-paste", "-n"],
     build_command: row.build_command == null ? null : String(row.build_command),
+    prStages: row.pr_stages == null ? undefined : parseHookStages(row.pr_stages, null),
     stages: parseHookStages(row.stages, row.build_command),
     enabled: Boolean(row.enabled),
   };
@@ -3517,11 +3522,16 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
   throw new Error("send: report remained in composer after 3 submit attempts; not confirmed sent");
 }
 
-async function runHookForZip(
+async function runHookForZip(page: Page, chatId: string, hook: ChatHook, archive: string,
+  configPath: string, signal?: AbortSignal) {
+  return runHookPipeline(page, chatId, hook, archive, configPath, signal);
+}
+
+async function runHookPipeline(
   page: Page,
   chatId: string,
   hook: ChatHook,
-  archive: string,
+  archive: string | null,
   configPath: string,
   hookSignal?: AbortSignal,
 ) {
@@ -3544,92 +3554,93 @@ async function runHookForZip(
   }
   assertHookActive(hookSignal);
   const projectDir = resolveFromConfig(configPath, hook.folder);
-  await rememberHookArchive(path.join(projectDir, ".chatgpt-ctl-downloads"), chatId, archive);
-  await mkdir(projectDir, { recursive: true });
-  setHookStage(chatId, "extract", path.basename(archive));
-  const listing = await stageCommand(["unzip", "-Z1", archive], undefined, undefined, undefined, hookSignal);
-  if (listing.code !== 0) throw new Error(`cannot list ZIP entries: ${listing.stderr}`);
-  const entries = listing.stdout.split("\n").map((x) => x.trim()).filter(Boolean);
-  if (!entries.length) throw new Error("ZIP archive is empty");
-  for (const entry of entries) {
-    const normalized = path.posix.normalize(entry.replace(/\\/g, "/"));
-    if (normalized.startsWith("/") || normalized === ".." || normalized.startsWith("../") || normalized.includes("/../")) {
-      throw new Error(`unsafe ZIP entry rejected: ${entry}`);
-    }
-  }
-  const normalizedEntries = entries.map((entry) => path.posix.normalize(entry.replace(/\\/g, "/")));
-  const topLevel = new Set(normalizedEntries.map((entry) => entry.split("/")[0]).filter(Boolean));
-  const singleRoot = topLevel.size === 1 ? [...topLevel][0]! : null;
-  // Extract into a temporary sibling inside the project first, validate the
-  // materialized files, and only then publish them into the build tree.
-  // A successful `unzip` command alone does not prove that the configured
-  // child_folder received the expected new sources.
-  const flattenRoot = Boolean(singleRoot && normalizedEntries.some((entry) => entry.startsWith(`${singleRoot}/`)));
-  const stagedPaths = normalizedEntries
-    .map((entry) => flattenRoot && singleRoot
-      ? (entry === singleRoot ? "" : entry.startsWith(`${singleRoot}/`) ? entry.slice(singleRoot.length + 1) : entry)
-      : entry)
-    .filter(Boolean);
-  const stagedFiles = [...new Set(stagedPaths.filter((entry) => !entry.endsWith("/") && entry !== "."))];
-  const extractStarted = performance.now();
-  log.info(`[hook] extract START chat=${chatId} archive=${path.basename(archive)} destination=${projectDir} child_folder=${hook.child_folder || "."} zip_entries=${entries.length} flattened_root=${flattenRoot ? singleRoot : "none"}`);
-  const staging = await mkdtemp(path.join(projectDir, ".chatgpt-ctl-hook-unzip-"));
-  try {
-    const extract = await stageCommand(["unzip", "-o", "-q", archive, "-d", staging], undefined, undefined, undefined, hookSignal);
-    if (extract.code !== 0) throw new Error(`ZIP extraction failed: ${extract.stderr}`);
-    const extractedRoot = flattenRoot && singleRoot ? path.join(staging, singleRoot) : staging;
-    const toHash = [
-      "package.json", "ctl/Cargo.toml", "ctl/src/main.rs", "src/index.ts", "flake.nix",
-      ...stagedFiles,
-    ].filter((item, index, all) => all.indexOf(item) === index && stagedFiles.includes(item)).slice(0, 8);
-    const expectedHashes = new Map<string, string>();
-    for (const entry of toHash) {
-      const source = path.resolve(extractedRoot, entry);
-      const relative = path.relative(extractedRoot, source);
-      if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error(`unsafe extracted path: ${entry}`);
-      const content = await readFile(source);
-      expectedHashes.set(entry, createHash("sha256").update(content).digest("hex"));
-    }
-    assertHookActive(hookSignal);
-    await mergeDirectoryContents(extractedRoot, projectDir);
-    assertHookActive(hookSignal);
-    // Verify the exact bytes of representative source files before build.
-    // This detects an incorrect extraction root or merge silently writing
-    // sources elsewhere, which can otherwise look like a stale build.
-    for (const [entry, digest] of expectedHashes) {
-      const written = await readFile(path.resolve(projectDir, entry));
-      if (createHash("sha256").update(written).digest("hex") !== digest) {
-        throw new Error(`extracted file verification failed: ${entry}`);
+  const archiveFiles: string[] = [];
+  if (archive !== null) {
+    await rememberHookArchive(path.join(projectDir, ".chatgpt-ctl-downloads"), chatId, archive);
+    await mkdir(projectDir, { recursive: true });
+    setHookStage(chatId, "extract", path.basename(archive));
+    const listing = await stageCommand(["unzip", "-Z1", archive], undefined, undefined, undefined, hookSignal);
+    if (listing.code !== 0) throw new Error(`cannot list ZIP entries: ${listing.stderr}`);
+    const entries = listing.stdout.split("\n").map((x) => x.trim()).filter(Boolean);
+    if (!entries.length) throw new Error("ZIP archive is empty");
+    for (const entry of entries) {
+      const normalized = path.posix.normalize(entry.replace(/\\/g, "/"));
+      if (normalized.startsWith("/") || normalized === ".." || normalized.startsWith("../") || normalized.includes("/../")) {
+        throw new Error(`unsafe ZIP entry rejected: ${entry}`);
       }
     }
-    recordHookTrace(chatId, "hook stage completed", `extract: ${stagedFiles.length} files, ${expectedHashes.size} verified`, performance.now() - extractStarted);
-    log.info(`[hook] extract FINISHED chat=${chatId} archive=${path.basename(archive)} destination=${projectDir} files=${stagedFiles.length} verified=${expectedHashes.size} duration_ms=${Math.round(performance.now() - extractStarted)}`);
-  } catch (error) {
-    log.error(`[hook] extract FAILED chat=${chatId} archive=${path.basename(archive)} destination=${projectDir}: ${String(error)}`);
-    throw error;
-  } finally {
-    await rm(staging, { recursive: true, force: true });
-  }
+    const normalizedEntries = entries.map((entry) => path.posix.normalize(entry.replace(/\\/g, "/")));
+    const topLevel = new Set(normalizedEntries.map((entry) => entry.split("/")[0]).filter(Boolean));
+    const singleRoot = topLevel.size === 1 ? [...topLevel][0]! : null;
+    // Extract into a temporary sibling inside the project first, validate the
+    // materialized files, and only then publish them into the build tree.
+    // A successful `unzip` command alone does not prove that the configured
+    // child_folder received the expected new sources.
+    const flattenRoot = Boolean(singleRoot && normalizedEntries.some((entry) => entry.startsWith(`${singleRoot}/`)));
+    const stagedPaths = normalizedEntries
+      .map((entry) => flattenRoot && singleRoot
+        ? (entry === singleRoot ? "" : entry.startsWith(`${singleRoot}/`) ? entry.slice(singleRoot.length + 1) : entry)
+        : entry)
+      .filter(Boolean);
+    const stagedFiles = [...new Set(stagedPaths.filter((entry) => !entry.endsWith("/") && entry !== "."))];
+    const extractStarted = performance.now();
+    log.info(`[hook] extract START chat=${chatId} archive=${path.basename(archive)} destination=${projectDir} child_folder=${hook.child_folder || "."} zip_entries=${entries.length} flattened_root=${flattenRoot ? singleRoot : "none"}`);
+    const staging = await mkdtemp(path.join(projectDir, ".chatgpt-ctl-hook-unzip-"));
+    try {
+      const extract = await stageCommand(["unzip", "-o", "-q", archive, "-d", staging], undefined, undefined, undefined, hookSignal);
+      if (extract.code !== 0) throw new Error(`ZIP extraction failed: ${extract.stderr}`);
+      const extractedRoot = flattenRoot && singleRoot ? path.join(staging, singleRoot) : staging;
+      const toHash = [
+        "package.json", "ctl/Cargo.toml", "ctl/src/main.rs", "src/index.ts", "flake.nix",
+        ...stagedFiles,
+      ].filter((item, index, all) => all.indexOf(item) === index && stagedFiles.includes(item)).slice(0, 8);
+      const expectedHashes = new Map<string, string>();
+      for (const entry of toHash) {
+        const source = path.resolve(extractedRoot, entry);
+        const relative = path.relative(extractedRoot, source);
+        if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error(`unsafe extracted path: ${entry}`);
+        const content = await readFile(source);
+        expectedHashes.set(entry, createHash("sha256").update(content).digest("hex"));
+      }
+      assertHookActive(hookSignal);
+      await mergeDirectoryContents(extractedRoot, projectDir);
+      assertHookActive(hookSignal);
+      // Verify the exact bytes of representative source files before build.
+      // This detects an incorrect extraction root or merge silently writing
+      // sources elsewhere, which can otherwise look like a stale build.
+      for (const [entry, digest] of expectedHashes) {
+        const written = await readFile(path.resolve(projectDir, entry));
+        if (createHash("sha256").update(written).digest("hex") !== digest) {
+          throw new Error(`extracted file verification failed: ${entry}`);
+        }
+      }
+      recordHookTrace(chatId, "hook stage completed", `extract: ${stagedFiles.length} files, ${expectedHashes.size} verified`, performance.now() - extractStarted);
+      log.info(`[hook] extract FINISHED chat=${chatId} archive=${path.basename(archive)} destination=${projectDir} files=${stagedFiles.length} verified=${expectedHashes.size} duration_ms=${Math.round(performance.now() - extractStarted)}`);
+    } catch (error) {
+      log.error(`[hook] extract FAILED chat=${chatId} archive=${path.basename(archive)} destination=${projectDir}: ${String(error)}`);
+      throw error;
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
 
-  const buildDir = path.resolve(projectDir, hook.child_folder || ".");
+    for (const entry of [...new Set(stagedPaths)]) {
+      if (!entry || entry === "." || entry.endsWith("/")) continue;
+      const absolute = path.resolve(projectDir, entry);
+      const relative = path.relative(projectDir, absolute);
+      if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error(`unsafe staged archive path rejected: ${entry}`);
+      // Keep deleted paths: Git may need to stage their removal.
+      archiveFiles.push(relative.split(path.sep).join("/"));
+    }
+
+  }
+  const buildDir = archive === null ? projectDir : path.resolve(projectDir, hook.child_folder || ".");
   const buildRelative = path.relative(projectDir, buildDir);
   if (buildRelative.startsWith("..") || path.isAbsolute(buildRelative)) {
     throw new Error(`hook child_folder escapes project folder: ${hook.child_folder}`);
   }
   if (!(await lstat(buildDir).catch(() => null))?.isDirectory()) {
-    throw new Error(`hook build directory does not exist after ZIP extraction: ${buildDir}`);
+    throw new Error(`hook build directory does not exist: ${buildDir}`);
   }
-  log.info(`[hook] build sources ready chat=${chatId} project=${projectDir} cwd=${buildDir} archive=${path.basename(archive)}`);
-  const archiveFiles: string[] = [];
-  for (const entry of [...new Set(stagedPaths)]) {
-    if (!entry || entry === "." || entry.endsWith("/")) continue;
-    const absolute = path.resolve(projectDir, entry);
-    const relative = path.relative(projectDir, absolute);
-    if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error(`unsafe staged archive path rejected: ${entry}`);
-    // Keep deleted paths: Git may need to stage their removal.
-    archiveFiles.push(relative.split(path.sep).join("/"));
-  }
-
   // Query Git's *own* index + exclude engine. Unlike git check-ignore followed
   // by git add, this also handles ignored parent directories and nested rules.
   // Tracked files stay eligible even if a new ignore rule matches them.
@@ -3660,11 +3671,11 @@ async function runHookForZip(
   const hookDefaults = (await loadConfig(configPath)).hooks;
   const defaultBuildCommand = hookDefaults?.default_build_command?.trim() || "wcc build -o";
   const failureReportMaxChars = Math.max(1024, Math.min(24000, hookDefaults?.failure_report_max_chars ?? 6500));
-  const stages = hook.stages;
+  const stages = archive === null ? hook.prStages! : hook.stages;
   for (let index = 0; index < stages.length; index++) {
     assertHookActive(hookSignal);
     const stage = stages[index]!;
-    const label = `${index + 1}/${stages.length} ${stage.type}`;
+    const label = `${index + 1}/${stages.length} ${archive === null ? "PR" : stage.type}`;
     const started = performance.now();
     setHookStage(chatId, label);
     log.info(`[hook] stage START chat=${chatId} stage=${label} cwd=${stage.type === "custom" || stage.type === "build" ? buildDir : projectDir}`);
@@ -3683,7 +3694,7 @@ async function runHookForZip(
       const command = useNixFlake
         ? ["nix", "develop", buildDir, "-c", "sh", "-lc", shellCommand]
         : ["sh", "-lc", shellCommand];
-      log.info(`[hook] command START chat=${chatId} stage=${label} nix_flake=${useNixFlake} command=${JSON.stringify(command)} archive=${path.basename(archive)}`);
+      log.info(`[hook] command START chat=${chatId} stage=${label} nix_flake=${useNixFlake} command=${JSON.stringify(command)} source=${archive ? path.basename(archive) : "PR"}`);
       const result = await stageCommand(command, buildDir, undefined, undefined, hookSignal);
       recordHookTrace(chatId, "hook command finished", `${label} exit [${result.code}]`, performance.now() - started);
       log.info(`[hook] command FINISHED chat=${chatId} stage=${label} exit=${result.code} duration_ms=${Math.round(performance.now() - started)}${result.stderr ? ` stderr=${result.stderr.slice(-1000)}` : ""}`);
@@ -5807,8 +5818,8 @@ async function createContinuationArchive(configPath: string, hook: ChatHook): Pr
 }
 
 async function transferContinuationHook(sql: Sql, previousId: string, nextId: string): Promise<void> {
-  await sql`INSERT INTO chat_hooks (chat_id, folder, child_folder, nix_flake, clipboard_command, build_command, stages, enabled)
-    SELECT ${nextId}::uuid, folder, child_folder, nix_flake, clipboard_command, build_command, stages, enabled
+  await sql`INSERT INTO chat_hooks (chat_id, folder, child_folder, nix_flake, clipboard_command, build_command, stages, pr_stages, enabled)
+    SELECT ${nextId}::uuid, folder, child_folder, nix_flake, clipboard_command, build_command, stages, pr_stages, enabled
     FROM chat_hooks WHERE chat_id=${previousId}::uuid
     ON CONFLICT (chat_id) DO NOTHING`;
 }
@@ -6028,6 +6039,59 @@ async function watch(cfg: Config, configPath: string) {
   const pendingHookMessages = new Map<string, Map<string, number>>();
   // Multiple open panes can show the same conversation. Never run its hook twice concurrently.
   const activeHookChats = new Set<string>();
+  const prPolls = new Map<string, { folder: string; next: number; cursor?: number }>();
+  async function pollPullRequest(page: Page, chat: ScrapedChat, hook: ChatHook) {
+    const id = chat.id;
+    if (!hook.prStages?.length) { prPolls.delete(id); return; }
+    if (activeHookChats.has(id) || rescanHookQuarantine.has(id)) return;
+    const folder = resolveFromConfig(configPath, hook.folder);
+    const previous = prPolls.get(id);
+    const poll = previous?.folder === folder ? previous : { folder, next: 0, cursor: undefined };
+    if (Date.now() < poll.next) return;
+    poll.next = Date.now() + 30000;
+    prPolls.set(id, poll);
+    let pr: string | undefined;
+    try {
+      const result = await commandOutput(["gh", "pr", "list", "--state", "all", "--limit", "1",
+        "--json", "number,state,url"], folder, undefined, 15000);
+      if (result.code !== 0) throw new Error(result.stderr || "gh pr list failed");
+      if (prPolls.get(id) !== poll || activeHookChats.has(id) || rescanHookQuarantine.has(id)
+          || normalizeUuid(page.url()) !== id) return;
+      const observed = observePullRequest(poll.cursor, JSON.parse(result.stdout));
+      if (observed.pr) {
+        const current = await loadChatHook(sql, id);
+        if (!current?.enabled || current.folder !== hook.folder || current.child_folder !== hook.child_folder ||
+            JSON.stringify(current.prStages) !== JSON.stringify(hook.prStages) ||
+            activeHookChats.has(id) || rescanHookQuarantine.has(id) || pagesReadingAttachmentHistory.has(page) ||
+            normalizeUuid(page.url()) !== id) return;
+      }
+      poll.cursor = observed.cursor;
+      pr = observed.pr;
+    } catch (error) {
+      log.warn(`[hook] PR check failed chat=${id}: ${formatError(error)}`);
+      return;
+    }
+    if (!pr) return;
+    const execution = createHookExecution(id);
+    runningHooks.set(id, execution);
+    activeHookChats.add(id);
+    const assistant = latestAssistantFromMessages(chat.messages)?.id;
+    try {
+      answerSounds.transition(id, assistant);
+      startHookProgress(id, assistant, pr);
+      await runHookPipeline(page, id, hook, null, configPath, execution.controller.signal);
+    } catch (error) {
+      finishHookProgress(id, execution.controller.signal.aborted ? "aborted" : "failed", error);
+      log.error(`[hook] PR pipeline failed chat=${id}: ${formatError(error)}`);
+    } finally {
+      await hookStateWrites.get(id);
+      if (runningHooks.get(id) === execution) {
+        runningHooks.delete(id);
+        activeHookChats.delete(id);
+      }
+      execution.finish();
+    }
+  }
   const runningHooks = new Map<string, RunningHook>();
   const hookCheckedAssistantByChat = new Map<string, string>();
   const retryClickCooldowns = new Map<string, number>();
@@ -6519,7 +6583,9 @@ async function watch(cfg: Config, configPath: string) {
               retryClickCooldowns.delete(chat.id);
             }
 
+            if (!hook?.enabled) prPolls.delete(chat.id);
             if (hook && hook.enabled) {
+              if (chat.tailMounted && !chat.isStreaming) await pollPullRequest(page, chat, hook);
               const targets = await findZipTargets(page);
               // File browsing traverses older messages while the polling loop is
               // active. Record what appeared, but never auto-run a hook for it.
