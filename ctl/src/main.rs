@@ -323,7 +323,7 @@ enum HookAction {
     Pr {
         #[arg(allow_hyphen_values = true)]
         chat: String,
-        /// Use build for a verified squash merge. Custom-only stages skip automatic merge.
+        /// Use build, build@nix or build@no-nix for a verified squash merge. Custom-only stages skip automatic merge.
         #[arg(long = "stage", value_name = "COMMAND", conflicts_with = "disable")]
         stages: Vec<String>,
         /// Remove only the PR pipeline
@@ -931,8 +931,12 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
                 anyhow::bail!("empty PR stage");
             }
             let pipeline = (!disable).then(|| serde_json::Value::Array(stages.iter()
-                .map(|cmd| if cmd == "build" { serde_json::json!({"type":"build"}) }
-                    else { serde_json::json!({"type":"custom","command":cmd,"nix_flake":false}) })
+                .map(|cmd| match cmd.trim() {
+                    "build" => serde_json::json!({"type":"build"}),
+                    "build@nix" => serde_json::json!({"type":"build","nix_flake":true}),
+                    "build@no-nix" => serde_json::json!({"type":"build","nix_flake":false}),
+                    _ => serde_json::json!({"type":"custom","command":cmd,"nix_flake":false}),
+                })
                 .collect()));
             if client.execute("UPDATE chat_hooks SET pr_stages=$2, updated_at=now() WHERE chat_id=$1", &[&id, &pipeline]).await? == 0 {
                 anyhow::bail!("configure the project folder with hook set first");
