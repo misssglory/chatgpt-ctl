@@ -10,7 +10,7 @@ export function installCodeRunnerButtons(theme = {}) {
 
   const shellState=()=>w.__ctlShellState?.url===location.href?w.__ctlShellState:null;
   const refreshShellButton=root=>{const b=root.querySelector('[data-ctl-session-run]');if(!b)return;const state=shellState();b.hidden=!(state?.configured||state?.active||state?.starting)&&!b.dataset.ctlRunning;if(!b.dataset.ctlRunning){const glyph=state?.nix?'❄':'$_';if(b.textContent!==glyph)b.textContent=glyph;b.title=`Run in persistent ${state?.nix?'Nix':'Bash'} session (wait for hook and FIFO; Ctrl+Enter)`;}};
-  const originalCodeOf = root => root.querySelector('pre code, [data-code-block-content] code, .chatgpt-code-scrollport code, :scope > code, code[class*="language-"]');
+  const originalCodeOf = root => root.querySelector('pre code, [data-code-block-source] code, [data-code-block-content] code, .chatgpt-code-scrollport code, :scope > code, code[class*="language-"]');
   const canonicalLanguage = raw => /^(bash|sh|shell|zsh)$/i.test(raw) ? 'bash' : /^sql$/i.test(raw) ? 'sql' : /^(python|py|python3)$/i.test(raw) ? 'python' : null;
   const languageLabel = root => {
     const toolbar = root.querySelector('[data-code-block-controls="true"]');
@@ -124,7 +124,7 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-sql-target] button {color:inherit;background:#000;border:0;padding:2px 4px;cursor:pointer;font:inherit;min-width:0!important;min-height:0!important;}
 
       [data-ctl-code-language] {background:${theme.background ?? "#000000"}!important;border:${theme.border_width ?? 1}px solid var(--ctl-code-border)!important;border-radius:8px;box-sizing:border-box;}
-      [data-ctl-code-language] pre, [data-ctl-code-language] [data-code-block-content], [data-ctl-code-language] [data-code-block-controls],
+      [data-ctl-code-language] pre, [data-ctl-code-language] [data-code-block-source], [data-ctl-code-language] [data-code-block-content], [data-ctl-code-language] [data-code-block-controls],
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls]),
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::before,
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::after {background:${theme.background ?? "#000000"}!important;}
@@ -331,7 +331,7 @@ export function installCodeRunnerButtons(theme = {}) {
   function renderRestoreProgress() {
     const el=composer();
     if(draftExpected.length && !draftError){const ready=new Set(readyDraftFiles());const done=draftExpected.filter(n=>ready.has(n)).length;if(draftBusy||done<draftExpected.length){restoreStatus={label:'Loading files',done,total:draftExpected.length,error:false};}else{if(restoreStatus.label==='Loading files')restoreStatus={label:'',done:0,total:0,error:false};draftExpected=[];}}
-    const form=el?.closest('[data-chatgpt-composer], form');
+    const form=el?.closest('[data-chatgpt-composer],[data-codex-composer-root], form');
     const picker=[...(form?.querySelectorAll('button[aria-label="Select ChatGPT model"],button[data-composer-navigation-target="reasoning"],button[aria-label*="thinking effort" i],button[aria-label*="reasoning effort" i],button[data-testid="model-switcher-dropdown-button"]')||[])].find(visibleControl);
     let badge=document.getElementById('ctl-output-progress');
     const runs=[...activeRuns.values()].filter(r=>r.pageUrl===location.href), executing=runs.filter(r=>r.startedMs), waiting=runs.length-executing.length;
@@ -414,7 +414,7 @@ export function installCodeRunnerButtons(theme = {}) {
   let draftRevision=0, preparedSelection=null, draftExpected=[];
   const filePattern=/^(run_[a-zA-Z0-9_-]+)-(stdout|stderr|output)(?:\(\d+(?:-\d+)?\))?\.txt$/;
   const canonicalFile=n=>n.replace(/\(\d+(?:-\d+)?\)(?=\.txt$)/, "");
-  const draftScope=()=>composer()?.closest('[data-chatgpt-composer],form');
+  const draftScope=()=>composer()?.closest('[data-chatgpt-composer],[data-codex-composer-root],form');
   const draftFiles=()=>[...(draftScope()?.querySelectorAll('button[aria-label^="Remove "]')||[])].map(e=>e.getAttribute('aria-label').slice(7));
   const selectedRows=rows=>rows.map(r=>({runId:r.runId,stdout:!!r.includeStdout,stderr:!!r.includeStderr})).filter(r=>r.stdout||r.stderr);
   const expectedFiles=rows=>rows.flatMap(r=>{const streams=['stdout','stderr'].filter(k=>r[k==='stdout'?'includeStdout':'includeStderr']&&r[k]?.bytes>0);return streams.length&&(theme.always_attach_files!==false||streams.reduce((n,k)=>n+r[k].bytes,0)>12000)?[`${r.runId}-${streams.length===2?'output':streams[0]}.txt`]:[];});

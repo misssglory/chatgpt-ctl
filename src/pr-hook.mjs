@@ -14,7 +14,7 @@ export function pullLinks(message) {
 
 const busy = new Set();
 
-export async function buildAndMerge(pr, folder, run, stage, build) {
+export async function buildAndMerge(pr, folder, run, stage, build, observe = () => {}, afterMerge) {
   const git = (...args) => run(['git', ...args], folder);
   const root = (await git('rev-parse','--show-toplevel')).trim();
   if (busy.has(root)) throw new Error('Another PR build is using '+root);
@@ -36,8 +36,10 @@ export async function buildAndMerge(pr, folder, run, stage, build) {
       if (!/^[0-9a-f]{40}$/.test(sha) || data.headRefOid !== sha) throw new Error('PR head changed during build');
     }
     verify(info);
+    observe(info);
     stage('PR checkout');
     const branch = (await git('branch','--show-current')).trim();
+    if (afterMerge && branch !== 'main') throw new Error('Post-merge commands require main checked out before building');
     const original = (await git('rev-parse','HEAD')).trim();
     if ((await git('status','--porcelain','--untracked-files=no')).trim())
       throw new Error('Commit or stash tracked changes in '+root+' before building a PR');
@@ -71,6 +73,7 @@ export async function buildAndMerge(pr, folder, run, stage, build) {
       await gh('ready',pr);
       const ready = await view();
       verify(ready);
+      observe(ready);
       if (ready.isDraft) throw new Error('GitHub still reports a draft');
     }
     stage('PR merge');
@@ -78,11 +81,44 @@ export async function buildAndMerge(pr, folder, run, stage, build) {
     if ((await view()).state !== 'MERGED') throw new Error('GitHub has not confirmed the merge');
     stage('Sync main');
     try {
-      if (branch === 'main' && (await git('branch','--show-current')).trim() === 'main')
+      const onMain = branch === 'main' && (await git('branch','--show-current')).trim() === 'main';
+      if (afterMerge && !onMain) throw new Error('Checkout changed before sync');
+      if (onMain)
         await git('pull','--ff-only','--no-rebase','origin','main');
       else await git('fetch','origin','main');
     } catch (error) {
       throw new Error('PR #'+number+' merged, but local main sync failed: '+error);
     }
+    if (afterMerge) {
+      stage('PR after-merge');
+      try { await afterMerge(folder); }
+      catch (error) { throw new Error('PR #'+number+' merged, but post-merge command failed: '+error); }
+    }
   } finally { busy.delete(root); }
+}
+
+// Older watchers stored gh's view response only in the stage trace. Restrict
+// recovery to the matching run and command, never JSON printed by build scripts.
+export function failedPrRevision(progress, events) {
+  if (progress?.status !== 'failed' || !progress.pr) return;
+  if (progress.revision) return progress.revision;
+  let viewing = false;
+  for (const event of events) {
+    if (event.run_started_at !== progress.started_at || event.stage !== 'PR') continue;
+    if (event.label === 'command') viewing = event.detail.startsWith('gh pr view '+progress.pr+' --json ');
+    if (viewing && event.label === 'stdout') {
+      try {
+        const info = JSON.parse(event.detail);
+        if (info.state === 'OPEN' && /^[a-f0-9]{40}$/.test(info.headRefOid) && typeof info.isDraft === 'boolean')
+          return {headRefOid:info.headRefOid,isDraft:info.isDraft};
+      } catch { return; }
+      return;
+    }
+  }
+}
+
+export function changedPrRevision(previous, current) {
+  if (!previous || current?.state !== 'OPEN' || !/^[a-f0-9]{40}$/.test(current.headRefOid) ||
+      typeof current.isDraft !== 'boolean') return false;
+  return previous.headRefOid !== current.headRefOid || (previous.isDraft && !current.isDraft);
 }

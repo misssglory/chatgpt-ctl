@@ -33,7 +33,7 @@ import { zipTargetsAfterCursor, zipTargetIsAfterCursor } from "./zip-cursor.mjs"
 import { shouldMarkZipHandled } from "./historical-zip-eligibility.mjs";
 import { autoZipCandidates } from "./auto-zip-candidates.mjs";
 import { nextZipAutoRetry, pendingZipCandidates } from "./auto-zip-retry.mjs";
-import { buildAndMerge, pullLinks } from "./pr-hook.mjs";
+import { buildAndMerge, pullLinks, failedPrRevision, changedPrRevision, type PrRevision } from "./pr-hook.mjs";
 import { freshZipCandidates } from "./fresh-zip-candidates.mjs";
 import { rememberCompletedAssistantZipMessages, eligibleLateZipMessageIds } from "./late-zip-eligibility.mjs";
 import { conversationLengthLimitPattern } from "./conversation-length-limit.mjs";
@@ -280,6 +280,7 @@ type HookProgress = {
   stage: string;
   stage_started_at: string;
   pr?: string;
+  revision?: PrRevision;
   zip?: string;
   zip_saved_at?: string;
   assistant_id?: string;
@@ -524,7 +525,7 @@ function openDb(cfg: Config): Sql {
   return postgres(url, { max: 4, idle_timeout: 20 });
 }
 
-type HookStage = { type: "build" | "git-add" | "git-commit" | "custom"; command?: string; nix_flake?: boolean };
+type HookStage = { type: "build" | "git-add" | "git-commit" | "custom" | "after-merge"; command?: string; nix_flake?: boolean };
 
 type ChatHook = {
   folder: string;
@@ -1058,11 +1059,12 @@ async function ensureHookSchema(sql: Sql): Promise<void> {
     chat_id uuid REFERENCES chats(id) ON DELETE CASCADE, message_id uuid, question_id uuid,
     url text, state text NOT NULL DEFAULT 'UNKNOWN', checked_at timestamptz, claimed boolean DEFAULT false,
     PRIMARY KEY (chat_id,message_id,url))`;
+  await sql`ALTER TABLE chat_pull_requests ADD COLUMN IF NOT EXISTS retry_key text`;
   await sql.unsafe("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS pr_stages jsonb");
   await sql.unsafe("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS stages jsonb");
 }
 
-function parseHookStages(raw: unknown, buildCommand: string | null): HookStage[] {
+function parseHookStages(raw: unknown, buildCommand: string | null, pr = false): HookStage[] {
   const decoded = typeof raw === "string" ? JSON.parse(raw) : raw;
   // NULL means a pre-pipeline hook: migrate its behavior to build + git-add.
   if (decoded == null) return [
@@ -1072,14 +1074,14 @@ function parseHookStages(raw: unknown, buildCommand: string | null): HookStage[]
   if (!Array.isArray(decoded)) throw new Error("hook stages must be a JSON array");
   return decoded.map((step, index) => {
     if (!step || typeof step !== "object" ||
-      !["build", "git-add", "git-commit", "custom"].includes(step.type) ||
-      (step.type === "custom" && (typeof step.command !== "string" || !step.command.trim())) ||
+      (!["build", "git-add", "git-commit", "custom"].includes(step.type) && !(pr && step.type === "after-merge")) ||
+      ((step.type === "custom" || step.type === "after-merge") && (typeof step.command !== "string" || !step.command.trim())) ||
       (step.nix_flake !== undefined && (typeof step.nix_flake !== "boolean" || !["build", "custom"].includes(step.type)))) {
       throw new Error(`invalid hook stage at index ${index}`);
     }
     return {
       type: step.type,
-      ...(step.type === "custom" ? { command: step.command } : {}),
+      ...((step.type === "custom" || step.type === "after-merge") ? { command: step.command } : {}),
       ...(step.nix_flake !== undefined ? { nix_flake: step.nix_flake } : {}),
     } as HookStage;
   });
@@ -1101,7 +1103,7 @@ async function loadChatHook(sql: Sql, chatId: string): Promise<ChatHook | null> 
     nix_flake: Boolean(row.nix_flake),
     clipboard_command: Array.isArray(command) && command.length ? command : ["wl-paste", "-n"],
     build_command: row.build_command == null ? null : String(row.build_command),
-    prStages: row.pr_stages == null ? undefined : parseHookStages(row.pr_stages, null),
+    prStages: row.pr_stages == null ? undefined : parseHookStages(row.pr_stages, null, true),
     stages: parseHookStages(row.stages, row.build_command),
     enabled: Boolean(row.enabled),
   };
@@ -2390,11 +2392,16 @@ async function indexPullRequests(sql: Sql, chat: ScrapedChat) {
   for (const {url} of stale) void refreshPrState(sql,chat.id,url);
 }
 
+const prObservations = new Map<string,PrRevision & {state:string; checked:number}>();
 async function refreshPrState(sql:Sql, id:string, url:string) {
+  const checked = Date.now();
   try {
-    const result = await commandOutput(["gh","pr","view",url,"--json","state","--jq",".state"],undefined,undefined,15000);
-    const state = result.stdout.trim();
-    if (result.code || !["OPEN","MERGED","CLOSED"].includes(state)) throw new Error(result.stderr || "invalid PR state");
+    const result = await commandOutput(["gh","pr","view",url,"--json","state,headRefOid,isDraft"],undefined,undefined,15000);
+    if (result.code) throw new Error(result.stderr || "gh pr view failed");
+    const {state,headRefOid,isDraft} = JSON.parse(result.stdout);
+    if (!["OPEN","MERGED","CLOSED"].includes(state)) throw new Error("invalid PR state");
+    if (checked < (prObservations.get(id+url)?.checked ?? 0)) return;
+    prObservations.set(id+url,{state,headRefOid,isDraft,checked});
     await sql`UPDATE chat_pull_requests SET state=${state}, checked_at=now()
       WHERE chat_id=${id} AND url=${url} AND state <> 'MERGED'`;
   } catch (error) {
@@ -3470,12 +3477,7 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
     await page.evaluate(() => (window as any).__ctlSuspendDelayedDraft?.());
   }
   if (files.length > 0) {
-    const fileInput = page.locator(
-      'input[type="file"][aria-label="Attach files" i], ' +
-      'input[type="file"]:not([capture]):not([accept*="image" i]):not([accept*="video" i])'
-    ).first();
-    if (!(await fileInput.count())) throw new Error("send: could not find ChatGPT's file upload input");
-    await fileInput.setInputFiles(files);
+    await attachComposerFiles(page,files);
     // Wait for the UI to recognize the attachment; don't scrape chat history.
     // A fixed delay alone can cause the Send button to fire before upload.
     await page.waitForTimeout(1000);
@@ -3493,7 +3495,7 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
   const sendButtonSelector = 'button[data-testid="send-button"], button[aria-label="Send message" i], button[aria-label="Send" i], button[data-composer-navigation-target="send"]';
   // Never click a Send control belonging to an unrelated mounted composer.
   // ChatGPT may render multiple visible editor surfaces (side panels included).
-  const form = composer.locator('xpath=ancestor::form[1]');
+  const form = composer.locator('xpath=ancestor::*[self::form or @data-codex-composer-root][1]');
   const scopedSend = form.locator(sendButtonSelector).filter({ visible: true });
   const fallbackSend = page.locator(sendButtonSelector).filter({ visible: true });
   const chooseSendButton = async () => {
@@ -3595,6 +3597,61 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
   throw new Error("send: report remained in composer after 3 submit attempts; not confirmed sent");
 }
 
+// Codex exposes a drop target instead of a persistent file input. Use a
+// browser-created FileList so binary files keep their MIME type and bytes.
+async function attachComposerFiles(page: Page, files: string[]) {
+  const url = page.url();
+  const root = page.locator('[data-codex-composer-root]:visible,form[data-chatgpt-composer]:visible')
+    .filter({has:page.locator('[data-composer-markdown]:visible,#prompt-textarea:visible')}).last();
+  const scoped = await root.count() > 0;
+  const codex = scoped && await root.evaluate(el=>el.hasAttribute("data-codex-composer-root"));
+  const names = files.map(file=>path.basename(file));
+  const existing = scoped ? await root.locator('button[aria-label^="Remove "]')
+    .evaluateAll(buttons=>buttons.map(b=>b.getAttribute("aria-label")!.slice(7))) : [];
+  const missing = files.filter((_,i)=>!existing.includes(names[i]!));
+  if (!missing.length) return;
+  const selector='input[type="file"][aria-label="Attach files" i], input[type="file"]:not([capture]):not([accept*="image" i]):not([accept*="video" i])';
+  const local = root.locator(selector);
+  const input = scoped && (codex || await local.count()) ? local.first() :
+    page.locator(selector).first();
+  if (page.url() !== url) throw new Error("Attachment destination changed");
+  if (await input.count()) {
+    await input.setInputFiles(missing);
+  } else if (codex) {
+    // A temporary input lets Playwright load the actual files without copying
+    // them into a base64 string or mutating the site's own controls.
+    const transfer = await root.evaluateHandle(el=>{
+      const input=document.createElement("input");
+      input.type="file"; input.multiple=true; input.hidden=true;
+      el.appendChild(input);
+      return input;
+    });
+    try {
+      await transfer.setInputFiles(missing);
+      await transfer.evaluate((input,expectedUrl)=>{
+        const scope=input.closest('[data-codex-composer-root]');
+        const target=scope?.querySelector('[data-codex-composer-reference-drop-target]') ||
+          scope?.querySelector('[data-codex-composer]');
+        if(location.href!==expectedUrl || !target?.isConnected || !target.getClientRects().length)
+          throw new Error("Codex attachment target unavailable");
+        const dataTransfer=new DataTransfer();
+        for(const file of Array.from(input.files || [])) dataTransfer.items.add(file);
+        for(const type of ["dragenter","dragover","drop"])
+          target.dispatchEvent(new DragEvent(type,{bubbles:true,cancelable:true,dataTransfer}));
+      },url);
+    } finally {
+      await transfer.evaluate(input=>input.remove()).catch(()=>{});
+      await transfer.dispose();
+    }
+  } else throw new Error("send: could not find ChatGPT's file upload input");
+  if (codex) {
+    for(const name of names) {
+      await root.getByRole("button",{name:"Remove "+name,exact:true}).waitFor({state:"attached",timeout:15000});
+    }
+  }
+  if(page.url()!==url) throw new Error("Attachment destination changed");
+}
+
 async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr: string,
   configPath: string, signal: AbortSignal) {
   if (!hook.enabled || !hook.prStages?.length) throw new Error("Enable the PR hook first");
@@ -3602,11 +3659,14 @@ async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr:
   // Older ctl versions saved every PR token as a custom shell command.
   // Resolve build markers before inserting a default stage. Preserve the
   // original merge opt-in for command-only pipelines.
-  const legacy = hook.prStages.some(s=>s.command?.trim()==="gh-merge-latest -y");
-  const verified = legacy || hook.prStages.some(s=>s.type==="build");
+  const afterMerge = hook.prStages.filter(s=>s.type==="after-merge");
+  const checks = hook.prStages.filter(s=>s.type!=="after-merge");
+  const legacy = checks.some(s=>s.command?.trim()==="gh-merge-latest -y");
+  const verified = legacy || checks.some(s=>s.type==="build");
   const zipBuild = hook.stages.find(s=>s.type==="build");
   const stages: HookStage[] = [];
-  for (const stage of hook.prStages) {
+  if (afterMerge.length && !verified) throw new Error("Post-merge commands require a verified build");
+  for (const stage of checks) {
     const token = stage.command?.trim();
     if (token === "gh-merge-latest -y") continue;
     if (stage.type === "build" || token === "build" || token === "build@nix" || token === "build@no-nix") {
@@ -3638,7 +3698,16 @@ async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr:
       const current = await loadChatHook(sql,id);
       if (!current?.enabled || JSON.stringify(current)!==JSON.stringify(hook))
         throw new Error("Hook configuration changed during build");
-    });
+    },({headRefOid,isDraft})=>{
+      const progress=hookProgressByChat.get(id);
+      if (progress?.pr===pr) progress.revision={headRefOid,isDraft};
+    },afterMerge.length ? async dir=>{
+      assertHookActive(signal);
+      const current = await loadChatHook(sql,id);
+      if (!current?.enabled || JSON.stringify(current)!==JSON.stringify(hook))
+        throw new Error("Hook configuration changed before post-merge commands");
+      await runHookPipeline(page,id,{...hook,prStages:afterMerge},null,configPath,signal,dir);
+    } : undefined);
     await sql`UPDATE chat_pull_requests SET state='MERGED',checked_at=now() WHERE chat_id=${id} AND url=${pr}`;
     finishHookProgress(id,"completed");
   } else {
@@ -3797,13 +3866,12 @@ async function runHookPipeline(
   const defaultBuildCommand = hookDefaults?.default_build_command?.trim() || "wcc build -o";
   const failureReportMaxChars = Math.max(1024, Math.min(24000, hookDefaults?.failure_report_max_chars ?? 6500));
   const stages = archive === null ? hook.prStages! : hook.stages;
-  // Keep the original streams for this run. The popup timeline is bounded,
-  // may include earlier runs, and truncates long compiler output.
-  const prBuildLogs: string[] = [];
   for (let index = 0; index < stages.length; index++) {
     assertHookActive(hookSignal);
-    const stage = stages[index]!;
-    const label = `${index + 1}/${stages.length} ${archive === null ? "PR " : ""}${stage.type}`;
+    const configured = stages[index]!;
+    const postMerge = configured.type === "after-merge";
+    const stage: HookStage = postMerge ? {type:"custom",command:configured.command,nix_flake:false} : configured;
+    const label = `${index + 1}/${stages.length} ${archive === null ? "PR " : ""}${configured.type}`;
     const started = performance.now();
     setHookStage(chatId, label);
     log.info(`[hook] stage START chat=${chatId} stage=${label} cwd=${stage.type === "custom" || stage.type === "build" ? buildDir : projectDir}`);
@@ -3830,27 +3898,19 @@ async function runHookPipeline(
       assertHookActive(hookSignal);
       const isBuild = stage.type === "build" || shellCommand.trim() === hook.build_command?.trim() ||
         shellCommand.trim() === defaultBuildCommand || shellCommand.trim() === "wcc build -o";
-      const earlierBuildPassed = prBuildLogs.length > 0;
-      if (archive === null && (result.code !== 0 || isBuild)) {
-        prBuildLogs.push([`${label} · exit ${result.code}`,
-          result.stdout && "stdout\n" + result.stdout,
-          result.stderr && "stderr\n" + result.stderr,
-        ].filter(Boolean).join("\n"));
-      }
       if (result.code !== 0) {
-        if (stage.type === "build" || checkout) {
+        // Other stages still stop the pipeline and retain their popup trace.
+        if (stage.type === "build" || (checkout && !postMerge && isBuild)) {
           // `wcc build -o` prints the same clean output that wcc copies to the
           // clipboard. stdout is the primary source; stderr is only a fallback.
           // Never invoke wl-paste: its output is stale and can block on Wayland.
-          const diagnostic = (archive === null ? prBuildLogs.join("\n\n") : result.stdout || result.stderr) ||
+          const diagnostic = (archive === null ? [result.stdout,result.stderr].filter(Boolean).join("\n\n") : result.stdout || result.stderr) ||
             `build command failed with exit code ${result.code}`;
           // failure_report_max_chars is an INLINE threshold, never a truncation
           // limit. Preserve complete stdout (or stderr fallback) in a local file
           // before attempting to upload, so no compiler diagnostics are lost.
           const pr = archive === null ? hookProgressByChat.get(chatId)?.pr : undefined;
-          const failure = isBuild ? "Build failed" : "PR custom stage failed";
-          const prior = !isBuild && earlierBuildPassed ? " The build command exited 0." : "";
-          const heading = `${pr ? pr+" " : ""}${failure} (exit code ${result.code}). Pipeline stopped at ${label}.${prior}`;
+          const heading = `${pr ? pr+" " : ""}Build failed (exit code ${result.code}). Pipeline stopped at ${label}.`;
           let report = `${heading}\n\n${diagnostic}`;
           const attachments: string[] = [];
           const saveLog = async () => {
@@ -4449,7 +4509,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const assertRoute = () => {if(page.isClosed() || page.url() !== request.pageUrl) throw new Error("Code output destination changed");};
     const draftNames = async () => page.evaluate(() => {
       const editor = [...document.querySelectorAll<HTMLElement>('#prompt-textarea,[data-composer-markdown][contenteditable="true"]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
-      const scope = editor?.closest('[data-chatgpt-composer],form');
+      const scope = editor?.closest('[data-chatgpt-composer],[data-codex-composer-root],form');
       return scope ? [...scope.querySelectorAll('button[aria-label^="Remove "]')].map(e=>(e.getAttribute('aria-label')||'').slice(7)) : [];
     });
     assertRoute();
@@ -4466,7 +4526,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       assertRoute();
       await page.evaluate((label)=>{
         const editor=[...document.querySelectorAll<HTMLElement>('#prompt-textarea,[data-composer-markdown][contenteditable="true"]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
-        const scope=editor?.closest('[data-chatgpt-composer],form');
+        const scope=editor?.closest('[data-chatgpt-composer],[data-codex-composer-root],form');
         const button=[...(scope?.querySelectorAll<HTMLButtonElement>('button[aria-label^="Remove "]')||[])].find(e=>e.getAttribute('aria-label')===label);
         button?.click();
       },`Remove ${name}`);
@@ -4493,12 +4553,10 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         })));
       }
       assertRoute();
-      const input=page.locator('form[data-chatgpt-composer]:visible input[type="file"][aria-label="Attach files" i], input[type="file"][aria-label="Attach files" i]:not(form input)').last();
-      if(!await input.count()) throw new Error("ChatGPT file upload input unavailable");
-      await input.setInputFiles(files);
+      await attachComposerFiles(page,files);
       await page.waitForFunction((names)=>{
         const editor=[...document.querySelectorAll<HTMLElement>('#prompt-textarea,[data-composer-markdown][contenteditable="true"]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
-        const scope=editor?.closest('[data-chatgpt-composer],form');
+        const scope=editor?.closest('[data-chatgpt-composer],[data-codex-composer-root],form');
         const labels=[...(scope?.querySelectorAll('button[aria-label^="Remove "]')||[])].map(e=>(e.getAttribute('aria-label')||'').slice(7).replace(/\(\d+(?:-\d+)?\)(?=\.txt$)/,""));
         return names.every(name=>labels.includes(name));
       },missing.map(([name])=>name),{timeout:45000});
@@ -6215,17 +6273,36 @@ async function watch(cfg: Config, configPath: string) {
     const assistant = chat.messages.filter(m=>m.role==="assistant").at(-1);
     if (!hook.prStages?.length || !assistant?.completed || activeHookChats.has(id) ||
         rescanHookQuarantine.has(id) || pagesReadingAttachmentHistory.has(page)) return;
-    const eligible = pendingHookMessages.get(id)?.get(assistant.id);
-    if (!eligible || Date.now()-eligible > 60000) return;
     const links = pullLinks(assistant);
     if (links.length !== 1) return;
     const pr = links[0]!;
-    const claimed = await sql`UPDATE chat_pull_requests SET claimed=true
-      WHERE chat_id=${id} AND message_id=${assistant.id} AND url=${pr} AND NOT claimed
-      AND state NOT IN ('MERGED','CLOSED') AND NOT EXISTS
-        (SELECT 1 FROM chat_pull_requests WHERE chat_id=${id} AND url=${pr} AND claimed)
-      RETURNING url`;
-    if (!claimed.length || activeHookChats.has(id) || normalizeUuid(page.url()) !== id ||
+    const previous = hookProgressByChat.get(id);
+    const eligible = pendingHookMessages.get(id)?.get(assistant.id);
+    const fresh = eligible !== undefined && Date.now()-eligible <= 60000;
+    const observed = prObservations.get(id+pr);
+    const failed = previous?.pr === pr && previous.status === "failed";
+    if (failed) {
+      // Only a new head or a draft becoming ready can re-arm a failed PR.
+      // Status checks run independently of the short new-message window.
+      if (!observed || observed.checked < Date.parse(previous.completed_at ?? previous.started_at) ||
+          Date.now()-observed.checked > 60000 || !previous.assistant_id) return;
+      const revision = failedPrRevision(previous,hookTraceByChat.get(id) ?? []);
+      if (!changedPrRevision(revision,observed)) return;
+      const key = observed.headRefOid + (observed.isDraft ? ":draft" : ":ready");
+      const claimed = await sql`UPDATE chat_pull_requests SET retry_key=${key}
+        WHERE chat_id=${id} AND message_id=${previous.assistant_id} AND url=${pr}
+          AND state='OPEN' AND retry_key IS DISTINCT FROM ${key} RETURNING url`;
+      if (!claimed.length) return;
+    } else {
+      if (!fresh) return;
+      const claimed = await sql`UPDATE chat_pull_requests SET claimed=true
+        WHERE chat_id=${id} AND message_id=${assistant.id} AND url=${pr} AND NOT claimed
+        AND state NOT IN ('MERGED','CLOSED') AND NOT EXISTS
+          (SELECT 1 FROM chat_pull_requests WHERE chat_id=${id} AND url=${pr} AND claimed)
+        RETURNING url`;
+      if (!claimed.length) return;
+    }
+    if (activeHookChats.has(id) || normalizeUuid(page.url()) !== id ||
         rescanHookQuarantine.has(id) || pagesReadingAttachmentHistory.has(page)) return;
     const execution = createHookExecution(id);
     runningHooks.set(id, execution);

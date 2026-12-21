@@ -326,6 +326,9 @@ enum HookAction {
         /// Use build, build@nix or build@no-nix for a verified squash merge. Custom-only stages skip automatic merge.
         #[arg(long = "stage", value_name = "COMMAND", conflicts_with = "disable")]
         stages: Vec<String>,
+        /// Run after confirmed squash merge and local main sync (repeatable)
+        #[arg(long = "after-merge", value_name = "COMMAND", conflicts_with = "disable")]
+        after_merge: Vec<String>,
         /// Remove only the PR pipeline
         #[arg(long)]
         disable: bool,
@@ -924,10 +927,13 @@ async fn run_hook_request(chat: Option<String>, pr: Option<String>, database_url
 async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
     ensure_hook_table(client).await?;
     match action {
-        HookAction::Pr { chat, mut stages, disable } => {
+        HookAction::Pr { chat, mut stages, after_merge, disable } => {
             let id = resolve_chat_id(client, &chat).await?;
             if stages.is_empty() { stages.push("build".into()); }
-            if stages.iter().any(|cmd| cmd.trim().is_empty()) {
+            if !after_merge.is_empty() && !stages.iter().any(|s| matches!(s.trim(), "build" | "build@nix" | "build@no-nix" | "gh-merge-latest -y")) {
+                anyhow::bail!("--after-merge requires a verified PR build");
+            }
+            if stages.iter().chain(&after_merge).any(|cmd| cmd.trim().is_empty()) {
                 anyhow::bail!("empty PR stage");
             }
             let pipeline = (!disable).then(|| serde_json::Value::Array(stages.iter()
@@ -937,6 +943,7 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
                     "build@no-nix" => serde_json::json!({"type":"build","nix_flake":false}),
                     _ => serde_json::json!({"type":"custom","command":cmd,"nix_flake":false}),
                 })
+                .chain(after_merge.iter().map(|cmd| serde_json::json!({"type":"after-merge","command":cmd})))
                 .collect()));
             if client.execute("UPDATE chat_hooks SET pr_stages=$2, updated_at=now() WHERE chat_id=$1", &[&id, &pipeline]).await? == 0 {
                 anyhow::bail!("configure the project folder with hook set first");
@@ -2289,6 +2296,14 @@ mod cli_completion_tests {
             }
             _ => panic!("expected open command"),
         }
+    }
+
+    #[test]
+    fn pr_after_merge_options() {
+        Cli::try_parse_from(["ctl", "hook", "pr", "project", "--stage", "build",
+            "--after-merge", "hydra-zellij reset", "--after-merge", "echo done"]).unwrap();
+        assert!(Cli::try_parse_from(["ctl", "hook", "pr", "project", "--disable",
+            "--after-merge", "echo done"]).is_err());
     }
 
     #[test]

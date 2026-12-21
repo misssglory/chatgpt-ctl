@@ -8,8 +8,8 @@ try {
   const page = await browser.newPage();
   page.setDefaultTimeout(3000);
   await page.route('**/*', route => route.fulfill({contentType:'text/html',body:
-    '<main><div data-code-block="true"><div data-code-block-controls="true"></div><pre><code class="language-bash">echo hello</code></pre></div></main>'}));
-  await page.goto('https://chatgpt.com/c/12345678-1234-1234-1234-123456789abc');
+    '<main><div data-code-block="true"><div data-code-block-controls="true"></div><div data-code-block-source="true"><code data-language="bash"><span>echo hello</span></code></div></div></main>'}));
+  await page.goto('https://chatgpt.com/local/12345678-1234-1234-1234-123456789abc');
   await page.evaluate(()=>{
     window.saved=[];
     window.__chatgptCtlSetCodeOutputSelection=(...args)=>window.saved.push(args);
