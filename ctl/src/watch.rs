@@ -466,9 +466,20 @@ fn fetch_hook_detail(chat_id: Uuid) -> (String, Vec<String>) {
     let label = zip.and_then(|v| v.get("label")).and_then(|v| v.as_str()).unwrap_or("none");
     let age = zip.and_then(|v| v.get("saved_at")).and_then(|v| v.as_str()).and_then(elapsed_since);
     let mut result = format!("ZIP: {label} ({})", age.map(|v|format!("{v} ago")).unwrap_or_else(|| "never".into()));
+    let latest = data.get("latest_pr").filter(|p| !p.is_null());
+    if let Some(pr) = latest {
+        let url = pr["url"].as_str().unwrap_or("");
+        let state = pr["state"].as_str().unwrap_or("UNKNOWN");
+        result = format!("PR: {url} · {state}");
+        if data["progress"]["status"] != "running" && data["progress"]["pr"] != pr["url"] {
+            return (result, events);
+        }
+    }
     if let Some(progress) = data.get("progress").filter(|p| !p.is_null()) {
         if let Some(pr) = progress.get("pr").and_then(|v| v.as_str()) {
-            result = format!("PR: {pr}");
+            if latest.is_none_or(|link| link["url"] != pr) {
+                result = format!("PR: {pr}");
+            }
         }
         let state = progress.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
         let start = progress.get("started_at").and_then(|v| v.as_str()).and_then(elapsed_since).unwrap_or_else(||"?".into());
