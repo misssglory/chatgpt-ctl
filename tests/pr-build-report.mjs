@@ -65,11 +65,9 @@ try {
   await assert.rejects(invoke(),/exit 127/);
   assert.deepEqual(commands.map(a=>a.at(-1)),['wcc build -o','check']);
   assert.equal(commands[0][0],'nix');
-  const message=await page.locator('#messages').textContent();
-  assert.doesNotMatch(message,/Build failed/);
-  assert.match(message,/PR custom stage failed.*build command exited 0/);
-  for(const part of [pr,'2/3 PR custom',output,'compiler stderr','check: command not found']) assert.ok(message.includes(part),part);
-  assert.equal(await page.locator('#messages > div').count(),1);
+  assert.equal(await page.locator('#messages > div').count(),0);
+  assert.ok(events.some(([label,text])=>label==='stderr' && text.includes('check: command not found')));
+  assert.equal(merged,false);
   success=true;
   commands.length=0;
   hook.prStages=['gh-merge-latest -y','build','hydra-zellij reset'].map(command=>({type:'custom',command,nix_flake:false}));
@@ -77,7 +75,7 @@ try {
   assert.ok(merged);
   assert.deepEqual(commands.map(a=>a.at(-1)),['wcc build -o','hydra-zellij reset']);
   assert.deepEqual(commands.map(a=>a[0]),['nix','sh']);
-  assert.equal(await page.locator('#messages > div').count(),1);
+  assert.equal(await page.locator('#messages > div').count(),0);
   success=false;
   failBuild=true;
   output='first line\n'+'x'.repeat(40000)+'\nfinal compiler error';
@@ -86,13 +84,36 @@ try {
   assert.match(uploaded,/Build failed/);
   assert.ok(uploaded.includes(output) && uploaded.includes('compiler stderr'));
   assert.ok(!uploaded.includes('check: command not found'));
-  assert.equal(await page.locator('#messages > div').count(),2);
+  assert.equal(await page.locator('#messages > div').count(),1);
   output='short diagnostic';
   await page.evaluate(()=>{window.__chatgptCtlFlushPendingCodeOutputs=async()=>{throw new Error('upload interrupted');};});
   await assert.rejects(invoke(),/exit 1/);
   const error=events.findLast(([label])=>label==='build report delivery error');
   const saved=error[1].split('Log: ')[1].split('\n')[0];
   assert.ok((await readFile(saved,'utf8')).includes(output));
+  const send=Function(...Object.keys(mocks),js+';return sendInPage;')(...Object.values(mocks));
+  await page.setContent(`<div data-codex-composer-root>
+    <div data-codex-composer-reference-drop-target>
+      <div contenteditable="true" data-composer-markdown role="textbox">draft</div>
+    </div></div>
+    <script>
+      window.received=[];
+      document.querySelector('[data-codex-composer-reference-drop-target]').ondrop=async e=>{
+        e.preventDefault();
+        for(const file of e.dataTransfer.files){
+          received.push(await file.text());
+          const chip=document.createElement('button');
+          chip.setAttribute('aria-label','Remove '+file.name);
+          e.target.append(chip);
+        }
+      };
+    </script>`);
+  const file=path.join(folder,'roundtrip.html');
+  await writeFile(file,'<p>test</p>');
+  for(let i=0;i<2;i++) assert.equal(await send(page,'',undefined,[file],false),'draft');
+  assert.deepEqual(await page.evaluate(()=>window.received),['<p>test</p>']);
+  assert.equal(await page.locator('input').count(),0);
+  assert.equal(await page.locator('[role=textbox]').textContent(),'draft');
 } finally {
   await browser.close();
   await rm(folder,{recursive:true,force:true});

@@ -331,7 +331,7 @@ export function installCodeRunnerButtons(theme = {}) {
   function renderRestoreProgress() {
     const el=composer();
     if(draftExpected.length && !draftError){const ready=new Set(readyDraftFiles());const done=draftExpected.filter(n=>ready.has(n)).length;if(draftBusy||done<draftExpected.length){restoreStatus={label:'Loading files',done,total:draftExpected.length,error:false};}else{if(restoreStatus.label==='Loading files')restoreStatus={label:'',done:0,total:0,error:false};draftExpected=[];}}
-    const form=el?.closest('[data-chatgpt-composer], form');
+    const form=el?.closest('[data-chatgpt-composer],[data-codex-composer-root], form');
     const picker=[...(form?.querySelectorAll('button[aria-label="Select ChatGPT model"],button[data-composer-navigation-target="reasoning"],button[aria-label*="thinking effort" i],button[aria-label*="reasoning effort" i],button[data-testid="model-switcher-dropdown-button"]')||[])].find(visibleControl);
     let badge=document.getElementById('ctl-output-progress');
     const runs=[...activeRuns.values()].filter(r=>r.pageUrl===location.href), executing=runs.filter(r=>r.startedMs), waiting=runs.length-executing.length;
@@ -414,7 +414,7 @@ export function installCodeRunnerButtons(theme = {}) {
   let draftRevision=0, preparedSelection=null, draftExpected=[];
   const filePattern=/^(run_[a-zA-Z0-9_-]+)-(stdout|stderr|output)(?:\(\d+(?:-\d+)?\))?\.txt$/;
   const canonicalFile=n=>n.replace(/\(\d+(?:-\d+)?\)(?=\.txt$)/, "");
-  const draftScope=()=>composer()?.closest('[data-chatgpt-composer],form');
+  const draftScope=()=>composer()?.closest('[data-chatgpt-composer],[data-codex-composer-root],form');
   const draftFiles=()=>[...(draftScope()?.querySelectorAll('button[aria-label^="Remove "]')||[])].map(e=>e.getAttribute('aria-label').slice(7));
   const selectedRows=rows=>rows.map(r=>({runId:r.runId,stdout:!!r.includeStdout,stderr:!!r.includeStderr})).filter(r=>r.stdout||r.stderr);
   const expectedFiles=rows=>rows.flatMap(r=>{const streams=['stdout','stderr'].filter(k=>r[k==='stdout'?'includeStdout':'includeStderr']&&r[k]?.bytes>0);return streams.length&&(theme.always_attach_files!==false||streams.reduce((n,k)=>n+r[k].bytes,0)>12000)?[`${r.runId}-${streams.length===2?'output':streams[0]}.txt`]:[];});

@@ -835,8 +835,13 @@ The PR build inherits the ZIP build stage's Nix override. Use `--stage build@nix
 or `--stage build@no-nix` to override it. The watcher also recognizes older
 `build` markers saved as shell commands.
 
-On failure the hook sends build stdout and stderr and the failed check's output
-to the chat, attaching long logs. If delivery fails or cannot be confirmed,
+If the latest completed assistant answer still links only the failed PR, the
+watcher retries when GitHub reports a new head commit or a draft becoming
+ready. An unchanged PR stays stopped. For older failures without a saved
+revision or matching GitHub trace, use the header run button.
+
+Only a failed build sends stdout and stderr to chat. Long logs are attached.
+Custom checks still block merging and their errors stay in the hook popup. If delivery fails or cannot be confirmed,
 the popup shows the saved log path under `var/build-logs` for recovery.
 It restores the original branch or detached commit on success, failure and
 cancellation. If Git cannot restore without overwriting files, the hook stops
