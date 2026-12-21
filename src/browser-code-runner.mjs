@@ -372,6 +372,8 @@ export function installCodeRunnerButtons(theme = {}) {
   };
   // Serialize writes per run to prevent quick toggles from persisting out of order.
   const saveSelection = (runId, stream, selected, button) => {
+    // A live run has no database row yet. Keep its choices on its own panel.
+    if (activeRuns.has(runId) && !activeRuns.get(runId).persisted) return;
     const selectionUrl=location.href;
     const previous = selectionSaves.get(runId) || Promise.resolve();
     const next = previous.catch(() => {}).then(async () => {
@@ -1029,6 +1031,8 @@ export function installCodeRunnerButtons(theme = {}) {
         }
         const runId = `run_${Date.now()}_${Math.random().toString(36).slice(2)}`;
         const live = makeStreamPanel(root);
+        runViews.set(runId,live);
+        bindRunSelection(runId,live,true,true);
         live.historyTab.textContent = `${new Date().toLocaleString()} · ${session?'queued / running':'running'}`;
         live.pageUrl=location.href;live.runId=runId;live.blockKey=blockKey(root,lang);live.language=lang;live.code=source;live.session=session;live.queuedMs=Date.now();live.startedMs=session||lang==='sql'?0:Date.now();activeRuns.set(runId, live);live.queueRecord={pageUrl:live.pageUrl,runId,blockKey:live.blockKey,language:lang,code:source.slice(0,8192),session,queuedMs:live.queuedMs,startedMs:live.startedMs,finishedMs:0,reason:session?"Waiting for shell":lang==='sql'?"Waiting for wcc SQL connection":""};recentRuns.push(live.queueRecord);if(recentRuns.length>200){const i=recentRuns.findIndex(r=>r.finishedMs);if(i>=0)recentRuns.splice(i,1);}btn.dataset.ctlRunning=runId;renderRestoreProgress();
         btn.replaceChildren();
@@ -1064,8 +1068,11 @@ export function installCodeRunnerButtons(theme = {}) {
           const result = await exec({ language: lang, code: source, pageUrl: location.href, runId, blockKey:blockKey(root,lang), session, ...(sqlConnection?{sqlConnection,sqlFolder}:{}) });
           if (!result || !result.streams) throw new Error('Invalid runner result');
           exit = Number(result.exit_code);cancelled=Boolean(result.cancelled);
-          runViews.set(runId,live);
-          bindRunSelection(runId,live,true,true);
+          live.persisted=true;
+          for(const stream of ['stdout','stderr']){
+            const button=live[stream].share;
+            if(!shareSelected(button))saveSelection(runId,stream,false,button);
+          }
           // Store live checkbox elements, not their current values: a user can
           // opt in/out at any time before the next submission.
           btn.title = 'Select stdout/stderr; selected output is included with the next message';
@@ -1073,6 +1080,7 @@ export function installCodeRunnerButtons(theme = {}) {
           cancelled=btn.disabled&&btn.title==='Stopping execution';failed = !cancelled;
           btn.title = String(error);
           live.summary.title = String(error);
+          live.include.disabled=live.stdout.share.disabled=live.stderr.share.disabled=true;
           w.__chatgptCtlCodeRunnerChunk(runId,'stderr',`\n[ctl runner] ${String(error)}\n`);
           live.stderr.tab.click();
         } finally {

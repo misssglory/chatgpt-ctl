@@ -467,6 +467,9 @@ fn fetch_hook_detail(chat_id: Uuid) -> (String, Vec<String>) {
     let age = zip.and_then(|v| v.get("saved_at")).and_then(|v| v.as_str()).and_then(elapsed_since);
     let mut result = format!("ZIP: {label} ({})", age.map(|v|format!("{v} ago")).unwrap_or_else(|| "never".into()));
     if let Some(progress) = data.get("progress").filter(|p| !p.is_null()) {
+        if let Some(pr) = progress.get("pr").and_then(|v| v.as_str()) {
+            result = format!("PR: {pr}");
+        }
         let state = progress.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
         let start = progress.get("started_at").and_then(|v| v.as_str()).and_then(elapsed_since).unwrap_or_else(||"?".into());
         let stage = progress.get("stage").and_then(|v| v.as_str()).unwrap_or("unknown");

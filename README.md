@@ -788,6 +788,36 @@ ZIP/build hook. The setting is stored in `chat_retry_settings` and takes effect 
 poll; no watcher restart is required. Automatic clicking only applies while the watcher is on that
 conversation and a visible, enabled exact-name `Retry` button is present.
 
+### Optional pull request pipeline
+
+For a chat already configured with `hook set`, enable a separate PR sequence with
+`chatgpt-ctl hook pr "My project chat"`. **This enables unattended merging.**
+The default stage runs `gh-merge-latest -y` in the project root. Install that
+helper on the watcher's login shell PATH and authenticate GitHub CLI first.
+The helper chooses the latest PR at execution time and may delete its branch.
+Use this only in a trusted repository. The watcher does not pin the merge to
+a PR number or check approvals.
+
+```bash
+# Replace the default with an ordered sequence. Stop on the first failure.
+chatgpt-ctl hook pr "My project chat" --stage 'gh-merge-latest -y' --stage 'wcc build -o'
+chatgpt-ctl hook show "My project chat"
+chatgpt-ctl hook pr "My project chat" --disable
+```
+
+While the enabled chat is open at the latest turn and idle, the watcher checks
+GitHub at most once every 30 seconds. The first successful poll after startup
+establishes a baseline. Each poll considers only the newest PR. A higher number
+in the open state triggers one run, including for drafts. Older, reopened and
+failed PRs do not trigger retries. The rail associates the run with the latest
+assistant answer. The header's **Last PR** tab shows both output streams while
+that run remains in the bounded hook history.
+
+PR commands run via `sh -lc` without ZIP extraction, automatic staging or Nix.
+The existing ZIP sequence and manual `hook run` stay unchanged. Both pipelines
+share enable/disable and abort controls. Changing the project or child folder
+with `hook set` clears the PR sequence.
+
 ### Ordered hook pipeline (v13)
 
 A hook is an ordered list of stages. The **default pipeline is `build → git-add`**;
