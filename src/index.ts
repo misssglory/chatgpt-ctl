@@ -1073,6 +1073,11 @@ function parseHookStages(raw: unknown, buildCommand: string | null, pr = false):
   ];
   if (!Array.isArray(decoded)) throw new Error("hook stages must be a JSON array");
   return decoded.map((step, index) => {
+    if (pr && step?.type === "pr-build") {
+      if (typeof step.command !== "string" || !step.command.trim() || step.command.trim().toLowerCase() === "none")
+        throw new Error("Invalid standalone PR build command");
+      return {type:"build",command:step.command,nix_flake:false} as HookStage;
+    }
     if (!step || typeof step !== "object" ||
       (!["build", "git-add", "git-commit", "custom"].includes(step.type) && !(pr && step.type === "after-merge")) ||
       ((step.type === "custom" || step.type === "after-merge") && (typeof step.command !== "string" || !step.command.trim())) ||
@@ -3661,18 +3666,18 @@ async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr:
   // original merge opt-in for command-only pipelines.
   const afterMerge = hook.prStages.filter(s=>s.type==="after-merge");
   const checks = hook.prStages.filter(s=>s.type!=="after-merge");
-  const legacy = checks.some(s=>s.command?.trim()==="gh-merge-latest -y");
+  const legacy = checks.some(s=>s.type==="custom" && s.command?.trim()==="gh-merge-latest -y");
   const verified = legacy || checks.some(s=>s.type==="build");
   const zipBuild = hook.stages.find(s=>s.type==="build");
   const stages: HookStage[] = [];
   if (afterMerge.length && !verified) throw new Error("Post-merge commands require a verified build");
   for (const stage of checks) {
-    const token = stage.command?.trim();
+    const token = stage.type==="custom" ? stage.command?.trim() : undefined;
     if (token === "gh-merge-latest -y") continue;
     if (stage.type === "build" || token === "build" || token === "build@nix" || token === "build@no-nix") {
       const nix = stage.type === "build" ? stage.nix_flake :
         token === "build" ? undefined : token === "build@nix";
-      stages.push({type:"build", nix_flake:nix ?? zipBuild?.nix_flake});
+      stages.push({type:"build", command:stage.type==="build" ? stage.command : undefined, nix_flake:nix ?? zipBuild?.nix_flake});
     } else {
       stages.push(stage);
     }
@@ -3877,7 +3882,7 @@ async function runHookPipeline(
     log.info(`[hook] stage START chat=${chatId} stage=${label} cwd=${stage.type === "custom" || stage.type === "build" ? buildDir : projectDir}`);
     if (stage.type === "build" || stage.type === "custom") {
       const shellCommand = stage.type === "build"
-        ? (hook.build_command === "wcc build" ? defaultBuildCommand : hook.build_command)
+        ? stage.command ?? (hook.build_command === "wcc build" ? defaultBuildCommand : hook.build_command)
         : stage.command;
       if (!shellCommand?.trim() || shellCommand.trim().toLowerCase() === "none") {
         if (checkout) throw new Error("PR merge requires a build command");

@@ -326,6 +326,9 @@ enum HookAction {
         /// Use build, build@nix or build@no-nix for a verified squash merge. Custom-only stages skip automatic merge.
         #[arg(long = "stage", value_name = "COMMAND", conflicts_with = "disable")]
         stages: Vec<String>,
+        /// Replace the PR build with a standalone command, without wrapping it in nix develop
+        #[arg(long, value_name = "COMMAND", conflicts_with = "disable")]
+        build_command: Option<String>,
         /// Run after confirmed squash merge and local main sync (repeatable)
         #[arg(long = "after-merge", value_name = "COMMAND", conflicts_with = "disable")]
         after_merge: Vec<String>,
@@ -927,9 +930,19 @@ async fn run_hook_request(chat: Option<String>, pr: Option<String>, database_url
 async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
     ensure_hook_table(client).await?;
     match action {
-        HookAction::Pr { chat, mut stages, after_merge, disable } => {
+        HookAction::Pr { chat, mut stages, build_command, after_merge, disable } => {
             let id = resolve_chat_id(client, &chat).await?;
             if stages.is_empty() { stages.push("build".into()); }
+            if let Some(command) = &build_command {
+                if command.trim().is_empty() || command.trim().eq_ignore_ascii_case("none") {
+                    anyhow::bail!("expected a nonempty PR build command");
+                }
+                let builds: Vec<_> = stages.iter().map(|s| s.trim())
+                    .filter(|s| matches!(*s, "build" | "build@nix" | "build@no-nix")).collect();
+                if builds.len() != 1 || builds[0] == "build@nix" {
+                    anyhow::bail!("--build-command requires exactly one build or build@no-nix stage");
+                }
+            }
             if !after_merge.is_empty() && !stages.iter().any(|s| matches!(s.trim(), "build" | "build@nix" | "build@no-nix" | "gh-merge-latest -y")) {
                 anyhow::bail!("--after-merge requires a verified PR build");
             }
@@ -938,6 +951,8 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
             }
             let pipeline = (!disable).then(|| serde_json::Value::Array(stages.iter()
                 .map(|cmd| match cmd.trim() {
+                    "build" | "build@no-nix" if build_command.is_some() =>
+                        serde_json::json!({"type":"pr-build","command":build_command}),
                     "build" => serde_json::json!({"type":"build"}),
                     "build@nix" => serde_json::json!({"type":"build","nix_flake":true}),
                     "build@no-nix" => serde_json::json!({"type":"build","nix_flake":false}),
@@ -2300,7 +2315,7 @@ mod cli_completion_tests {
 
     #[test]
     fn pr_after_merge_options() {
-        Cli::try_parse_from(["ctl", "hook", "pr", "project", "--stage", "build",
+        Cli::try_parse_from(["ctl", "hook", "pr", "project", "--build-command", "nix run .#build-all",
             "--after-merge", "hydra-zellij reset", "--after-merge", "echo done"]).unwrap();
         assert!(Cli::try_parse_from(["ctl", "hook", "pr", "project", "--disable",
             "--after-merge", "echo done"]).is_err());

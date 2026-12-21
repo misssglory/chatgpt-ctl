@@ -819,6 +819,18 @@ chatgpt-ctl hook run "My project chat" --pr https://github.com/OWNER/REPO/pull/4
 chatgpt-ctl hook pr "My project chat" --disable
 ```
 
+If entering the development shell already builds the project, select a standalone
+PR build command. For example, a flake exposing a cached `build-all` app can use
+
+```bash
+chatgpt-ctl hook pr "My project chat" --build-command 'nix run .#build-all' --after-merge 'hydra-zellij reset'
+```
+
+This runs the command once through `sh -lc` in the build directory, bypassing
+the inherited `nix develop` wrapper and replacing the usual build command for
+PRs only. The command must exit nonzero on build failure. If specifying stages
+explicitly, include exactly one `--stage build` or `--stage build@no-nix`.
+
 Use repeated `--after-merge` flags for ordered commands in the configured build
 directory. This requires the project to start on `main`. Commands run via
 `sh -lc` after GitHub confirms the merge and the local fast-forward succeeds.
