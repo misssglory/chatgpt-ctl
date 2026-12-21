@@ -319,6 +319,24 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 enum HookAction {
+    /// Copy ZIP and PR hook settings between chats (UUID, unique title, or open pane index)
+    #[command(visible_alias = "translate")]
+    Copy {
+        #[arg(allow_negative_numbers = true)]
+        source: String,
+        #[arg(allow_negative_numbers = true)]
+        destination: String,
+        /// Overwrite an existing destination configuration
+        #[arg(long)]
+        replace: bool,
+    },
+    /// List all chats with this hook root, including disabled hooks (default: current directory)
+    Chats {
+        #[arg(value_hint = clap::ValueHint::DirPath)]
+        folder: Option<PathBuf>,
+        #[arg(long = "folder", value_name = "DIR", conflicts_with = "folder", value_hint = clap::ValueHint::DirPath)]
+        folder_option: Option<PathBuf>,
+    },
     /// Configure an additional PR pipeline for an existing chat hook
     Pr {
         #[arg(allow_hyphen_values = true)]
@@ -470,6 +488,9 @@ case "${words[2]:-}" in
     ;;
   hook)
     case "${words[3]:-}" in
+      copy|translate)
+        (( CURRENT == 4 || CURRENT == 5 )) && _ctl_wants_chat=1
+        ;;
       set|show|run|trigger|enable|disable|remove)
         (( CURRENT == 4 )) && _ctl_wants_chat=1
         ;;
@@ -548,7 +569,10 @@ _chatgpt_ctl_dynamic() {
       ;;
     hook)
       case "$sub" in
-        set|show|run|trigger|enable|disable|remove)
+        copy|translate)
+        (( CURRENT == 4 || CURRENT == 5 )) && _ctl_wants_chat=1
+        ;;
+      set|show|run|trigger|enable|disable|remove)
           if (( COMP_CWORD == 3 )) && [[ "$cur" != -* ]]; then wants_chat=1; fi
           ;;
       esac
@@ -1000,6 +1024,56 @@ fn pr_pipeline(mut stages: Vec<String>, build: Option<&str>, after: Vec<String>)
 async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
     ensure_hook_table(client).await?;
     match action {
+        HookAction::Copy { source, destination, replace } => {
+            let (from, to) = match (parse_chat_index(&source)?, parse_chat_index(&destination)?) {
+                (Some(a), Some(b)) => {
+                    // Resolve both positions against the same snapshot if panes are reordered.
+                    let status = open_pane_status()?;
+                    (pane_at(&status, a)?, pane_at(&status, b)?)
+                }
+                _ => (resolve_chat_id(client, &source).await?, resolve_chat_id(client, &destination).await?),
+            };
+            if from == to { anyhow::bail!("source and destination resolve to the same chat"); }
+            let copied = client.query_one(r#"
+                WITH src AS (SELECT * FROM chat_hooks WHERE chat_id=$1),
+                dest AS (SELECT id FROM chats WHERE id=$2),
+                copied AS (
+                    INSERT INTO chat_hooks (chat_id, folder, child_folder, nix_flake, clipboard_command,
+                                            build_command, stages, pr_stages, enabled)
+                    SELECT dest.id, folder, child_folder, nix_flake, clipboard_command,
+                           build_command, stages, pr_stages, enabled
+                    FROM src CROSS JOIN dest
+                    ON CONFLICT (chat_id) DO UPDATE SET
+                        folder=EXCLUDED.folder, child_folder=EXCLUDED.child_folder,
+                        nix_flake=EXCLUDED.nix_flake, clipboard_command=EXCLUDED.clipboard_command,
+                        build_command=EXCLUDED.build_command, stages=EXCLUDED.stages,
+                        pr_stages=EXCLUDED.pr_stages, enabled=EXCLUDED.enabled, updated_at=now()
+                    WHERE $3
+                    RETURNING chat_id
+                )
+                SELECT EXISTS(SELECT FROM src), EXISTS(SELECT FROM dest), EXISTS(SELECT FROM copied)
+            "#, &[&from, &to, &replace]).await?;
+            if !copied.get::<_, bool>(0) { anyhow::bail!("no hook configured for {from}"); }
+            if !copied.get::<_, bool>(1) { anyhow::bail!("unknown destination chat {to}"); }
+            if !copied.get::<_, bool>(2) { anyhow::bail!("hook already configured for {to}. Use --replace to overwrite it"); }
+            println!("Copied hook settings from {from} to {to}");
+        }
+        HookAction::Chats { folder, folder_option } => {
+            let root = folder.or(folder_option).unwrap_or_else(|| PathBuf::from("."));
+            let root = root.canonicalize().with_context(|| format!("resolve hook folder {}", root.display()))?;
+            let rows = client.query(
+                "SELECT h.chat_id, c.title, h.enabled FROM chat_hooks h JOIN chats c ON c.id=h.chat_id
+                 WHERE h.folder=$1 ORDER BY c.updated_at DESC NULLS LAST, h.chat_id",
+                &[&root.to_string_lossy().as_ref()],
+            ).await?;
+            if rows.is_empty() { println!("No chats with hook folder {}", root.display()); }
+            for row in rows {
+                let id: Uuid = row.get(0);
+                let title: Option<String> = row.get(1);
+                let enabled: bool = row.get(2);
+                println!("{id} [{}] {}", if enabled { "enabled" } else { "disabled" }, title.as_deref().unwrap_or("(untitled)"));
+            }
+        }
         HookAction::Pr { chat, stages, build_command, after_merge, disable } => {
             let id = resolve_chat_id(client, &chat).await?;
             let pipeline = if disable { None } else {
@@ -1715,8 +1789,14 @@ fn parse_chat_index(spec: &str) -> Result<Option<i64>> {
 }
 
 fn resolve_open_chat_index(index: i64) -> Result<Uuid> {
-    let response = watcher_request("GET", "/status", None)?;
-    let status: serde_json::Value = serde_json::from_str(&response)?;
+    pane_at(&open_pane_status()?, index)
+}
+
+fn open_pane_status() -> Result<serde_json::Value> {
+    Ok(serde_json::from_str(&watcher_request("GET", "/status", None)?)?)
+}
+
+fn pane_at(status: &serde_json::Value, index: i64) -> Result<Uuid> {
     let panes = status.get("panes").and_then(|v| v.as_array())
         .context("watcher status does not contain opened panes")?;
     let count = i64::try_from(panes.len()).context("too many open chats")?;
@@ -2329,6 +2409,19 @@ mod cli_completion_tests {
             }
             _ => panic!("expected open command"),
         }
+    }
+
+    #[test]
+    fn hook_transfer_selectors() {
+        for args in [vec!["copy", "0", "-1"], vec!["translate", "-2", "My project", "--replace"],
+                     vec!["chats"], vec!["chats", "."], vec!["chats", "--folder", "."]] {
+            Cli::try_parse_from(["ctl","hook"].into_iter().chain(args)).unwrap();
+        }
+        assert!(Cli::try_parse_from(["ctl","hook","chats",".","--folder",".."]).is_err());
+        let panes = serde_json::json!({"panes":[{"chat_id":Uuid::nil().to_string()},{"chat_id":Uuid::max().to_string()}]});
+        assert_eq!(pane_at(&panes, 0).unwrap(), Uuid::nil());
+        assert_eq!(pane_at(&panes, -1).unwrap(), Uuid::max());
+        assert!(pane_at(&panes, -3).is_err());
     }
 
     #[test]
