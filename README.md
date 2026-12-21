@@ -831,7 +831,13 @@ folder with the hook's Nix setting. Local settings and caches are available.
 Build commands have the watcher's host permissions. Keep tracked files clean
 and avoid editing or switching branches during the build.
 
-On failure the hook sends stdout and stderr to the chat, attaching long logs.
+The PR build inherits the ZIP build stage's Nix override. Use `--stage build@nix`
+or `--stage build@no-nix` to override it. The watcher also recognizes older
+`build` markers saved as shell commands.
+
+On failure the hook sends build stdout and stderr and the failed check's output
+to the chat, attaching long logs. If delivery fails or cannot be confirmed,
+the popup shows the saved log path under `var/build-logs` for recovery.
 It restores the original branch or detached commit on success, failure and
 cancellation. If Git cannot restore without overwriting files, the hook stops
 and reports the checkout error. It never forces a reset.

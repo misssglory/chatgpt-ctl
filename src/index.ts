@@ -3599,14 +3599,28 @@ async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr:
   configPath: string, signal: AbortSignal) {
   if (!hook.enabled || !hook.prStages?.length) throw new Error("Enable the PR hook first");
   const folder = resolveFromConfig(configPath, hook.folder);
-  // Upgrade the original helper in place. Never merge an unrelated latest PR.
+  // Older ctl versions saved every PR token as a custom shell command.
+  // Resolve build markers before inserting a default stage. Preserve the
+  // original merge opt-in for command-only pipelines.
   const legacy = hook.prStages.some(s=>s.command?.trim()==="gh-merge-latest -y");
   const verified = legacy || hook.prStages.some(s=>s.type==="build");
+  const zipBuild = hook.stages.find(s=>s.type==="build");
+  const stages: HookStage[] = [];
+  for (const stage of hook.prStages) {
+    const token = stage.command?.trim();
+    if (token === "gh-merge-latest -y") continue;
+    if (stage.type === "build" || token === "build" || token === "build@nix" || token === "build@no-nix") {
+      const nix = stage.type === "build" ? stage.nix_flake :
+        token === "build" ? undefined : token === "build@nix";
+      stages.push({type:"build", nix_flake:nix ?? zipBuild?.nix_flake});
+    } else {
+      stages.push(stage);
+    }
+  }
   if (verified) {
-    const stages = hook.prStages.filter(s=>s.command?.trim()!=="gh-merge-latest -y");
     if (!stages.some(s=>s.type==="build")) {
       const explicit = stages.find(s=>s.command?.trim()===hook.build_command?.trim() || s.command?.trim()==="wcc build -o");
-      if (!explicit) stages.unshift({type:"build"});
+      if (!explicit) stages.unshift({type:"build",nix_flake:zipBuild?.nix_flake});
     }
     const run = async (args:string[], cwd:string, restoring=false) => {
       if (!restoring) assertHookActive(signal);
@@ -3628,7 +3642,7 @@ async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr:
     await sql`UPDATE chat_pull_requests SET state='MERGED',checked_at=now() WHERE chat_id=${id} AND url=${pr}`;
     finishHookProgress(id,"completed");
   } else {
-    await runHookPipeline(page,id,hook,null,configPath,signal);
+    await runHookPipeline(page,id,{...hook,prStages:stages},null,configPath,signal);
   }
 }
 
@@ -3783,10 +3797,13 @@ async function runHookPipeline(
   const defaultBuildCommand = hookDefaults?.default_build_command?.trim() || "wcc build -o";
   const failureReportMaxChars = Math.max(1024, Math.min(24000, hookDefaults?.failure_report_max_chars ?? 6500));
   const stages = archive === null ? hook.prStages! : hook.stages;
+  // Keep the original streams for this run. The popup timeline is bounded,
+  // may include earlier runs, and truncates long compiler output.
+  const prBuildLogs: string[] = [];
   for (let index = 0; index < stages.length; index++) {
     assertHookActive(hookSignal);
     const stage = stages[index]!;
-    const label = `${index + 1}/${stages.length} ${archive === null ? "PR" : stage.type}`;
+    const label = `${index + 1}/${stages.length} ${archive === null ? "PR " : ""}${stage.type}`;
     const started = performance.now();
     setHookStage(chatId, label);
     log.info(`[hook] stage START chat=${chatId} stage=${label} cwd=${stage.type === "custom" || stage.type === "build" ? buildDir : projectDir}`);
@@ -3811,25 +3828,41 @@ async function runHookPipeline(
       recordHookTrace(chatId, "hook command finished", `${label} exit [${result.code}]`, performance.now() - started);
       log.info(`[hook] command FINISHED chat=${chatId} stage=${label} exit=${result.code} duration_ms=${Math.round(performance.now() - started)}${result.stderr ? ` stderr=${result.stderr.slice(-1000)}` : ""}`);
       assertHookActive(hookSignal);
+      const isBuild = stage.type === "build" || shellCommand.trim() === hook.build_command?.trim() ||
+        shellCommand.trim() === defaultBuildCommand || shellCommand.trim() === "wcc build -o";
+      const earlierBuildPassed = prBuildLogs.length > 0;
+      if (archive === null && (result.code !== 0 || isBuild)) {
+        prBuildLogs.push([`${label} · exit ${result.code}`,
+          result.stdout && "stdout\n" + result.stdout,
+          result.stderr && "stderr\n" + result.stderr,
+        ].filter(Boolean).join("\n"));
+      }
       if (result.code !== 0) {
         if (stage.type === "build" || checkout) {
           // `wcc build -o` prints the same clean output that wcc copies to the
           // clipboard. stdout is the primary source; stderr is only a fallback.
           // Never invoke wl-paste: its output is stale and can block on Wayland.
-          const diagnostic = (checkout ? [result.stdout,result.stderr].filter(Boolean).join("\n") : result.stdout || result.stderr) ||
+          const diagnostic = (archive === null ? prBuildLogs.join("\n\n") : result.stdout || result.stderr) ||
             `build command failed with exit code ${result.code}`;
           // failure_report_max_chars is an INLINE threshold, never a truncation
           // limit. Preserve complete stdout (or stderr fallback) in a local file
           // before attempting to upload, so no compiler diagnostics are lost.
-          const heading = `${checkout ? hookProgressByChat.get(chatId)?.pr+" " : ""}Build failed (exit code ${result.code}). Pipeline stopped at ${label}.`;
+          const pr = archive === null ? hookProgressByChat.get(chatId)?.pr : undefined;
+          const failure = isBuild ? "Build failed" : "PR custom stage failed";
+          const prior = !isBuild && earlierBuildPassed ? " The build command exited 0." : "";
+          const heading = `${pr ? pr+" " : ""}${failure} (exit code ${result.code}). Pipeline stopped at ${label}.${prior}`;
           let report = `${heading}\n\n${diagnostic}`;
           const attachments: string[] = [];
-          if (report.length > failureReportMaxChars) {
+          const saveLog = async () => {
             const logsDir = resolveFromConfig(configPath, "./var/build-logs");
             await mkdir(logsDir, { recursive: true });
             const stamp = new Date().toISOString().replace(/[:.]/g, "-");
             const logFile = path.join(logsDir, `build-${chatId}-${stamp}.log`);
             await writeFile(logFile, `${heading}\nCommand: ${shellCommand}\n\n${diagnostic}\n`, "utf8");
+            return logFile;
+          };
+          if (report.length > failureReportMaxChars) {
+            const logFile = await saveLog();
             attachments.push(logFile);
             report = `${heading}\nFull build output attached as ${path.basename(logFile)} (${Buffer.byteLength(diagnostic, "utf8")} bytes).`;
             log.info(`[hook] complete build log saved chat=${chatId} path=${logFile} bytes=${Buffer.byteLength(diagnostic, "utf8")}`);
@@ -3837,12 +3870,17 @@ async function runHookPipeline(
           log.info(`[hook] sending build diagnostic chat=${chatId} inline_chars=${report.length} attachments=${attachments.length}`);
           try {
             const submission = await sendInPage(page, report, chatId, attachments);
-            if (submission !== "confirmed") {
-              await page.evaluate(() => (window as any).__ctlDeferredFailure?.("Build diagnostic submission unconfirmed; cancel queue and verify the report before retrying"));
-            }
+            if (submission !== "confirmed") throw new Error("Submission unconfirmed. Verify the chat before retrying.");
+            recordHookTrace(chatId,"build report sent",attachments[0] ?? "inline");
           } catch (sendError) {
-            await page.evaluate(() => (window as any).__ctlDeferredFailure?.("Build diagnostic could not be submitted; cancel queue and verify the report before retrying")).catch(() => {});
-            log.error(`[hook] failed to send build diagnostic chat=${chatId} saved_log=${attachments[0] || "inline"}: ${formatError(sendError)}`);
+            const saved = attachments[0] ?? await saveLog().catch(error => {
+              log.error(`[hook] could not save diagnostic: ${formatError(error)}`);
+              return "save failed";
+            });
+            const detail = `Build report delivery failed or unconfirmed. Log: ${saved}\n${formatError(sendError)}`;
+            recordHookTrace(chatId,"build report delivery error",detail);
+            await page.evaluate(() => (window as any).__ctlDeferredFailure?.("Verify build report delivery before retrying")).catch(() => {});
+            log.error(`[hook] chat=${chatId} ${detail}`);
           }
         }
         throw new Error(`hook ${label} failed (exit ${result.code}): ${(result.stderr || result.stdout).slice(-1800)}`);
