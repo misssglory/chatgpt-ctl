@@ -3828,9 +3828,10 @@ async function runHookPipeline(
       recordHookTrace(chatId, "hook command finished", `${label} exit [${result.code}]`, performance.now() - started);
       log.info(`[hook] command FINISHED chat=${chatId} stage=${label} exit=${result.code} duration_ms=${Math.round(performance.now() - started)}${result.stderr ? ` stderr=${result.stderr.slice(-1000)}` : ""}`);
       assertHookActive(hookSignal);
-      if (archive === null && (result.code !== 0 || stage.type === "build" ||
-          shellCommand.trim() === hook.build_command?.trim() || shellCommand.trim() === defaultBuildCommand ||
-          shellCommand.trim() === "wcc build -o")) {
+      const isBuild = stage.type === "build" || shellCommand.trim() === hook.build_command?.trim() ||
+        shellCommand.trim() === defaultBuildCommand || shellCommand.trim() === "wcc build -o";
+      const earlierBuildPassed = prBuildLogs.length > 0;
+      if (archive === null && (result.code !== 0 || isBuild)) {
         prBuildLogs.push([`${label} · exit ${result.code}`,
           result.stdout && "stdout\n" + result.stdout,
           result.stderr && "stderr\n" + result.stderr,
@@ -3847,7 +3848,9 @@ async function runHookPipeline(
           // limit. Preserve complete stdout (or stderr fallback) in a local file
           // before attempting to upload, so no compiler diagnostics are lost.
           const pr = archive === null ? hookProgressByChat.get(chatId)?.pr : undefined;
-          const heading = `${pr ? pr+" " : ""}Build failed (exit code ${result.code}). Pipeline stopped at ${label}.`;
+          const failure = isBuild ? "Build failed" : "PR custom stage failed";
+          const prior = !isBuild && earlierBuildPassed ? " The build command exited 0." : "";
+          const heading = `${pr ? pr+" " : ""}${failure} (exit code ${result.code}). Pipeline stopped at ${label}.${prior}`;
           let report = `${heading}\n\n${diagnostic}`;
           const attachments: string[] = [];
           const saveLog = async () => {
