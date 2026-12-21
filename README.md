@@ -955,6 +955,10 @@ chatgpt-ctl hook set "My Rust chat" --folder ~/src/my-project --child-folder rus
 chatgpt-ctl hook set "Docs chat" --folder ~/src/docs --child-folder website --build-command "bun run build"
 chatgpt-ctl hook set "No build chat" --folder ~/src/docs --child-folder website --build-command none
 chatgpt-ctl hook list
+chatgpt-ctl hook chats                        # hook root is the current directory
+chatgpt-ctl hook chats --folder ~/src/docs    # also accepts a positional path
+chatgpt-ctl hook copy 0 -1                    # first open pane to last
+chatgpt-ctl hook copy "My Rust chat" "New project" --replace
 chatgpt-ctl hook show "My project chat"
 chatgpt-ctl hook run                           # run against the virtual-focus chat
 chatgpt-ctl hook run "My project chat"      # manually use the newest ZIP in a specific chat
@@ -962,6 +966,16 @@ chatgpt-ctl hook disable "My project chat"  # keep configuration, pause automati
 chatgpt-ctl hook enable "My project chat"
 chatgpt-ctl hook remove "My project chat"
 ```
+
+`hook copy SOURCE DESTINATION` (alias `hook translate`) accepts UUIDs, unique title
+substrings and live pane indices on either side. It copies ZIP and PR stages,
+folder, build, Nix and clipboard settings and the enabled state. The source
+stays intact. Run history and logs stay with their original chat. Use
+`--replace` to overwrite an existing destination hook.
+
+`hook chats [DIR]` lists UUIDs, titles and enabled states for all chats with
+that exact hook root, including closed panes and disabled hooks. It resolves
+relative paths and symlinks and defaults to the current working directory.
 
 `--folder` is resolved and stored as an absolute path. `--child-folder` defaults to `.`.
 `--build-command` is a shell command executed with the child folder as its working directory;
