@@ -323,7 +323,8 @@ enum HookAction {
     Pr {
         #[arg(allow_hyphen_values = true)]
         chat: String,
-        /// Use build, build@nix or build@no-nix for a verified squash merge. Custom-only stages skip automatic merge.
+        /// Ordered stages as in hook set. Insert merge after build to run subsequent custom stages after sync.
+        /// Custom-only stages skip automatic merge.
         #[arg(long = "stage", value_name = "COMMAND", conflicts_with = "disable")]
         stages: Vec<String>,
         /// Replace the PR build with a standalone command, without wrapping it in nix develop
@@ -927,39 +928,83 @@ async fn run_hook_request(chat: Option<String>, pr: Option<String>, database_url
     Ok(())
 }
 
+fn parse_hook_stage(raw: &str) -> Result<serde_json::Value> {
+    let (kind, command) = raw.split_once(':').map_or((raw, None), |(k,c)| (k, Some(c)));
+    let (name, nix) = if let Some(name) = kind.strip_suffix("@no-nix") {
+        (name, Some(false))
+    } else if let Some(name) = kind.strip_suffix("@nix") {
+        (name, Some(true))
+    } else { (kind, None) };
+    let mut stage = match (name, command) {
+        ("build", None) => serde_json::json!({"type":"build"}),
+        ("git-add" | "git-commit", None) if nix.is_none() => serde_json::json!({"type":name}),
+        ("custom", Some(cmd)) if !cmd.trim().is_empty() => serde_json::json!({"type":"custom","command":cmd}),
+        _ => anyhow::bail!("invalid --stage '{raw}': expected build, git-add, git-commit or custom:COMMAND with optional @nix or @no-nix on build/custom"),
+    };
+    if let Some(value) = nix { stage["nix_flake"] = value.into(); }
+    Ok(stage)
+}
+
+fn pr_pipeline(mut stages: Vec<String>, build: Option<&str>, after: Vec<String>) -> Result<serde_json::Value> {
+    if stages.is_empty() { stages.push("build".into()); }
+    let mut pipeline = Vec::new();
+    let mut merged = false;
+    let mut builds = 0;
+    let mut legacy = false;
+    for raw in stages {
+        let token = raw.trim();
+        if token == "merge" {
+            if merged || builds == 0 { anyhow::bail!("use one merge stage after build"); }
+            merged = true;
+            continue;
+        }
+        let mut stage = match token {
+            "" => anyhow::bail!("empty PR stage"),
+            "git-add" | "git-commit" => anyhow::bail!("use merge for PRs instead of {token}"),
+            "build" | "build@nix" | "build@no-nix" => {
+                if merged { anyhow::bail!("build must precede merge"); }
+                builds += 1;
+                if let Some(command) = build {
+                    if builds > 1 || token == "build@nix" || command.trim().is_empty() || command.trim().eq_ignore_ascii_case("none") {
+                        anyhow::bail!("--build-command requires a nonempty command and one build or build@no-nix stage");
+                    }
+                    serde_json::json!({"type":"pr-build","command":command})
+                } else { parse_hook_stage(token)? }
+            }
+            _ if token.starts_with("custom:") || token.starts_with("custom@") => {
+                let mut custom = parse_hook_stage(token)?;
+                custom["type"] = if merged { "post-custom" } else { "pr-custom" }.into();
+                custom
+            }
+            _ => {
+                if token == "gh-merge-latest -y" {
+                    if merged { anyhow::bail!("duplicate merge command"); }
+                    legacy = true;
+                }
+                serde_json::json!({"type":"custom","command":raw,"nix_flake":false})
+            }
+        };
+        if merged && stage["type"] == "custom" { stage["type"] = "after-merge".into(); }
+        pipeline.push(stage);
+    }
+    if builds == 0 && (build.is_some() || (!after.is_empty() && !legacy)) {
+        anyhow::bail!("include a build stage before merging");
+    }
+    for cmd in after {
+        if cmd.trim().is_empty() { anyhow::bail!("empty PR stage"); }
+        pipeline.push(serde_json::json!({"type":"after-merge","command":cmd}));
+    }
+    Ok(serde_json::Value::Array(pipeline))
+}
+
 async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
     ensure_hook_table(client).await?;
     match action {
-        HookAction::Pr { chat, mut stages, build_command, after_merge, disable } => {
+        HookAction::Pr { chat, stages, build_command, after_merge, disable } => {
             let id = resolve_chat_id(client, &chat).await?;
-            if stages.is_empty() { stages.push("build".into()); }
-            if let Some(command) = &build_command {
-                if command.trim().is_empty() || command.trim().eq_ignore_ascii_case("none") {
-                    anyhow::bail!("expected a nonempty PR build command");
-                }
-                let builds: Vec<_> = stages.iter().map(|s| s.trim())
-                    .filter(|s| matches!(*s, "build" | "build@nix" | "build@no-nix")).collect();
-                if builds.len() != 1 || builds[0] == "build@nix" {
-                    anyhow::bail!("--build-command requires exactly one build or build@no-nix stage");
-                }
-            }
-            if !after_merge.is_empty() && !stages.iter().any(|s| matches!(s.trim(), "build" | "build@nix" | "build@no-nix" | "gh-merge-latest -y")) {
-                anyhow::bail!("--after-merge requires a verified PR build");
-            }
-            if stages.iter().chain(&after_merge).any(|cmd| cmd.trim().is_empty()) {
-                anyhow::bail!("empty PR stage");
-            }
-            let pipeline = (!disable).then(|| serde_json::Value::Array(stages.iter()
-                .map(|cmd| match cmd.trim() {
-                    "build" | "build@no-nix" if build_command.is_some() =>
-                        serde_json::json!({"type":"pr-build","command":build_command}),
-                    "build" => serde_json::json!({"type":"build"}),
-                    "build@nix" => serde_json::json!({"type":"build","nix_flake":true}),
-                    "build@no-nix" => serde_json::json!({"type":"build","nix_flake":false}),
-                    _ => serde_json::json!({"type":"custom","command":cmd,"nix_flake":false}),
-                })
-                .chain(after_merge.iter().map(|cmd| serde_json::json!({"type":"after-merge","command":cmd})))
-                .collect()));
+            let pipeline = if disable { None } else {
+                Some(pr_pipeline(stages, build_command.as_deref(), after_merge)?)
+            };
             if client.execute("UPDATE chat_hooks SET pr_stages=$2, updated_at=now() WHERE chat_id=$1", &[&id, &pipeline]).await? == 0 {
                 anyhow::bail!("configure the project folder with hook set first");
             }
@@ -983,34 +1028,7 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
                 default_stages.push(serde_json::json!({"type":"git-add"}));
                 default_stages
             } else {
-                stages.iter().map(|raw| {
-                    let (spec, nix_setting): (&str, Option<bool>) =
-                        if let Some(command) = raw.strip_prefix("custom@nix:") {
-                            (command, Some(true))
-                        } else if let Some(command) = raw.strip_prefix("custom@no-nix:") {
-                            (command, Some(false))
-                        } else if raw == "build@nix" {
-                            ("build", Some(true))
-                        } else if raw == "build@no-nix" {
-                            ("build", Some(false))
-                        } else {
-                            (raw.as_str(), None)
-                        };
-                    let mut stage = match spec {
-                        _ if raw.starts_with("custom@nix:") || raw.starts_with("custom@no-nix:") => {
-                            if spec.trim().is_empty() { anyhow::bail!("empty command in --stage '{}'", raw); }
-                            serde_json::json!({"type":"custom","command":spec})
-                        },
-                        "build" | "git-add" | "git-commit" => serde_json::json!({"type":spec}),
-                        _ if spec.starts_with("custom:") && !spec[7..].trim().is_empty() =>
-                            serde_json::json!({"type":"custom","command":&spec[7..]}),
-                        _ => anyhow::bail!("invalid --stage '{}': expected build[@nix|@no-nix], git-add, git-commit, custom[:COMMAND] or custom@[nix|no-nix]:COMMAND", raw),
-                    };
-                    if let Some(use_nix) = nix_setting {
-                        stage["nix_flake"] = serde_json::json!(use_nix);
-                    }
-                    Ok(stage)
-                }).collect::<Result<Vec<_>>>()?
+                stages.iter().map(|raw| parse_hook_stage(raw)).collect::<Result<Vec<_>>>()?
             };
             let stages_json = serde_json::to_value(stages)?;
             let folder_text = folder.to_string_lossy().to_string();
@@ -2310,6 +2328,21 @@ mod cli_completion_tests {
                 assert_eq!(chat_option.as_deref(), Some("-1"));
             }
             _ => panic!("expected open command"),
+        }
+    }
+
+    #[test]
+    fn ordered_pr_stages() {
+        let stages = ["custom@no-nix:hydra-zellij stop", "build", "merge", "custom@no-nix:hydra-zellij reset"];
+        let pipeline = pr_pipeline(stages.map(String::from).to_vec(), Some("nix run .#build-all"), vec![]).unwrap();
+        assert_eq!(pipeline, serde_json::json!([
+            {"type":"pr-custom","command":"hydra-zellij stop","nix_flake":false},
+            {"type":"pr-build","command":"nix run .#build-all"},
+            {"type":"post-custom","command":"hydra-zellij reset","nix_flake":false}
+        ]));
+        assert_eq!(parse_hook_stage("custom@nix:echo a:b").unwrap()["command"], "echo a:b");
+        for bad in [vec!["merge"], vec!["build","merge","build"], vec!["build","merge","merge"], vec!["custom@no-nix:"]] {
+            assert!(pr_pipeline(bad.into_iter().map(String::from).collect(), None, vec![]).is_err());
         }
     }
 

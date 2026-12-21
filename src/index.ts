@@ -525,7 +525,7 @@ function openDb(cfg: Config): Sql {
   return postgres(url, { max: 4, idle_timeout: 20 });
 }
 
-type HookStage = { type: "build" | "git-add" | "git-commit" | "custom" | "after-merge"; command?: string; nix_flake?: boolean };
+type HookStage = { explicitCustom?: boolean; type: "build" | "git-add" | "git-commit" | "custom" | "after-merge"; command?: string; nix_flake?: boolean };
 
 type ChatHook = {
   folder: string;
@@ -1073,6 +1073,13 @@ function parseHookStages(raw: unknown, buildCommand: string | null, pr = false):
   ];
   if (!Array.isArray(decoded)) throw new Error("hook stages must be a JSON array");
   return decoded.map((step, index) => {
+    if (pr && (step?.type === "pr-custom" || step?.type === "post-custom")) {
+      if (typeof step.command !== "string" || !step.command.trim() ||
+          (step.nix_flake !== undefined && typeof step.nix_flake !== "boolean"))
+        throw new Error("Invalid custom PR command");
+      return {type:step.type === "post-custom" ? "after-merge" : "custom",
+        explicitCustom:true,command:step.command,nix_flake:step.nix_flake} as HookStage;
+    }
     if (pr && step?.type === "pr-build") {
       if (typeof step.command !== "string" || !step.command.trim() || step.command.trim().toLowerCase() === "none")
         throw new Error("Invalid standalone PR build command");
@@ -3666,13 +3673,13 @@ async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr:
   // original merge opt-in for command-only pipelines.
   const afterMerge = hook.prStages.filter(s=>s.type==="after-merge");
   const checks = hook.prStages.filter(s=>s.type!=="after-merge");
-  const legacy = checks.some(s=>s.type==="custom" && s.command?.trim()==="gh-merge-latest -y");
+  const legacy = checks.some(s=>!s.explicitCustom && s.type==="custom" && s.command?.trim()==="gh-merge-latest -y");
   const verified = legacy || checks.some(s=>s.type==="build");
   const zipBuild = hook.stages.find(s=>s.type==="build");
   const stages: HookStage[] = [];
   if (afterMerge.length && !verified) throw new Error("Post-merge commands require a verified build");
   for (const stage of checks) {
-    const token = stage.type==="custom" ? stage.command?.trim() : undefined;
+    const token = !stage.explicitCustom && stage.type==="custom" ? stage.command?.trim() : undefined;
     if (token === "gh-merge-latest -y") continue;
     if (stage.type === "build" || token === "build" || token === "build@nix" || token === "build@no-nix") {
       const nix = stage.type === "build" ? stage.nix_flake :
@@ -3875,7 +3882,7 @@ async function runHookPipeline(
     assertHookActive(hookSignal);
     const configured = stages[index]!;
     const postMerge = configured.type === "after-merge";
-    const stage: HookStage = postMerge ? {type:"custom",command:configured.command,nix_flake:false} : configured;
+    const stage: HookStage = postMerge ? {type:"custom",command:configured.command,nix_flake:configured.explicitCustom ? configured.nix_flake : false} : configured;
     const label = `${index + 1}/${stages.length} ${archive === null ? "PR " : ""}${configured.type}`;
     const started = performance.now();
     setHookStage(chatId, label);
@@ -3905,7 +3912,7 @@ async function runHookPipeline(
         shellCommand.trim() === defaultBuildCommand || shellCommand.trim() === "wcc build -o";
       if (result.code !== 0) {
         // Other stages still stop the pipeline and retain their popup trace.
-        if (stage.type === "build" || (checkout && !postMerge && isBuild)) {
+        if (stage.type === "build" || (checkout && !configured.explicitCustom && !postMerge && isBuild)) {
           // `wcc build -o` prints the same clean output that wcc copies to the
           // clipboard. stdout is the primary source; stderr is only a fallback.
           // Never invoke wl-paste: its output is stale and can block on Wayland.

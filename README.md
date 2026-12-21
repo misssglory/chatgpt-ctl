@@ -823,10 +823,23 @@ If entering the development shell already builds the project, select a standalon
 PR build command. For example, a flake exposing a cached `build-all` app can use
 
 ```bash
-chatgpt-ctl hook pr "My project chat" --build-command 'nix run .#build-all' --after-merge 'hydra-zellij reset'
+chatgpt-ctl hook pr "My project chat" \
+  --build-command 'nix run .#build-all' \
+  --stage 'custom@no-nix:hydra-zellij stop' \
+  --stage build \
+  --stage merge \
+  --stage 'custom@no-nix:hydra-zellij reset'
 ```
 
-This runs the command once through `sh -lc` in the build directory, bypassing
+PR hooks share the general hook's folder and Nix setting. As in `hook set`,
+`custom:COMMAND` inherits that setting and `custom@nix:` or `custom@no-nix:`
+overrides it. The watcher checks out the PR before the first stage. Place
+`merge` after the build to squash-merge and sync main before the remaining
+custom commands. If a check fails, the reset is skipped and services can
+remain stopped. Without a merge marker, verified pipelines merge after
+all checks. Bare shell commands retain their existing non-Nix behavior.
+
+The standalone build runs once through `sh -lc` in the build directory, bypassing
 the inherited `nix develop` wrapper and replacing the usual build command for
 PRs only. The command must exit nonzero on build failure. If specifying stages
 explicitly, include exactly one `--stage build` or `--stage build@no-nix`.
@@ -835,7 +848,7 @@ Use repeated `--after-merge` flags for ordered commands in the configured build
 directory. This requires the project to start on `main`. Commands run via
 `sh -lc` after GitHub confirms the merge and the local fast-forward succeeds.
 A failure stops remaining commands and appears in the popup. The PR stays
-merged. Existing `--stage` commands remain pre-merge checks.
+merged. Stages before `merge` remain pre-merge checks.
 
 **Enabling the default PR hook allows unattended builds and squash merges.**
 Only enable it for trusted projects. A newly completed assistant answer with

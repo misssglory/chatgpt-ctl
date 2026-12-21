@@ -53,6 +53,10 @@ try {
       commands.push(argv);
       if(['wcc build -o','nix run .#build-all'].includes(argv.at(-1)))
         return {code:failBuild?1:0,stdout:output,stderr:'compiler stderr'};
+      if(argv.at(-1)==='hydra-zellij stop') {
+        assert.equal(merged,false);
+        return {code:0,stdout:'stop',stderr:''};
+      }
       if(success && argv.at(-1)==='hydra-zellij reset') return {code:0,stdout:'reset',stderr:''};
       return {code:127,stdout:'',stderr:'sh: check: command not found'};
     }
@@ -78,12 +82,16 @@ try {
   assert.equal(await page.locator('#messages > div').count(),0);
   const parse=Function(ts.transpile(source.slice(source.indexOf('function parseHookStages('),
     source.indexOf('\n}',source.indexOf('function parseHookStages('))+2),{target:ts.ScriptTarget.ESNext})+';return parseHookStages;')();
-  const standalone=[{type:'pr-build',command:'nix run .#build-all'},{type:'after-merge',command:'hydra-zellij reset'}];
+  merged=false;
+  hook.nix_flake=true;
+  const standalone=[{type:'pr-custom',command:'hydra-zellij stop',nix_flake:false},
+    {type:'pr-build',command:'nix run .#build-all'},
+    {type:'post-custom',command:'hydra-zellij reset',nix_flake:false}];
   assert.throws(()=>parse(standalone,null));
   hook.prStages=parse(standalone,null,true);
   commands.length=0;
   await invoke();
-  assert.deepEqual(commands,[['sh','-lc','nix run .#build-all'],['sh','-lc','hydra-zellij reset']]);
+  assert.deepEqual(commands,[['sh','-lc','hydra-zellij stop'],['sh','-lc','nix run .#build-all'],['sh','-lc','hydra-zellij reset']]);
   merged=false;
   commands.length=0;
   hook.prStages=[{type:'build'},{type:'after-merge',command:'hydra-zellij reset'},
@@ -93,6 +101,7 @@ try {
   assert.deepEqual(commands.map(a=>a.at(-1)),['wcc build -o','hydra-zellij reset','fail']);
   assert.equal(await page.locator('#messages > div').count(),0);
   success=false;
+  merged=false;
   hook.prStages=parse(standalone,null,true);
   failBuild=true;
   output='first line\n'+'x'.repeat(40000)+'\nfinal compiler error';
