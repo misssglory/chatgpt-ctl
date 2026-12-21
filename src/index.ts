@@ -33,7 +33,7 @@ import { zipTargetsAfterCursor, zipTargetIsAfterCursor } from "./zip-cursor.mjs"
 import { shouldMarkZipHandled } from "./historical-zip-eligibility.mjs";
 import { autoZipCandidates } from "./auto-zip-candidates.mjs";
 import { nextZipAutoRetry, pendingZipCandidates } from "./auto-zip-retry.mjs";
-import { observePullRequest } from "./pr-hook.mjs";
+import { buildAndMerge, pullLinks } from "./pr-hook.mjs";
 import { freshZipCandidates } from "./fresh-zip-candidates.mjs";
 import { rememberCompletedAssistantZipMessages, eligibleLateZipMessageIds } from "./late-zip-eligibility.mjs";
 import { conversationLengthLimitPattern } from "./conversation-length-limit.mjs";
@@ -108,6 +108,7 @@ interface ScrapedMessage {
   turnOrder?: number;
   /** Native parent question UUID, when the search unit exposes it. */
   questionId?: string;
+  pullLinks?: string[];
   /** true when the UI no longer shows a streaming / "stop generating" state */
   completed: boolean;
 }
@@ -1044,6 +1045,10 @@ async function ensureHookSchema(sql: Sql): Promise<void> {
   `);
   // Keep existing installations compatible; this is a non-destructive additive migration.
   await sql.unsafe("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS build_command text DEFAULT 'wcc build'");
+  await sql`CREATE TABLE IF NOT EXISTS chat_pull_requests (
+    chat_id uuid REFERENCES chats(id) ON DELETE CASCADE, message_id uuid, question_id uuid,
+    url text, state text NOT NULL DEFAULT 'UNKNOWN', checked_at timestamptz, claimed boolean DEFAULT false,
+    PRIMARY KEY (chat_id,message_id,url))`;
   await sql.unsafe("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS pr_stages jsonb");
   await sql.unsafe("ALTER TABLE chat_hooks ADD COLUMN IF NOT EXISTS stages jsonb");
 }
@@ -1480,6 +1485,7 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
 
     // --- messages: only nodes belonging to this conversation ---
     const messages: Array<{
+      pullLinks?: string[];
       id: string;
       role: "user" | "assistant" | "system" | "tool";
       content: string;
@@ -1636,6 +1642,8 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
         role,
         content,
         sequence: seq++,
+        pullLinks: role === "assistant" ? Array.from(node.querySelectorAll<HTMLAnchorElement>('a[href*="/pull/"]'))
+          .filter(a => !a.closest('pre,code,[data-chatgpt-ctl-local-ui]')).map(a => a.href) : [],
         ...(turnMatch ? { turnOrder: Number(turnMatch[1]) } : {}),
         ...(parentMatch && role === "assistant" ? {questionId:parentMatch[1]!.toLowerCase()} : {}),
         completed: !isStreaming,
@@ -2343,8 +2351,55 @@ async function ensureChatFilesSchema(sql: Sql): Promise<void> {
     ON chatgpt_watcher_files (discovered_at DESC, id DESC)`;
 }
 
+const prChecks = new Map<string, number>();
+async function indexPullRequests(sql: Sql, chat: ScrapedChat) {
+  for (const msg of chat.messages) {
+    if (!msg.completed) continue;
+    for (const url of pullLinks(msg)) {
+      const key = chat.id + msg.id + url;
+      if (prChecks.has(key)) continue;
+      await sql`INSERT INTO chat_pull_requests(chat_id,message_id,question_id,url)
+        VALUES (${chat.id},${msg.id},${msg.questionId ?? null},${url})
+        ON CONFLICT(chat_id,message_id,url) DO NOTHING`;
+      prChecks.set(key,Date.now());
+      prChecks.delete(chat.id);
+    }
+  }
+  if ((prChecks.get(chat.id) ?? 0) > Date.now()) return;
+  prChecks.set(chat.id, Date.now()+30000);
+  const stale = await sql`SELECT url FROM chat_pull_requests WHERE chat_id=${chat.id}
+    AND state <> 'MERGED' AND (checked_at IS NULL OR checked_at < now()-interval '30 seconds')
+    GROUP BY url ORDER BY min(checked_at) NULLS FIRST LIMIT 10`;
+  for (const {url} of stale) void refreshPrState(sql,chat.id,url);
+}
+
+async function refreshPrState(sql:Sql, id:string, url:string) {
+  try {
+    const result = await commandOutput(["gh","pr","view",url,"--json","state","--jq",".state"],undefined,undefined,15000);
+    const state = result.stdout.trim();
+    if (result.code || !["OPEN","MERGED","CLOSED"].includes(state)) throw new Error(result.stderr || "invalid PR state");
+    await sql`UPDATE chat_pull_requests SET state=${state}, checked_at=now()
+      WHERE chat_id=${id} AND url=${url} AND state <> 'MERGED'`;
+  } catch (error) {
+    log.warn(`[hook] status unavailable for ${url}: ${formatError(error)}`);
+    await sql`UPDATE chat_pull_requests SET checked_at=now(),state='UNKNOWN'
+      WHERE chat_id=${id} AND url=${url} AND state <> 'MERGED'`.catch(()=>{});
+  }
+}
+
+async function latestPrForHeader(sql:Sql,id:string) {
+  const rows = await sql`SELECT p.url,p.state,p.message_id FROM chat_pull_requests p
+    JOIN messages m ON m.id=p.message_id AND m.chat_id=p.chat_id
+    WHERE p.chat_id=${id} AND NOT EXISTS (
+      SELECT 1 FROM chatgpt_watcher_files f JOIN messages z ON z.id::text=f.message_id AND z.chat_id=f.chat_id
+      WHERE f.chat_id=p.chat_id AND f.role='assistant' AND f.label ILIKE '%.zip' AND z.sequence>m.sequence)
+    ORDER BY m.sequence DESC, p.url DESC LIMIT 1`;
+  return rows[0] ?? null;
+}
+
 const indexedFileSignatures = new Map<string, string>();
 async function indexChatFiles(sql: Sql, page: Page, chat: ScrapedChat): Promise<void> {
+  await indexPullRequests(sql,chat);
   const files = await findChatFiles(page, chat.messages);
   const signature = files.map((file) => `${file.identity}:${file.userExcerpt}`).join("\n");
   if (indexedFileSignatures.get(chat.id) === signature) return;
@@ -3522,6 +3577,43 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
   throw new Error("send: report remained in composer after 3 submit attempts; not confirmed sent");
 }
 
+async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr: string,
+  configPath: string, signal: AbortSignal) {
+  if (!hook.enabled || !hook.prStages?.length) throw new Error("Enable the PR hook first");
+  const folder = resolveFromConfig(configPath, hook.folder);
+  // Upgrade the original helper in place. Never merge an unrelated latest PR.
+  const legacy = hook.prStages.some(s=>s.command?.trim()==="gh-merge-latest -y");
+  const verified = legacy || hook.prStages.some(s=>s.type==="build");
+  if (verified) {
+    const stages = hook.prStages.filter(s=>s.command?.trim()!=="gh-merge-latest -y");
+    if (!stages.some(s=>s.type==="build")) {
+      const explicit = stages.find(s=>s.command?.trim()===hook.build_command?.trim() || s.command?.trim()==="wcc build -o");
+      if (!explicit) stages.unshift({type:"build"});
+    }
+    const run = async (args:string[], cwd:string) => {
+      assertHookActive(signal);
+      recordHookTrace(id,"command",args.join(" "));
+      const result = await commandOutput(args,cwd,undefined,120000,signal);
+      if (result.stdout && args[1]!=="remote") recordHookTrace(id,"stdout",result.stdout);
+      if (result.stderr) recordHookTrace(id,"stderr",result.stderr);
+      recordHookTrace(id,"command exit",`exit [${result.code}]`);
+      assertHookActive(signal);
+      if (result.code) throw new Error(result.stderr || `${args[0]} failed`);
+      return result.stdout;
+    };
+    await buildAndMerge(pr,folder,run,label=>setHookStage(id,label),async dir=>{
+      await runHookPipeline(page,id,{...hook,prStages:stages},null,configPath,signal,dir);
+      const current = await loadChatHook(sql,id);
+      if (!current?.enabled || JSON.stringify(current)!==JSON.stringify(hook))
+        throw new Error("Hook configuration changed during build");
+    });
+    await sql`UPDATE chat_pull_requests SET state='MERGED',checked_at=now() WHERE chat_id=${id} AND url=${pr}`;
+    finishHookProgress(id,"completed");
+  } else {
+    await runHookPipeline(page,id,hook,null,configPath,signal);
+  }
+}
+
 async function runHookForZip(page: Page, chatId: string, hook: ChatHook, archive: string,
   configPath: string, signal?: AbortSignal) {
   return runHookPipeline(page, chatId, hook, archive, configPath, signal);
@@ -3534,6 +3626,7 @@ async function runHookPipeline(
   archive: string | null,
   configPath: string,
   hookSignal?: AbortSignal,
+  checkout?: string,
 ) {
   // Record the exact argv and cwd before execution, and both streams after exit.
   async function stageCommand(cmd: string[], cwd?: string, stdin?: string, timeout?: number, signal = hookSignal) {
@@ -3553,7 +3646,7 @@ async function runHookPipeline(
     }
   }
   assertHookActive(hookSignal);
-  const projectDir = resolveFromConfig(configPath, hook.folder);
+  const projectDir = checkout ?? resolveFromConfig(configPath, hook.folder);
   const archiveFiles: string[] = [];
   if (archive !== null) {
     await rememberHookArchive(path.join(projectDir, ".chatgpt-ctl-downloads"), chatId, archive);
@@ -3633,7 +3726,7 @@ async function runHookPipeline(
     }
 
   }
-  const buildDir = archive === null ? projectDir : path.resolve(projectDir, hook.child_folder || ".");
+  const buildDir = archive === null && !checkout ? projectDir : path.resolve(projectDir, hook.child_folder || ".");
   const buildRelative = path.relative(projectDir, buildDir);
   if (buildRelative.startsWith("..") || path.isAbsolute(buildRelative)) {
     throw new Error(`hook child_folder escapes project folder: ${hook.child_folder}`);
@@ -3684,6 +3777,7 @@ async function runHookPipeline(
         ? (hook.build_command === "wcc build" ? defaultBuildCommand : hook.build_command)
         : stage.command;
       if (!shellCommand?.trim() || shellCommand.trim().toLowerCase() === "none") {
+        if (checkout) throw new Error("PR merge requires a build command");
         recordHookTrace(chatId, "hook stage skipped", `${label}: no command`);
         log.info(`[hook] stage SKIP chat=${chatId} stage=${label} (no command)`);
         continue;
@@ -3700,16 +3794,16 @@ async function runHookPipeline(
       log.info(`[hook] command FINISHED chat=${chatId} stage=${label} exit=${result.code} duration_ms=${Math.round(performance.now() - started)}${result.stderr ? ` stderr=${result.stderr.slice(-1000)}` : ""}`);
       assertHookActive(hookSignal);
       if (result.code !== 0) {
-        if (stage.type === "build") {
+        if (stage.type === "build" || checkout) {
           // `wcc build -o` prints the same clean output that wcc copies to the
           // clipboard. stdout is the primary source; stderr is only a fallback.
           // Never invoke wl-paste: its output is stale and can block on Wayland.
-          const diagnostic = result.stdout || result.stderr ||
+          const diagnostic = (checkout ? [result.stdout,result.stderr].filter(Boolean).join("\n") : result.stdout || result.stderr) ||
             `build command failed with exit code ${result.code}`;
           // failure_report_max_chars is an INLINE threshold, never a truncation
           // limit. Preserve complete stdout (or stderr fallback) in a local file
           // before attempting to upload, so no compiler diagnostics are lost.
-          const heading = `Build failed (exit code ${result.code}). Pipeline stopped at ${label}.`;
+          const heading = `${checkout ? hookProgressByChat.get(chatId)?.pr+" " : ""}Build failed (exit code ${result.code}). Pipeline stopped at ${label}.`;
           let report = `${heading}\n\n${diagnostic}`;
           const attachments: string[] = [];
           if (report.length > failureReportMaxChars) {
@@ -3760,6 +3854,7 @@ async function runHookPipeline(
     recordHookTrace(chatId, "hook stage completed", label, performance.now() - started);
     log.info(`[hook] stage FINISHED chat=${chatId} stage=${label} duration_ms=${Math.round(performance.now() - started)}`);
   }
+  if (checkout) return; // The PR lifecycle ends only after GitHub confirms the merge.
   // Persist success at the pipeline boundary, before caller bookkeeping or shutdown.
   assertHookActive(hookSignal);
   finishHookProgress(chatId, "completed");
@@ -4134,13 +4229,13 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     shellQueues.set(shell,task.catch(()=>{}));
     try{return await task;}finally{shellCounts.set(shell,Math.max(0,(shellCounts.get(shell)??1)-1));}
   });
-  await runtime.context.exposeBinding("__chatgptCtlRunHook", async (source, requested: string) => {
+  await runtime.context.exposeBinding("__chatgptCtlRunHook", async (source, requested: string, pr?: string) => {
     const page = source.page;
     const chatId = normalizeUuid(page.url());
     if (!chatId || chatId !== requested || page.isClosed() || source.frame !== page.mainFrame() || new URL(page.url()).origin !== new URL(cfg.chatgpt.url).origin) throw new Error("Hook target unavailable");
     const response = await fetch(`http://${CONTROL_HOST}:${CONTROL_PORT}/hook/run`, {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({chat_id: chatId, reject_running: true})
+      body: JSON.stringify({chat_id: chatId, pr, reject_running: true})
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || `Hook request failed (${response.status})`);
@@ -4609,6 +4704,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const chatId = new URL(page.url()).pathname.match(/\/c\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
     if (!chatId || chatId !== requested) return [];
     const rows = await sql`SELECT id::text AS id, role, left(content,1200) AS text, created_at, first_seen_at, completed_at FROM messages WHERE chat_id=${chatId}::uuid AND role IN ('user','assistant') ORDER BY sequence,first_seen_at,id`;
+    const prs = await sql`SELECT message_id,question_id,url,state FROM chat_pull_requests WHERE chat_id=${chatId}`;
     const files = await sql`SELECT message_id, label, role, user_excerpt FROM chatgpt_watcher_files WHERE chat_id=${chatId}::uuid ORDER BY position,id`;
     const filesByMessage = new Map<string, {label:string; role:string}[]>();
     for (const f of files) { if (!f.message_id) continue; const list=filesByMessage.get(f.message_id) ?? []; if (!list.some(x=>x.label===f.label && x.role===f.role)) list.push({label:f.label,role:f.role}); filesByMessage.set(f.message_id,list); }
@@ -4617,7 +4713,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     for(const row of rows){if(row.role!=='user')continue;const excerpt=String(row.text).replace(/\s+/g,' ').slice(0,180);userByExcerpt.set(excerpt,userByExcerpt.has(excerpt)?null:row.id);}
     const ownerByAssistant=new Map<string,string>();
     for(const f of files){if(f.role!=='assistant'||!f.message_id||!f.user_excerpt)continue;const owner=userByExcerpt.get(f.user_excerpt);if(owner)ownerByAssistant.set(f.message_id,owner);}
-    const questions: {id:string;text:string;time:unknown;answerMs:number|null;files:{label:string;role:string}[];hookStatus?:string}[]=[];
+    const questions: {id:string;text:string;time:unknown;answerMs:number|null;files:{label:string;role:string}[];hookStatus?:string;prs?:{url:string;state:string}[]}[]=[];
     let question: typeof questions[number] | undefined;
     for (const row of rows) {
       if (row.role==='user') { question={id:row.id,text:row.text,time:row.created_at,answerMs:null,files:[...(filesByMessage.get(row.id)??[])]}; questions.push(question); }
@@ -4626,12 +4722,15 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     let previousQuestion: typeof questions[number] | undefined;
     for(const row of rows){
       if(row.role==='user'){previousQuestion=questionById.get(row.id);continue;}
-      const ownerId=ownerByAssistant.get(row.id);
+      const links=prs.filter(pr=>pr.message_id===row.id);
+      const ownerId=links[0]?.question_id ?? ownerByAssistant.get(row.id);
       const owner=ownerId?questionById.get(ownerId):previousQuestion;
       if(!owner)continue;
+      for(const pr of links) (owner.prs??=[]).push({url:pr.url,state:pr.state});
       owner.files.push(...(filesByMessage.get(row.id)??[]));
       if(row.completed_at && row.first_seen_at && +new Date(row.completed_at)>+new Date(row.first_seen_at)) owner.answerMs=+new Date(row.completed_at)-+new Date(row.first_seen_at);
-      if(progress?.assistant_id===row.id)owner.hookStatus=progress.status;
+      if(progress && progress.assistant_id===row.id && (!progress.pr || links.some(p=>p.url===progress.pr))) owner.hookStatus=progress.status;
+      else if(links.length) owner.hookStatus=links.some(p=>p.state==="MERGED") ? "completed" : undefined;
     }
     return questions;
   });
@@ -5120,12 +5219,13 @@ function startControlServer(
         if (!chatId) return Response.json({ error: "valid chat_id required" }, { status: 400 });
         const hook = await loadChatHook(sql, chatId);
         if (hookStateDirty.has(chatId) && !hookStateWrites.has(chatId)) await persistHookState(chatId);
-        if (!hook) return Response.json({ chat_id: chatId, configured: false, progress: hookProgressByChat.get(chatId) ?? null,
+        const latest_pr=await latestPrForHeader(sql,chatId);
+        if (!hook) return Response.json({ latest_pr, chat_id: chatId, configured: false, progress: hookProgressByChat.get(chatId) ?? null,
           latest_zip: hookArchiveByChat.get(chatId) ?? null, events: hookTraceByChat.get(chatId) ?? [],
           stats: hookTraceStats(hookTraceByChat.get(chatId) ?? []) });
         const directory = path.resolve(resolveFromConfig(configPath, hook.folder), ".chatgpt-ctl-downloads");
         const latest = await latestHookArchive(directory, chatId);
-        return Response.json({ chat_id: chatId, configured: true, enabled: hook.enabled,
+        return Response.json({ latest_pr, pr_enabled:hook.enabled && Boolean(hook.prStages?.length), chat_id: chatId, configured: true, enabled: hook.enabled,
           latest_zip: latest,
           progress: hookProgressByChat.get(chatId) ?? null,
           events: hookTraceByChat.get(chatId) ?? [],
@@ -5158,7 +5258,7 @@ function startControlServer(
       if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
       try {
         const body = await request.json().catch(() => ({})) as {
-          reject_running?: boolean; chat_id?: string; message_id?: string; chat?: string; directory?: string; extract_to?: string; identity?: string;
+          pr?: string; reject_running?: boolean; chat_id?: string; message_id?: string; chat?: string; directory?: string; extract_to?: string; identity?: string;
           text?: string; files?: string[]; new_chat?: boolean; continue_from?: string; draft?: boolean; zip_followup?: boolean; zip_retries?: number; zip_force_retries?: boolean; wait?: string; browser_name?: string; project?: string; project_id?: string; project_order?: number;
         };
         if (url.pathname === "/project/default") {
@@ -5700,6 +5800,10 @@ function startControlServer(
           }
           const hook = await loadChatHook(sql, chatId);
           if (!hook) return Response.json({ error: `no hook configured for ${chatId}` }, { status: 404 });
+          const linked = body.pr ? (await sql`SELECT message_id,url FROM chat_pull_requests
+            WHERE chat_id=${chatId} AND url=${body.pr} LIMIT 1`)[0] : null;
+          if (body.pr && (!linked || !hook.enabled || !hook.prStages?.length))
+            return Response.json({error:"PR must be linked in this chat and its PR hook enabled"}, {status:409});
           // Manual hook run replaces an ongoing automatic or manual hook.
           const previous = sendGate.runningHooks.get(chatId);
           if (previous && body.reject_running) return Response.json({error: "Hook already running"}, {status:409});
@@ -5711,9 +5815,14 @@ function startControlServer(
           const execution = createHookExecution(chatId);
           sendGate.runningHooks.set(chatId, execution);
           sendGate.activeHooks.add(chatId);
-          startHookProgress(chatId);
+          startHookProgress(chatId,linked?.message_id,linked?.url);
           let archive: string;
           try {
+            if (linked) {
+              await sql`UPDATE chat_pull_requests SET claimed=true WHERE chat_id=${chatId} AND url=${linked.url}`;
+              await runLinkedPr(sql,page,chatId,hook,linked.url,configPath,execution.controller.signal);
+              return Response.json({ok:true,chat_id:chatId,pr:linked.url});
+            }
             archive = await runHookWithLastZip(page, chatId, hook, cfg, configPath, execution.controller.signal);
             finishHookProgress(chatId, "completed");
           } catch (error) {
@@ -5721,6 +5830,7 @@ function startControlServer(
             throw error;
           }
           finally {
+            if (linked) void refreshPrState(sql,chatId,linked.url);
             await hookStateWrites.get(chatId);
             if (sendGate.runningHooks.get(chatId) === execution) {
               sendGate.runningHooks.delete(chatId);
@@ -6039,51 +6149,36 @@ async function watch(cfg: Config, configPath: string) {
   const pendingHookMessages = new Map<string, Map<string, number>>();
   // Multiple open panes can show the same conversation. Never run its hook twice concurrently.
   const activeHookChats = new Set<string>();
-  const prPolls = new Map<string, { folder: string; next: number; cursor?: number }>();
   async function pollPullRequest(page: Page, chat: ScrapedChat, hook: ChatHook) {
     const id = chat.id;
-    if (!hook.prStages?.length) { prPolls.delete(id); return; }
-    if (activeHookChats.has(id) || rescanHookQuarantine.has(id)) return;
-    const folder = resolveFromConfig(configPath, hook.folder);
-    const previous = prPolls.get(id);
-    const poll = previous?.folder === folder ? previous : { folder, next: 0, cursor: undefined };
-    if (Date.now() < poll.next) return;
-    poll.next = Date.now() + 30000;
-    prPolls.set(id, poll);
-    let pr: string | undefined;
-    try {
-      const result = await commandOutput(["gh", "pr", "list", "--state", "all", "--limit", "1",
-        "--json", "number,state,url"], folder, undefined, 15000);
-      if (result.code !== 0) throw new Error(result.stderr || "gh pr list failed");
-      if (prPolls.get(id) !== poll || activeHookChats.has(id) || rescanHookQuarantine.has(id)
-          || normalizeUuid(page.url()) !== id) return;
-      const observed = observePullRequest(poll.cursor, JSON.parse(result.stdout));
-      if (observed.pr) {
-        const current = await loadChatHook(sql, id);
-        if (!current?.enabled || current.folder !== hook.folder || current.child_folder !== hook.child_folder ||
-            JSON.stringify(current.prStages) !== JSON.stringify(hook.prStages) ||
-            activeHookChats.has(id) || rescanHookQuarantine.has(id) || pagesReadingAttachmentHistory.has(page) ||
-            normalizeUuid(page.url()) !== id) return;
-      }
-      poll.cursor = observed.cursor;
-      pr = observed.pr;
-    } catch (error) {
-      log.warn(`[hook] PR check failed chat=${id}: ${formatError(error)}`);
-      return;
-    }
-    if (!pr) return;
+    const assistant = chat.messages.filter(m=>m.role==="assistant").at(-1);
+    if (!hook.prStages?.length || !assistant?.completed || activeHookChats.has(id) ||
+        rescanHookQuarantine.has(id) || pagesReadingAttachmentHistory.has(page)) return;
+    const eligible = pendingHookMessages.get(id)?.get(assistant.id);
+    if (!eligible || Date.now()-eligible > 60000) return;
+    const links = pullLinks(assistant);
+    if (links.length !== 1) return;
+    const pr = links[0]!;
+    const claimed = await sql`UPDATE chat_pull_requests SET claimed=true
+      WHERE chat_id=${id} AND message_id=${assistant.id} AND url=${pr} AND NOT claimed
+      AND state NOT IN ('MERGED','CLOSED') AND NOT EXISTS
+        (SELECT 1 FROM chat_pull_requests WHERE chat_id=${id} AND url=${pr} AND claimed)
+      RETURNING url`;
+    if (!claimed.length || activeHookChats.has(id) || normalizeUuid(page.url()) !== id ||
+        rescanHookQuarantine.has(id) || pagesReadingAttachmentHistory.has(page)) return;
     const execution = createHookExecution(id);
     runningHooks.set(id, execution);
     activeHookChats.add(id);
-    const assistant = latestAssistantFromMessages(chat.messages)?.id;
+    const signal = execution.controller.signal;
     try {
-      answerSounds.transition(id, assistant);
-      startHookProgress(id, assistant, pr);
-      await runHookPipeline(page, id, hook, null, configPath, execution.controller.signal);
+      answerSounds.transition(id, assistant.id);
+      startHookProgress(id, assistant.id, pr);
+      await runLinkedPr(sql,page,id,hook,pr,configPath,signal);
     } catch (error) {
-      finishHookProgress(id, execution.controller.signal.aborted ? "aborted" : "failed", error);
+      finishHookProgress(id, signal.aborted ? "aborted" : "failed", error);
       log.error(`[hook] PR pipeline failed chat=${id}: ${formatError(error)}`);
     } finally {
+      void refreshPrState(sql,id,pr);
       await hookStateWrites.get(id);
       if (runningHooks.get(id) === execution) {
         runningHooks.delete(id);
@@ -6583,9 +6678,8 @@ async function watch(cfg: Config, configPath: string) {
               retryClickCooldowns.delete(chat.id);
             }
 
-            if (!hook?.enabled) prPolls.delete(chat.id);
             if (hook && hook.enabled) {
-              if (chat.tailMounted && !chat.isStreaming) await pollPullRequest(page, chat, hook);
+              if (hookWasInitialized && chat.tailMounted && !chat.isStreaming) await pollPullRequest(page, chat, hook);
               const targets = await findZipTargets(page);
               // File browsing traverses older messages while the polling loop is
               // active. Record what appeared, but never auto-run a hook for it.

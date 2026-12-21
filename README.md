@@ -790,33 +790,45 @@ conversation and a visible, enabled exact-name `Retry` button is present.
 
 ### Optional pull request pipeline
 
-For a chat already configured with `hook set`, enable a separate PR sequence with
-`chatgpt-ctl hook pr "My project chat"`. **This enables unattended merging.**
-The default stage runs `gh-merge-latest -y` in the project root. Install that
-helper on the watcher's login shell PATH and authenticate GitHub CLI first.
-The helper chooses the latest PR at execution time and may delete its branch.
-Use this only in a trusted repository. The watcher does not pin the merge to
-a PR number or check approvals.
+The watcher indexes GitHub PR links in assistant replies. The question rail
+shows each link and GitHub's OPEN, CLOSED or MERGED state. UNKNOWN means the
+state could not be verified. The header uses conversation order to choose
+between PR and ZIP answers. Historical links are indexed without running a build.
+
+Configure the project with `hook set`, authenticate GitHub CLI, and make sure
+`git remote -v` in the project root shows the matching GitHub origin.
+`hook show` detects the repository automatically.
 
 ```bash
-# Replace the default with an ordered sequence. Stop on the first failure.
-chatgpt-ctl hook pr "My project chat" --stage 'gh-merge-latest -y' --stage 'wcc build -o'
 chatgpt-ctl hook show "My project chat"
+chatgpt-ctl hook pr "My project chat"
+# Optional additional check after the configured build, before merging
+chatgpt-ctl hook pr "My project chat" --stage build --stage 'cargo test'
+# Explicitly run an existing link from this chat
+chatgpt-ctl hook run "My project chat" --pr https://github.com/OWNER/REPO/pull/42
 chatgpt-ctl hook pr "My project chat" --disable
 ```
 
-While the enabled chat is open at the latest turn and idle, the watcher checks
-GitHub at most once every 30 seconds. The first successful poll after startup
-establishes a baseline. Each poll considers only the newest PR. A higher number
-in the open state triggers one run, including for drafts. Older, reopened and
-failed PRs do not trigger retries. The rail associates the run with the latest
-assistant answer. The header's **Last PR** tab shows both output streams while
-that run remains in the bounded hook history.
+**Enabling the default PR hook allows unattended builds and squash merges.**
+Only enable it for trusted projects. A newly completed assistant answer with
+one distinct PR link triggers the pipeline. Repository-wide polling is removed.
+Multiple links require an explicit choice. Use the header run button for the
+latest open PR or pass its canonical URL to `hook run --pr`. Plain `hook run`
+still targets ZIP files.
 
-PR commands run via `sh -lc` without ZIP extraction, automatic staging or Nix.
-The existing ZIP sequence and manual `hook run` stay unchanged. Both pipelines
-share enable/disable and abort controls. Changing the project or child folder
-with `hook set` clears the PR sequence.
+For an open, non-draft PR from the configured repository the watcher fetches
+the PR head into a temporary checkout. It runs the general hook's build command
+in its configured child folder with its hook-wide Nix setting. The checkout
+does not include local changes or untracked files. Build commands have the
+watcher's host permissions. On failure it sends stdout and stderr to the chat,
+attaching long logs, and stops. All stages must succeed before the watcher runs
+`gh pr merge NUMBER --repo OWNER/REPO --match-head-commit SHA --squash --delete-branch`.
+The original checkout stays untouched. GitHub must confirm the merge.
+
+The old standalone `gh-merge-latest -y` stage now selects this verified workflow.
+Custom-only pipelines without that helper or a `build` stage continue running
+their commands at the project root without automatic checkout or merge.
+The Last PR popup tab retains command output within the bounded event history.
 
 ### Ordered hook pipeline (v13)
 

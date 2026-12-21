@@ -323,7 +323,7 @@ enum HookAction {
     Pr {
         #[arg(allow_hyphen_values = true)]
         chat: String,
-        /// Run ordered shell commands instead of the default gh-merge-latest -y
+        /// Use build for a verified squash merge. Custom-only stages skip automatic merge.
         #[arg(long = "stage", value_name = "COMMAND", conflicts_with = "disable")]
         stages: Vec<String>,
         /// Remove only the PR pipeline
@@ -368,9 +368,12 @@ enum HookAction {
         #[arg(allow_hyphen_values = true)]
         chat: Option<String>,
     },
-    /// Manually run a hook using the newest ZIP attachment in the selected or virtual-focus conversation
+    /// Run the latest ZIP or an indexed PR in the selected or virtual-focus conversation
     #[command(alias = "trigger")]
     Run {
+        /// Run the enabled PR pipeline for this exact indexed GitHub URL
+        #[arg(long, value_name="URL")]
+        pr: Option<String>,
         /// Optional UUID, title, or live pane index; defaults to virtual focus
         #[arg(allow_hyphen_values = true)]
         chat: Option<String>,
@@ -888,7 +891,7 @@ async fn abort_hook_request(chat: Option<String>, database_url: &str) -> Result<
     Ok(())
 }
 
-async fn run_hook_request(chat: Option<String>, database_url: &str) -> Result<()> {
+async fn run_hook_request(chat: Option<String>, pr: Option<String>, database_url: &str) -> Result<()> {
     // Only explicit selectors need a CLI-side database lookup. For the default
     // virtual-focus target, the watcher already owns the database connection.
     let requested_id = if let Some(spec) = chat {
@@ -897,10 +900,7 @@ async fn run_hook_request(chat: Option<String>, database_url: &str) -> Result<()
     } else {
         None
     };
-    let body = match requested_id.as_ref() {
-        Some(id) => serde_json::json!({ "chat_id": id }).to_string(),
-        None => "{}".to_string(),
-    };
+    let body = serde_json::json!({"chat_id": requested_id, "pr":pr, "reject_running":pr.is_some()}).to_string();
     let response = watcher_request("POST", "/hook/run", Some(&body))
         .context("could not trigger hook; is `bun run watch` running?")?;
     let value: serde_json::Value = serde_json::from_str(&response)?;
@@ -920,12 +920,13 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
     match action {
         HookAction::Pr { chat, mut stages, disable } => {
             let id = resolve_chat_id(client, &chat).await?;
-            if stages.is_empty() { stages.push("gh-merge-latest -y".into()); }
+            if stages.is_empty() { stages.push("build".into()); }
             if stages.iter().any(|cmd| cmd.trim().is_empty()) {
                 anyhow::bail!("empty PR stage");
             }
             let pipeline = (!disable).then(|| serde_json::Value::Array(stages.iter()
-                .map(|cmd| serde_json::json!({"type":"custom","command":cmd,"nix_flake":false}))
+                .map(|cmd| if cmd == "build" { serde_json::json!({"type":"build"}) }
+                    else { serde_json::json!({"type":"custom","command":cmd,"nix_flake":false}) })
                 .collect()));
             if client.execute("UPDATE chat_hooks SET pr_stages=$2, updated_at=now() WHERE chat_id=$1", &[&id, &pipeline]).await? == 0 {
                 anyhow::bail!("configure the project folder with hook set first");
@@ -1015,10 +1016,22 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
             let build_command: Option<String> = row.get(5);
             let stages: Option<serde_json::Value> = row.get(6);
             let pr: Option<serde_json::Value> = row.get(7);
+            let folder: String = row.get(0);
+            if let Ok(output) = Command::new("git").args(["remote", "-v"]).current_dir(folder).output() {
+                let remotes = String::from_utf8_lossy(&output.stdout);
+                if let Some(url) = remotes.lines().find(|line| line.starts_with("origin\t") && line.ends_with("(fetch)"))
+                    .and_then(|line| line.split_whitespace().nth(1)) {
+                    if let Some(repo) = url.strip_prefix("https://github.com/")
+                        .or_else(|| url.strip_prefix("git@github.com:"))
+                        .or_else(|| url.strip_prefix("ssh://git@github.com/")) {
+                        println!("repository: {}", repo.trim_end_matches(".git"));
+                    }
+                }
+            }
             println!("PR stages: {}", pr.map(|v| v.to_string()).unwrap_or_else(|| "disabled".into()));
             println!("chat: {id}\nfolder: {}\nchild_folder: {}\nbuild_command: {}\nnix_flake: {}\nenabled: {}\nclipboard_command: {}\nstages: {}", row.get::<_, String>(0), row.get::<_, String>(1), build_command.as_deref().unwrap_or("none"), row.get::<_, bool>(2), row.get::<_, bool>(4), command, stages.map(|v| v.to_string()).unwrap_or_else(|| "legacy default: build + git-add".into()));
         }
-        HookAction::Run { chat } => {
+        HookAction::Run { chat, pr } => {
             // Kept for completeness; the top-level dispatcher handles this action
             // without a database connection when no explicit chat was supplied.
             let requested_id = if let Some(spec) = chat {
@@ -1026,10 +1039,7 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
             } else {
                 None
             };
-            let body = match requested_id {
-                Some(id) => serde_json::json!({ "chat_id": id }).to_string(),
-                None => "{}".to_string(),
-            };
+            let body = serde_json::json!({"chat_id":requested_id, "pr":pr, "reject_running":pr.is_some()}).to_string();
             let response = watcher_request("POST", "/hook/run", Some(&body))
                 .context("could not trigger hook; is `bun run watch` running?")?;
             let value: serde_json::Value = serde_json::from_str(&response)?;
@@ -1761,8 +1771,8 @@ async fn main() -> Result<()> {
             let client = connect(&url).await?;
             set_retry_setting(&client, &chat, mode).await?;
         }
-        Commands::Hook { action: HookAction::Run { chat } } => {
-            run_hook_request(chat, &url).await?;
+        Commands::Hook { action: HookAction::Run { chat, pr } } => {
+            run_hook_request(chat, pr, &url).await?;
         }
         Commands::Hook { action: HookAction::Abort { chat } } => {
             abort_hook_request(chat, &url).await?;

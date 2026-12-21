@@ -192,11 +192,16 @@ export function installBrowserHookHeader(theme = {}) {
     const root = mount();
     const now=Date.now();
     if (snapshotChat !== activeChat()) { snapshot=null; snapshotChat=""; }
-    const progress=snapshot?.progress; const latest=progress?.zip ? {label:progress.zip,saved_at:progress.zip_saved_at || progress.stage_started_at} : snapshot?.latest_zip;
+    const linked=snapshot?.latest_pr;
+    const saved=snapshot?.progress;
+    const progress=saved?.status==='running' || (linked ? saved?.pr===linked.url : !saved?.pr || !snapshot?.latest_zip) ? saved : null;
+    const pr=progress?.status==='running' && !progress.pr ? null : linked;
+    const latest=progress?.zip ? {label:progress.zip,saved_at:progress.zip_saved_at || progress.stage_started_at} : snapshot?.latest_zip;
     if (root) root.dataset.status = progress?.status || 'idle';
     const parts=[];
     const clock = iso => { const t = Date.parse(iso || ''); return Number.isFinite(t) ? new Date(t).toLocaleTimeString([], {hour12:false}) : ''; };
-    if (progress?.pr) parts.push('PR #'+progress.pr.split('/').pop());
+    if (pr && (!progress?.pr || progress.pr===pr.url)) parts.push('PR '+pr.url.replace('https://github.com/','').replace('/pull/',' #')+' · '+pr.state);
+    else if (progress?.pr) parts.push('PR #'+progress.pr.split('/').pop());
     else if (latest?.label) parts.push(`ZIP ${latest.label} (${clock(latest.saved_at)}; ${age(latest.saved_at,now)})`);
     else parts.push(progress?.status==='running' ? 'ZIP: downloading…' : snapshot ? 'ZIP: none' : 'ZIP: checking…');
     if (progress?.status==='running') {
@@ -211,7 +216,7 @@ export function installBrowserHookHeader(theme = {}) {
         const observed=lastExit?.detail.match(/^exit \[(-?\d+)\]$/)?.[1];
         parts.push(`${progress.status.toUpperCase()} ${elapsed}${progress.status==='failed' && observed && Number(observed)!==0 ? ` · last exit [${observed}]` : ''} at ${clock(progress.completed_at)}`);
       }
-    } else if (snapshot?.events?.length) parts.push(snapshot.events[snapshot.events.length-1].label);
+    } else if (pr) { /* GitHub status is independent of historical ZIP output. */ } else if (snapshot?.events?.length) parts.push(snapshot.events[snapshot.events.length-1].label);
     else parts.push(snapshot ? (snapshot.configured ? 'Hook: idle' : 'Hook: not configured') : 'Hook: checking…');
     if(progress?.status!=='running'&&g.__ctlCodeStartedMs)parts.push(`CODE ${duration(now-g.__ctlCodeStartedMs)}`);
     updateTabTitle(parts); updateTabIcon(activeChat(),progress?.status);
@@ -252,15 +257,20 @@ export function installBrowserHookHeader(theme = {}) {
     pane.replaceChildren();
     const h=document.createElement('div'); h.className='ctl-hook-log-head';
     const actions=document.createElement('div'); actions.className='ctl-hook-actions';
+    if(pr){
+      const link=document.createElement('a');link.href=pr.url;link.target='_blank';link.rel='noopener noreferrer';
+      link.textContent=pr.url.replace('https://github.com/','').replace('/pull/',' #')+' · '+pr.state;
+      link.style.color='#9aceff';h.append(link);
+    }
     const heading=document.createElement('span'); heading.textContent=`Hook logs · ${snapshot?.stats?.lines ?? 0} L · ${snapshot?.stats?.words ?? 0} W`;
     const runButton=document.createElement('button'); runButton.type='button';
     runButton.className='ctl-hook-icon';runButton.textContent=pending?'◌':'▶';runButton.setAttribute('aria-label','Run hook');
-    runButton.disabled=pending || progress?.status==='running' || !snapshot?.configured || typeof g.__chatgptCtlRunHook!=='function';
-    runButton.title=snapshot?.configured?'Run the configured hook on the latest assistant ZIP':'No hook configured for this chat';
+    runButton.disabled=pending || saved?.status==='running' || !!(pr && (!snapshot.pr_enabled || pr.state!=='OPEN')) || !snapshot?.configured || typeof g.__chatgptCtlRunHook!=='function';
+    runButton.title=pr ? (snapshot.pr_enabled ? 'Run the configured PR hook for '+pr.url : 'Enable the PR hook first') : snapshot?.configured?'Run the configured hook on the latest assistant ZIP':'No hook configured for this chat';
     runButton.addEventListener('click',async()=>{
       if(activeChat()!==chat || manualPending.has(chat) || runButton.disabled)return;
       manualPending.add(chat);manualErrors.delete(chat);render();
-      try { await g.__chatgptCtlRunHook(chat); }
+      try { await g.__chatgptCtlRunHook(chat,pr?.url); }
       catch(error){manualErrors.set(chat,String(error));}
       finally {manualPending.delete(chat);render();}
     });
