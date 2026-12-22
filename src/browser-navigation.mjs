@@ -181,8 +181,22 @@ export function installChatNavigation(config) {
     reset();const id=chat;if(refreshing||!id || typeof window.__ctlNavigationMessages!=='function')return;refreshing=true;
     try{const rows=await window.__ctlNavigationMessages(id);if(chat===id&&route()===id&&Array.isArray(rows)){known=rows;render();}}catch{}finally{refreshing=false;}
   }
+
+  // Native expanded question bodies may be several viewports tall. Keep Show more/less
+  // intact while bounding only that message's content (not the whole conversation).
+  const updateScrollableQuestions=()=>{
+    const scope=root();if(!scope)return;
+    for(const button of scope.querySelectorAll('[data-user-message-bubble] button[aria-expanded]')){
+      if(!/^Show (?:more|less)$/i.test((button.textContent||'').trim()))continue;
+      const bubble=button.closest('[data-user-message-bubble]');if(!bubble)continue;
+      const wrapper=button.parentElement;
+      const content=wrapper?.firstElementChild;
+      if(!content||content===button||content.contains(button)||!bubble.contains(content))continue;
+      content.dataset.ctlQuestionScroll='true';
+    }
+  };
   function render(){
-    reset();const scope=root();if(!chat||!scope){clearSlot();hidePreview();panel?.remove();panel=null;return;}
+    reset();updateScrollableQuestions();const scope=root();if(!chat||!scope){clearSlot();hidePreview();panel?.remove();panel=null;return;}
     const rows=mounted(); mountedOrder=merge(rows);if(!busy)active=current(rows);
     const s=scroller();if(!busy&&s&&s.scrollHeight-s.clientHeight-s.scrollTop<=250)historical=false;
     window.__ctlQuestionNavigationHistory=busy||historical;window.__ctlQuestionNavigationSearching=busy;
@@ -272,6 +286,7 @@ export function installChatNavigation(config) {
   style.textContent+=` #ctl-question-rail .ctl-rail-dot[data-hook-status=running]::after{background:#c49c47;} #ctl-question-rail .ctl-rail-dot[data-hook-status=completed]::after{background:#56d48b;} #ctl-question-rail .ctl-rail-dot[data-hook-status=failed]::after{background:#b7545e;} #ctl-question-rail .ctl-rail-dot[data-hook-status=aborted]::after{background:#b78cff;} #ctl-question-preview .ctl-preview-meta{white-space:pre-wrap;color:#aaa;margin-top:8px;} #ctl-question-preview .ctl-preview-file{overflow-wrap:anywhere;color:#b9d8fc;font-size:11px;} #ctl-question-preview{max-height:80vh;overflow:hidden;}`;
   // Capture local marker clicks before native sidebar handlers can consume them.
   window.addEventListener('click',event=>{const dot=event.target instanceof Element?event.target.closest('#ctl-question-rail .ctl-rail-dot'):null;if(!dot)return;const id=dot.dataset.questionId;if(!id)return;event.preventDefault();event.stopImmediatePropagation();hidePreview();void navigate('target',id);},true);
+  style.textContent+=' [data-ctl-question-scroll]{max-height:min(45vh,420px)!important;overflow-y:auto!important;overscroll-behavior:contain;scrollbar-width:thin;touch-action:pan-y;}';
   function boot(){if(!document.documentElement)return;document.documentElement.append(style);render();void refresh();setInterval(render,350);document.addEventListener('scroll',event=>{if(event.target===scroller()&&!busy)render();},true);setInterval(()=>void refresh(),2500);}
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot,{once:true});else boot();
   const cancel=()=>{if(busy){revision++;busy=false;lastRender='';render();}};

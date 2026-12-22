@@ -4474,6 +4474,36 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         stdout: { bytes: record.stdout.bytes, truncated: record.stdout.truncated },
         stderr: { bytes: record.stderr.bytes, truncated: record.stderr.truncated } }));
   });
+
+  // Full captured output (never the 160 KB preview). Validate ownership before reading.
+  const codeOutputText=async(chatId:string,runId:string,stream:string):Promise<string>=>{
+    if(!/^[a-zA-Z0-9_-]{1,100}$/.test(runId)||!['stdout','stderr','output'].includes(stream))
+      throw new Error('Invalid code output');
+    const run=await loadCodeRun(chatId,runId);
+    if(!run||run.chatId!==chatId)throw new Error('Unknown code output');
+    if(stream!=='output')return (await readCodeStream(chatId,runId,stream as 'stdout'|'stderr')).toString('utf8');
+    const streams=(['stdout','stderr'] as const).filter(s=>run[s].bytes>0);
+    const chunks:Buffer[]=[Buffer.from(run.language.toUpperCase()+' '+streams.join(' + ')+' (run '+run.finishedAt+', exit '+run.exitCode+', cwd '+run.cwd+'):\nCommand:\n'+run.code+'\n')];
+    for(const s of streams){
+      chunks.push(Buffer.from('\n--- '+s+' ---\n'),await readCodeStream(chatId,runId,s));
+      if(run[s].truncated)chunks.push(Buffer.from('\n[output truncated by capture limit]\n'));
+    }
+    chunks.push(Buffer.from('\nexit ['+run.exitCode+']\n'));
+    return Buffer.concat(chunks).toString('utf8');
+  };
+  await runtime.context.exposeBinding('__chatgptCtlReadCodeOutputExact',async(source,runId:string,stream:string)=>{
+    const chatId=normalizeUuid(source.page.url());
+    if(!chatId||source.page.isClosed()||source.frame!==source.page.mainFrame()||new URL(source.page.url()).origin!==new URL(cfg.chatgpt.url).origin)
+      throw new Error('Output unavailable');
+    return codeOutputText(chatId,runId,stream);
+  });
+  await runtime.context.exposeBinding('__chatgptCtlCodeOutputStats',async(source,runId:string,stream:string)=>{
+    const chatId=normalizeUuid(source.page.url());
+    if(!chatId||source.page.isClosed()||source.frame!==source.page.mainFrame()||new URL(source.page.url()).origin!==new URL(cfg.chatgpt.url).origin)
+      throw new Error('Output unavailable');
+    const value=await codeOutputText(chatId,runId,stream);
+    return {characters:value.length,lines:value?value.split(/\r\n|\n|\r/).length:0,words:(value.match(/\S+/g)||[]).length};
+  });
   await runtime.context.exposeBinding("__chatgptCtlReadCodeOutputPreview", async (source, runId: string, stream: string) => {
     const chatId = normalizeUuid(source.page.url());
     if (!chatId || source.page.isClosed() || source.frame!==source.page.mainFrame() || new URL(source.page.url()).origin!==new URL(cfg.chatgpt.url).origin ||
