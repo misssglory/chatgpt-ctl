@@ -319,6 +319,22 @@ enum Commands {
 
 #[derive(Subcommand, Debug)]
 enum HookAction {
+    /// Append a stage without replacing existing hook settings
+    Append {
+        stage: String,
+        #[arg(long)]
+        pr: bool,
+        #[arg(long, allow_negative_numbers = true)]
+        chat: Option<String>,
+    },
+    /// Remove one stage by its one-based index
+    RemoveStage {
+        index: usize,
+        #[arg(long)]
+        pr: bool,
+        #[arg(long, allow_negative_numbers = true)]
+        chat: Option<String>,
+    },
     /// Copy ZIP and PR hook settings between chats (UUID, unique title, or open pane index)
     #[command(visible_alias = "translate")]
     Copy {
@@ -1024,6 +1040,38 @@ fn pr_pipeline(mut stages: Vec<String>, build: Option<&str>, after: Vec<String>)
 async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
     ensure_hook_table(client).await?;
     match action {
+        HookAction::Append { stage, pr, chat } => {
+            let id = match chat {
+                Some(spec) => resolve_chat_id(client, &spec).await?,
+                None => watcher_status().1.context("no chat under virtual focus")?,
+            };
+            let mut value = parse_hook_stage(&stage)?;
+            if pr {
+                match value["type"].as_str() {
+                    Some("custom") => value["type"] = "pr-custom".into(),
+                    Some("build") => {},
+                    _ => anyhow::bail!("PR stages must be build or custom"),
+                }
+            }
+            let column = if pr { "pr_stages" } else { "stages" };
+            let fallback = if pr { "'[]'::jsonb" } else { "'[{\"type\":\"build\"},{\"type\":\"git-add\"}]'::jsonb" };
+            let query = format!("UPDATE chat_hooks SET {column}=COALESCE({column},{fallback}) || jsonb_build_array($2::jsonb), updated_at=now() WHERE chat_id=$1 RETURNING {column}");
+            let row = client.query_opt(&query, &[&id, &value]).await?.context("no hook configured")?;
+            println!("{}", row.get::<_, serde_json::Value>(0));
+        }
+        HookAction::RemoveStage { index, pr, chat } => {
+            let id = match chat {
+                Some(spec) => resolve_chat_id(client, &spec).await?,
+                None => watcher_status().1.context("no chat under virtual focus")?,
+            };
+            let offset = i32::try_from(index.checked_sub(1).context("stage index starts at 1")?)?;
+            let column = if pr { "pr_stages" } else { "stages" };
+            let fallback = if pr { "'[]'::jsonb" } else { "'[{\"type\":\"build\"},{\"type\":\"git-add\"}]'::jsonb" };
+            let array = format!("COALESCE({column},{fallback})");
+            let query = format!("UPDATE chat_hooks SET {column}={array} - $2::int, updated_at=now() WHERE chat_id=$1 AND jsonb_array_length({array}) > $2::int RETURNING {column}");
+            let row = client.query_opt(&query, &[&id, &offset]).await?.context("no hook configured or stage index out of range")?;
+            println!("{}", row.get::<_, serde_json::Value>(0));
+        }
         HookAction::Copy { source, destination, replace } => {
             let (from, to) = match (parse_chat_index(&source)?, parse_chat_index(&destination)?) {
                 (Some(a), Some(b)) => {
