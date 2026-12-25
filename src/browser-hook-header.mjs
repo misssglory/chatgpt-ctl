@@ -16,6 +16,41 @@ export function installBrowserHookHeader(theme = {}) {
   const terminals=new Map();
   const expandedRuns=new Set();
   function updateRunTimers(now){for(const el of pane?.querySelectorAll('[data-ctl-run-clock]')||[]){const start=Number(el.dataset.ctlRunClock),end=Number(el.dataset.end)||now;const text=start?' · '+duration(Math.max(0,end-start)):'';if(el.textContent!==text)el.textContent=text;}}
+  const runOutputStats=new Map();
+  function runCopyButtons(run){
+    const row=document.createElement('div');row.style.display='flex';row.style.flexWrap='wrap';row.style.gap='6px';
+    const url=location.href;
+    for(const [stream,label] of [['stdout','stdout'],['stderr','stderr'],['output','Both']]){
+      const button=document.createElement('button');button.type='button';
+      const key=url+'|'+run.runId+'|'+stream;
+      const caption=stats=>label+' ['+stats.characters+'C '+stats.words+'W '+stats.lines+'L]';
+      button.textContent=label+' […]';button.disabled=!run.finishedMs;
+      button.title=run.finishedMs?'Copy complete '+label+' output':'Available after execution finishes';
+      if(run.finishedMs){
+        if(!runOutputStats.has(key)){
+          const promise=Promise.resolve().then(()=>g.__chatgptCtlCodeOutputStats(run.runId,stream));
+          runOutputStats.set(key,promise);
+          promise.catch(()=>{if(runOutputStats.get(key)===promise)runOutputStats.delete(key);});
+          if(runOutputStats.size>1800)runOutputStats.delete(runOutputStats.keys().next().value);
+        }
+        runOutputStats.get(key).then(stats=>{button.textContent=caption(stats);}).catch(()=>{button.textContent=label+' [unavailable]';});
+      }
+      button.onclick=async event=>{
+        event.preventDefault();event.stopPropagation();
+        if(location.href!==url||button.disabled)return;
+        button.disabled=true;const original=button.textContent;
+        try{
+          const value=await g.__chatgptCtlReadCodeOutputExact(run.runId,stream);
+          if(location.href!==url)throw new Error('Conversation changed');
+          await navigator.clipboard.writeText(String(value));
+          button.textContent='Copied ✓ '+original;
+        }catch(error){button.textContent='Copy failed';button.title=String(error);}
+        finally{setTimeout(()=>{button.textContent=original;button.disabled=false;},1200);}
+      };
+      row.append(button);
+    }
+    return row;
+  }
   function runsPanel(runs){
     const panel=document.createElement('div');panel.dataset.chatgptCtlLocalUi='';
     if(!runs.length)panel.textContent='No code runs recorded';
@@ -29,7 +64,7 @@ export function installBrowserHookHeader(theme = {}) {
       const timer=document.createElement('span');timer.dataset.ctlRunClock=String(run.startedMs||(!run.finishedMs?run.queuedMs:0));timer.dataset.end=String(run.finishedMs||0);summary.append(timer);detail.append(summary);
       if(run.reason){const reason=document.createElement('div');reason.textContent=run.reason;detail.append(reason);}
       const source=document.createElement('pre');source.className='ctl-hook-command';source.textContent=run.code;
-      const jump=document.createElement('button');jump.textContent='Go to code block';jump.onclick=()=>g.__ctlJumpQueueRun?.(run.runId);detail.append(source,jump);panel.append(detail);
+      const jump=document.createElement('button');jump.textContent='Go to code block';jump.onclick=()=>g.__ctlJumpQueueRun?.(run.runId);detail.append(runCopyButtons(run),source,jump);panel.append(detail);
     }return panel;
   }
 
