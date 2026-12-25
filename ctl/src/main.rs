@@ -396,8 +396,8 @@ enum HookAction {
     /// Run the latest ZIP or an indexed PR in the selected or virtual-focus conversation
     #[command(alias = "trigger")]
     Run {
-        /// Run the enabled PR pipeline for this exact indexed GitHub URL
-        #[arg(long, value_name="URL")]
+        /// Run the PR pipeline for an indexed URL, or use latest for the latest PR
+        #[arg(long, value_name="URL|latest")]
         pr: Option<String>,
         /// Optional UUID, title, or live pane index; defaults to virtual focus
         #[arg(allow_hyphen_values = true)]
