@@ -191,6 +191,13 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-code-language] .ctl-run-history-nav button {font-family:${uiMono}!important;}
       [data-ctl-code-language] [data-chatgpt-ctl-run-status] {font-family:${uiMono}!important;color:var(--ctl-code-border)!important;}
       .ctl-attachment-meta {position:absolute;inset:1px;display:flex;flex-direction:column;gap:4px;padding:8px 7px 5px;overflow:hidden;border-radius:inherit;background:#000;pointer-events:none;z-index:1;font:11px/1.3 ${uiMono};color:#ddd;box-sizing:border-box;}
+
+      .ctl-attachment-size{font:10px/1.2 ${uiMono};color:#b8c5cc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+      #ctl-output-context-menu{position:fixed;z-index:2147483646;display:flex;flex-direction:column;gap:2px;box-sizing:border-box;width:245px;max-width:calc(100vw - 12px);max-height:calc(100vh - 12px);overflow:auto;background:#111;border:1px solid #666;border-radius:8px;box-shadow:0 12px 35px #000b;padding:7px;color:#ddd;font:12px/1.5 ${uiMono};}
+      #ctl-output-context-menu[hidden]{display:none!important;}
+      #ctl-output-context-menu button{display:block;width:100%;text-align:left;background:transparent;color:inherit;border:0;border-radius:5px;padding:6px 9px;cursor:pointer;font:inherit;}
+      #ctl-output-context-menu button:hover,#ctl-output-context-menu button:focus-visible{background:#ffffff18;color:#fff;outline:none;}
+      #ctl-output-context-menu .ctl-output-context-count{color:#b8c5cc;border-bottom:1px solid #444;padding:3px 7px 7px;white-space:nowrap;}
       .ctl-attachment-time {flex:none;white-space:nowrap;font-size:10px;padding-right:10px;color:var(--ctl-attachment-language-color,#666666);font-family:${uiMono}!important;}
       .ctl-attachment-command {flex:1;min-height:0;overflow:auto;scrollbar-width:none;white-space:pre-wrap;overflow-wrap:anywhere;}
       .ctl-attachment-command::-webkit-scrollbar {display:none;}
@@ -409,7 +416,7 @@ export function installCodeRunnerButtons(theme = {}) {
   };
   const words = (value) => (value.match(/\S+/g) || []).length;
   const lines = (value) => value ? value.split(/\r\n|\n|\r/).length : 0;
-  const counters = (value) => `${lines(value)} L ${words(value)} W`;
+  const counters = (value) => `${value.length}C ${lines(value)}L ${words(value)}W`;
   let flushing = null, draftTimer, draftSignature='', draftBusy=false, draftError='', sending=false;
   let draftRevision=0, preparedSelection=null, draftExpected=[];
   const filePattern=/^(run_[a-zA-Z0-9_-]+)-(stdout|stderr|output)(?:\(\d+(?:-\d+)?\))?\.txt$/;
@@ -603,6 +610,80 @@ export function installCodeRunnerButtons(theme = {}) {
     }finally{if(token===jumpRevision)w.__ctlOutputNavigationSearching=false;}
   }
   const attachmentInfo=button=>{const label=button.getAttribute('aria-label')||'';const m=filePattern.exec(label.replace(/^(Remove |Uploading |Open preview of )/,''));if(!m||metadataUrl!==location.href)return null;const run=metadataCache?.find(r=>r.runId===m[1]);return run?{run,stream:m[2],remove:label.startsWith('Remove ')}:null;};
+
+  // Retrieve exact text on demand; 160 KB preview APIs are intentionally NOT used for copy/insert.
+  const outputStatsCache=new Map(),outputStatsPending=new Set();
+  const outputStatsKey=(runId,stream)=>runId+'|'+stream;
+  const loadOutputStats=(runId,stream)=>{
+    const key=outputStatsKey(runId,stream);
+    if(outputStatsCache.has(key)||outputStatsPending.has(key))return;
+    if(typeof w.__chatgptCtlCodeOutputStats!=='function')return;
+    outputStatsPending.add(key);
+    void w.__chatgptCtlCodeOutputStats(runId,stream).then(stats=>{
+      if(stats&&Number.isFinite(stats.characters)&&Number.isFinite(stats.lines)&&Number.isFinite(stats.words))
+        outputStatsCache.set(key,stats);
+    }).catch(error=>console.warn('[ctl output stats]',String(error))).finally(()=>outputStatsPending.delete(key));
+  };
+  const exactOutput=async(runId,stream)=>{
+    if(!['stdout','stderr','output'].includes(stream)||typeof w.__chatgptCtlReadCodeOutputExact!=='function')
+      throw new Error('Exact output reader unavailable; no truncated preview will be used');
+    return String(await w.__chatgptCtlReadCodeOutputExact(runId,stream));
+  };
+  const outputFence=(content,lang)=>{
+    const runs=content.match(/`+/g)||[];
+    const longest=runs.reduce((n,x)=>Math.max(n,x.length),0);
+    const fence='`'.repeat(Math.max(3,longest+1));
+    return fence+lang+'\n'+content+(content.endsWith('\n')?'':'\n')+fence;
+  };
+  const insertExactOutput=(output,lang)=>{
+    if(output.length>1000000)throw new Error('Output exceeds 1,000,000 characters; copy it or attach the original file instead');
+    const el=composer();if(!el)throw new Error('ChatGPT message composer is unavailable');
+    const text=lang?outputFence(output,lang):output;
+    const selection=document.getSelection();
+    const inEditor=selection?.rangeCount&&el.contains(selection.anchorNode);
+    const saved=inEditor?selection.getRangeAt(0).cloneRange():null;
+    el.focus();
+    if(saved){selection.removeAllRanges();selection.addRange(saved);}
+    else{const range=document.createRange();range.selectNodeContents(el);range.collapse(false);selection.removeAllRanges();selection.addRange(range);}
+    if(!document.execCommand('insertText',false,'\n\n'+text))
+      throw new Error('ChatGPT editor rejected insertion; existing draft preserved');
+  };
+  let outputMenu=null;
+  const hideOutputMenu=()=>{if(outputMenu)outputMenu.hidden=true;};
+  const showOutputMenu=(event,info)=>{
+    hideOutputMenu();
+    if(!outputMenu){outputMenu=document.createElement('div');outputMenu.id='ctl-output-context-menu';outputMenu.dataset.chatgptCtlLocalUi='';outputMenu.setAttribute('role','menu');document.body.append(outputMenu);}
+    const runId=info.run.runId,stream=info.stream,stats=outputStatsCache.get(outputStatsKey(runId,stream));
+    outputMenu.replaceChildren();
+    const label=document.createElement('div');label.className='ctl-output-context-count';label.textContent=stats?(stats.characters+'C '+stats.lines+'L '+stats.words+'W'):'Counting full output…';outputMenu.append(label);
+    for(const [name,mode] of [['Copy exact output','copy'],['Insert into message','plain'],['Insert as Bash','bash'],['Insert as SQL','sql'],['Insert as Python','python']]){
+      const button=document.createElement('button');button.type='button';button.setAttribute('role','menuitem');button.textContent=name;outputMenu.append(button);
+      button.addEventListener('click',async e=>{
+        e.preventDefault();e.stopPropagation();button.disabled=true;button.textContent='Reading exact output…';
+        try{
+          const text=await exactOutput(runId,stream);
+          if(mode==='copy')await navigator.clipboard.writeText(text);
+          else insertExactOutput(text,mode==='plain'?'':mode);
+          hideOutputMenu();
+        }catch(error){button.disabled=false;button.textContent=String(error?.message||error).slice(0,190);console.error('[ctl output menu]',error);}
+      });
+    }
+    outputMenu.hidden=false;
+    const rect=outputMenu.getBoundingClientRect();
+    outputMenu.style.left=Math.max(6,Math.min(event.clientX,innerWidth-rect.width-6))+'px';
+    outputMenu.style.top=Math.max(6,Math.min(event.clientY,innerHeight-rect.height-6))+'px';
+  };
+  window.addEventListener('contextmenu',event=>{
+    const surface=event.target?.closest?.('[data-ctl-output-attachment="true"]');
+    if(!surface||surface.dataset.ctlAttachmentReady!=='true')return;
+    const button=[...surface.querySelectorAll('button[aria-label]')].find(el=>attachmentInfo(el)&&!attachmentInfo(el).remove);
+    const info=button&&attachmentInfo(button);
+    if(!info)return;
+    event.preventDefault();event.stopImmediatePropagation();showOutputMenu(event,info);
+  },true);
+  window.addEventListener('pointerdown',event=>{if(outputMenu&&!outputMenu.contains(event.target))hideOutputMenu();},true);
+  window.addEventListener('keydown',event=>{if(event.key==='Escape')hideOutputMenu();},true);
+  window.addEventListener('scroll',hideOutputMenu,true);
   function decorateAttachments(){
     const seen=new Set();
     for(const button of document.querySelectorAll('button[aria-label*="run_"][aria-label$=".txt"]')){
@@ -625,8 +706,11 @@ export function installCodeRunnerButtons(theme = {}) {
       if(!meta){meta=document.createElement('span');meta.className='ctl-attachment-meta';meta.dataset.chatgptCtlLocalUi='';surface.append(meta);}
       const command=String(run.commandPreview||run.code||'Command unavailable');
       const stamp=formatClock(new Date(run.finishedAt));const exit=run.exitCode;
-      const key=JSON.stringify([stream,stamp,exit,command]);
-      if(meta.dataset.key!==key){meta.dataset.key=key;meta.replaceChildren();const line=document.createElement('span');line.className='ctl-attachment-time';line.append(document.createTextNode(stamp+' · '));const status=document.createElement('span');status.textContent=`[${exit??'?'}]`;status.style.color=exit==null?'#aaa':exit===0?'#56d48b':'#ff9b9b';line.append(status);const preview=document.createElement('span');preview.className='ctl-attachment-command';preview.textContent=command;meta.append(line,preview);}
+      loadOutputStats(run.runId,stream);
+      const stats=outputStatsCache.get(outputStatsKey(run.runId,stream));
+      const sizes=stats?(stats.characters+'C '+stats.lines+'L '+stats.words+'W'):'…C …L …W';
+      const key=JSON.stringify([stream,stamp,exit,command,sizes]);
+      if(meta.dataset.key!==key){meta.dataset.key=key;meta.replaceChildren();const line=document.createElement('span');line.className='ctl-attachment-time';line.append(document.createTextNode(stamp+' · '));const status=document.createElement('span');status.textContent=`[${exit??'?'}]`;status.style.color=exit==null?'#aaa':exit===0?'#56d48b':'#ff9b9b';line.append(status);const preview=document.createElement('span');preview.className='ctl-attachment-command';preview.textContent=command;const size=document.createElement('span');size.className='ctl-attachment-size';size.textContent=sizes;meta.append(line,size,preview);}
       meta.style.visibility=busy?'hidden':'visible';
       for(const remove of card.querySelectorAll('button[aria-label^="Remove "]'))remove.classList.add('ctl-attachment-remove');
     }
@@ -730,6 +814,7 @@ export function installCodeRunnerButtons(theme = {}) {
     panel.appendChild(tabs);
     const include = document.createElement('button'); include.type='button'; include.className='stream-tab'; include.textContent='Put run'; include.disabled=true;
     tabs.append(include); panel.ctlIncludeButton=include;
+    const copyOutput=document.createElement('button');copyOutput.type='button';copyOutput.className='stream-tab';copyOutput.textContent='⧉';copyOutput.title='Copy exact selected stdout/stderr';copyOutput.setAttribute('aria-label','Copy selected output');tabs.append(copyOutput);
     const states = {};
     const selectTab = (name) => {
       for (const stream of ['stdout', 'stderr']) {
@@ -775,6 +860,7 @@ export function installCodeRunnerButtons(theme = {}) {
     selectTab('stdout');
     history.host.append(panel); panel.ctlHistoryTab = historyTab;
     const entry = {root,panel,summary,historyTab,include,...states}; history.items.push(entry);
+    copyOutput.addEventListener('click',async e=>{e.preventDefault();e.stopPropagation();const stream=states.stderr.pre.hidden?'stdout':'stderr';try{const text=entry.runId&&!activeRuns.has(entry.runId)?await exactOutput(entry.runId,stream):states[stream].raw;await navigator.clipboard.writeText(text);copyOutput.textContent='✓';setTimeout(()=>{if(copyOutput.isConnected)copyOutput.textContent='⧉';},900);}catch(error){copyOutput.title=String(error);console.error('[ctl copy output]',error);}});
     const activate = () => {const old=history.active;if(old&&old!==entry){old.panel.hidden=true;old.historyTab.setAttribute('aria-selected','false');}history.active=entry;entry.panel.hidden=false;entry.historyTab.setAttribute('aria-selected','true');};
     entry.reveal=()=>{history.manual=true;activate();panel.open=true;entry.requestPreview?.();};
     historyTab.addEventListener('click',entry.reveal);

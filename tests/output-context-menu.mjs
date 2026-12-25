@@ -1,0 +1,10 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const browser=readFileSync(new URL('../src/browser-code-runner.mjs',import.meta.url),'utf8');
+const nav=readFileSync(new URL('../src/browser-navigation.mjs',import.meta.url),'utf8');
+const server=readFileSync(new URL('../src/index.ts',import.meta.url),'utf8');
+assert.match(browser,/Copy exact output/);assert.match(browser,/Insert as Bash/);assert.match(browser,/Insert as SQL/);assert.match(browser,/Insert as Python/);
+assert.match(browser,/__chatgptCtlReadCodeOutputExact/);assert.match(browser,/__chatgptCtlCodeOutputStats/);
+assert.match(browser,/ctl-attachment-size/);assert.match(nav,/ctl-question-scroll/);
+assert.match(server,/__chatgptCtlReadCodeOutputExact/);assert.match(server,/codeOutputText/);
+console.log('output context menu, exact output bridge, scrollable questions registered');
