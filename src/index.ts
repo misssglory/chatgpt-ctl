@@ -4749,7 +4749,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     };
     const displayLimit = 160_000;
     const streamLimit = 64 * 1024 * 1024;
-    const drain = async (reader: ReadableStream<Uint8Array> | null, stream: "stdout" | "stderr"): Promise<CodeStreamRecord> => {
+    const drain = async (reader: ReadableStream<Uint8Array> | null, stream: "stdout" | "stderr", live = true): Promise<CodeStreamRecord> => {
       const chunks: Buffer[] = [];
       let bytes = 0;
       let captured = 0;
@@ -4766,7 +4766,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
           if (remaining > 0) {
             const displayed = decoder.decode(portion.subarray(0, remaining), { stream: true });
             captured += portion.subarray(0, remaining).byteLength;
-            if (displayed) await emit(stream, displayed);
+            if (displayed && live) await emit(stream, displayed);
           }
         }
         if (data.length > allowed && !truncated) {
@@ -4778,7 +4778,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       try {
         if (reader) for await (const chunk of reader) await record(chunk);
         const tail = decoder.decode();
-        if (tail) await emit(stream, tail);
+        if (tail && live) await emit(stream, tail);
       } catch (error) { log.warn(`[code-runner] drain ${stream}: ${formatError(error)}`); }
       return { data: Buffer.concat(chunks), bytes, captured, truncated };
     };
@@ -4787,10 +4787,12 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       if(request.session){
         const shell=selectedShell;
         if(!shell?.alive)throw new Error("Persistent shell is not active");
-        const result=await shell.run(execution.language==="sql" ? "(cd -- " + "'" + cwd.replaceAll("'", "'\\''") + "'" + " && \n" + sqlSessionCommand(command, execution.source, `CTL_SQL_${request.runId.replaceAll("-", "_")}`) + ")\n" : execution.source, abort.signal);
+        const decoders={stdout:new TextDecoder(),stderr:new TextDecoder()};
+        const result=await shell.run(execution.language==="sql" ? "(cd -- " + "'" + cwd.replaceAll("'", "'\\''") + "'" + " && \n" + sqlSessionCommand(command, execution.source, `CTL_SQL_${request.runId.replaceAll("-", "_")}`) + ")\n" : execution.source, abort.signal, async (name: "stdout" | "stderr", chunk: Uint8Array)=>{const value=decoders[name].decode(chunk,{stream:true});if(value)await emit(name,value);});
+        for(const name of ["stdout","stderr"] as const){const tail=decoders[name].decode();if(tail)await emit(name,tail);}
         if(execution.language!=="sql")cwd=result.cwd;startedAt=result.startedAt;
         const stream=(data:Uint8Array)=>new ReadableStream<Uint8Array>({start(controller){controller.enqueue(data);controller.close();}});
-        [out,err]=await Promise.all([drain(stream(result.stdout),"stdout"),drain(stream(result.stderr),"stderr")]);code=result.code;
+        [out,err]=await Promise.all([drain(stream(result.stdout),"stdout",false),drain(stream(result.stderr),"stderr",false)]);code=result.code;
       }else{
         if(!proc)throw new Error("Runner unavailable");
         const stdout=drain(proc.stdout,"stdout"), stderr=drain(proc.stderr,"stderr");
