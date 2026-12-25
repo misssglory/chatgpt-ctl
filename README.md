@@ -859,8 +859,10 @@ Multiple links require an explicit choice. Use the header run button for the
 latest open PR or pass its canonical URL to `hook run --pr`. Plain `hook run`
 still targets ZIP files. Use `ctl hook run --pr latest` for the latest indexed PR
 in the virtual-focus chat, or `ctl hook run "My project chat" --pr latest` for
-an explicit chat. This works even when a newer ZIP exists. If the latest PR
-answer contains multiple distinct links, supply an exact URL instead.
+an explicit chat. The selector matches the header Play button, including indexed answers whose
+completion flag is not yet persisted. To select an older PR or another link,
+pass its exact URL. `ctl hook show` also displays the selected PR and live hook
+progress when the watcher is running.
 
 For an open PR targeting `main` from the configured repository, including
 drafts, the watcher fetches the exact PR head and checks it out detached **in
