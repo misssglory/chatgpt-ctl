@@ -5931,7 +5931,18 @@ function startControlServer(
           }
           const hook = await loadChatHook(sql, chatId);
           if (!hook) return Response.json({ error: `no hook configured for ${chatId}` }, { status: 404 });
-          const linked = body.pr ? (await sql`SELECT message_id,url FROM chat_pull_requests
+          // Resolve the latest indexed PR independently of newer ZIP attachments.
+          // Multiple distinct links in the newest PR answer require an explicit URL.
+          const latest = body.pr === "latest" ? await sql`SELECT p.message_id,p.url
+            FROM chat_pull_requests p JOIN messages m ON m.id=p.message_id AND m.chat_id=p.chat_id
+            WHERE p.chat_id=${chatId} AND m.role='assistant' AND m.completed=true
+              AND m.sequence=(SELECT max(m2.sequence) FROM chat_pull_requests p2
+                JOIN messages m2 ON m2.id=p2.message_id AND m2.chat_id=p2.chat_id
+                WHERE p2.chat_id=${chatId} AND m2.role='assistant' AND m2.completed=true)
+            ORDER BY p.url` : [];
+          if (body.pr === "latest" && new Set(latest.map(row=>row.url)).size !== 1)
+            return Response.json({error: latest.length ? "Multiple PR links in latest PR answer; pass --pr URL" : "No indexed PR in this chat; rescan the chat first"}, {status:409});
+          const linked = body.pr === "latest" ? latest[0] : body.pr ? (await sql`SELECT message_id,url FROM chat_pull_requests
             WHERE chat_id=${chatId} AND url=${body.pr} LIMIT 1`)[0] : null;
           if (body.pr && (!linked || !hook.enabled || !hook.prStages?.length))
             return Response.json({error:"PR must be linked in this chat and its PR hook enabled"}, {status:409});
