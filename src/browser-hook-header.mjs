@@ -55,9 +55,17 @@ export function installBrowserHookHeader(theme = {}) {
   let lastDecoratedTitle = '';
   let titleChat = activeChat();
   let tabIconState = '';
-  let iconFrame = 0;
+  let iconStarted = 0;
+  let lastIconFrame = -1;
   const iconInterval = Math.min(2000, Math.max(150, Number(theme.interval_ms) || 200));
-  function updateTabIcon(chat, hook) {
+  function visibleHookProgress(chat) {
+    if (snapshotChat !== chat) return null;
+    const linked=snapshot?.latest_pr;
+    const saved=snapshot?.progress;
+    return saved?.status==='running' || (linked ? saved?.pr===linked.url : !saved?.pr || !snapshot?.latest_zip) ? saved : null;
+  }
+  function updateTabIcon(chat) {
+    const hook=visibleHookProgress(chat)?.status;
     const id='ctl-chat-status-icon';
     let link=document.getElementById(id);
     if(!chat){link?.remove();for(const old of document.querySelectorAll('link[data-ctl-original-icon]')){old.rel=old.dataset.ctlOriginalIcon;delete old.dataset.ctlOriginalIcon;}tabIconState='';return;}
@@ -66,8 +74,10 @@ export function installBrowserHookHeader(theme = {}) {
     const state=hook==='running'?'running':generating?'generating':g.__ctlCodeRunning?'code':g.__ctlOutputLoading?'loading':hook==='failed'||hook==='aborted'?hook:hook==='completed'?'completed':'idle';
     const animate=theme.animate!==false && !window.matchMedia('(prefers-reduced-motion: reduce)').matches && ['running','generating','code','loading'].includes(state);
     if(tabIconState===state&&link?.isConnected&&!animate)return;
-    if(tabIconState!==state)iconFrame=0;
-    const frame=iconFrame++%12;
+    if(tabIconState!==state){iconStarted=performance.now();lastIconFrame=-1;}
+    const frame=animate ? Math.floor((performance.now()-iconStarted)/iconInterval)%12 : 0;
+    if(tabIconState===state && link?.isConnected && lastIconFrame===frame)return;
+    lastIconFrame=frame;
     const colors={running:theme.running||'#c49c47',generating:'#84bfff',code:'#e5c34b',loading:'#b78cff',failed:theme.failed||'#b7545e',aborted:theme.aborted||'#b78cff',completed:theme.completed||'#56d48b',idle:theme.idle||'#73b5e0'};
     const canvas=document.createElement('canvas');canvas.width=32;canvas.height=32;
     const ctx=canvas.getContext('2d');if(!ctx)return;
@@ -75,7 +85,7 @@ export function installBrowserHookHeader(theme = {}) {
     if(animate){ctx.lineCap='round';ctx.beginPath();const start=frame*Math.PI/6;ctx.arc(16,16,11,start,start+Math.PI*1.35);ctx.stroke();}
     ctx.fillStyle=colors[state];ctx.beginPath();ctx.arc(16,16,5,0,Math.PI*2);ctx.fill();
     if(!link){link=document.createElement('link');link.id=id;link.rel='icon';link.type='image/png';link.setAttribute('sizes','32x32');}
-    link.href=canvas.toDataURL('image/png');link.dataset.status=state;document.head?.append(link);tabIconState=state;
+    link.href=canvas.toDataURL('image/png');link.dataset.status=state;if(!link.isConnected)document.head?.append(link);tabIconState=state;
   }
   function updateTabTitle(parts) {
     const chat = activeChat();
@@ -193,8 +203,7 @@ export function installBrowserHookHeader(theme = {}) {
     const now=Date.now();
     if (snapshotChat !== activeChat()) { snapshot=null; snapshotChat=""; }
     const linked=snapshot?.latest_pr;
-    const saved=snapshot?.progress;
-    const progress=saved?.status==='running' || (linked ? saved?.pr===linked.url : !saved?.pr || !snapshot?.latest_zip) ? saved : null;
+    const progress=visibleHookProgress(activeChat());
     const pr=progress?.status==='running' && !progress.pr ? null : linked;
     const latest=progress?.zip ? {label:progress.zip,saved_at:progress.zip_saved_at || progress.stage_started_at} : snapshot?.latest_zip;
     if (root) root.dataset.status = progress?.status || 'idle';
@@ -219,7 +228,7 @@ export function installBrowserHookHeader(theme = {}) {
     } else if (pr) { /* GitHub status is independent of historical ZIP output. */ } else if (snapshot?.events?.length) parts.push(snapshot.events[snapshot.events.length-1].label);
     else parts.push(snapshot ? (snapshot.configured ? 'Hook: idle' : 'Hook: not configured') : 'Hook: checking…');
     if(progress?.status!=='running'&&g.__ctlCodeStartedMs)parts.push(`CODE ${duration(now-g.__ctlCodeStartedMs)}`);
-    updateTabTitle(parts); updateTabIcon(activeChat(),progress?.status);
+    updateTabTitle(parts); updateTabIcon(activeChat());
     if (!root) return;
     const summary=root.querySelector('.ctl-hook-text'); if(summary && summary.textContent !== parts.join(' · ')) summary.textContent=parts.join(' · ');
     const button=root.querySelector('.ctl-hook-summary');
@@ -315,7 +324,7 @@ export function installBrowserHookHeader(theme = {}) {
   };
   const observer=new MutationObserver(records => { if(!records.some(r=>!r.target.closest?.('head,[data-chatgpt-ctl-local-ui]')&&[...r.addedNodes,...r.removedNodes].some(n=>!(n instanceof Element&&n.matches('[data-chatgpt-ctl-local-ui]')))))return;const root=document.getElementById('chatgpt-ctl-hook-header'); if (activeChat() && (!root?.isConnected || root.parentElement!==findToolbar())) render(); });
   observer.observe(document.documentElement,{childList:true,subtree:true});
-  setInterval(()=>{const chat=activeChat();if(chat)updateTabIcon(chat,snapshotChat===chat?snapshot?.progress?.status:undefined);},iconInterval);
+  setInterval(()=>{const chat=activeChat();if(chat)updateTabIcon(chat);},iconInterval);
   setInterval(render, 1000);setInterval(()=>void pollShell(),1500);void pollShell();
   document.addEventListener('pointerdown',e=>{if(expanded&&!pane?.contains(e.target)&&!document.getElementById('chatgpt-ctl-hook-header')?.contains(e.target)){expanded=false;render();}},true);
   window.addEventListener('resize', () => { if (expanded) render(); });
