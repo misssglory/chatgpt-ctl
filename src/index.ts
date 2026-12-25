@@ -2139,6 +2139,13 @@ async function findZipTargets(page: Page): Promise<ZipTarget[]> {
       const href = el instanceof HTMLAnchorElement ? el.href : "";
       const text = (el.innerText || "").replace(/\s+/g, " ").trim();
       const isLink = el instanceof HTMLAnchorElement || el.getAttribute("role") === "link";
+      // A PR title can mention ZIP (e.g. "Add ZIP hook editing").
+      // Never probe GitHub PR navigation as an attachment, even if its label
+      // matches the descriptive ZIP heuristic.
+      const linkHref = href || el.getAttribute("href") || el.closest("a[href]")?.getAttribute("href") || "";
+      if (/^(?:https?:\/\/)?(?:www\.)?github\.com\/[^/]+\/[^/]+\/pull\/\d+(?:[/?#]|$)/i.test(linkHref) ||
+          /^\s*(?:Open\s+)?PR\s*#\d+\b/i.test(text) ||
+          /^\s*(?:Open\s+)?PR\s*#\d+\b/i.test(aria)) return;
       const context = `${aria} ${downloadName} ${title} ${text} ${href}`;
       const hasZipExtension = /\.zip(?:$|[?#\s])/i.test(context);
       // DIL download pressables sometimes expose only a descriptive label such
