@@ -814,6 +814,8 @@ chatgpt-ctl hook pr "My project chat"
 chatgpt-ctl hook pr "My project chat" --stage build --stage 'cargo test'
 # Run a command automatically after every confirmed merge and main sync
 chatgpt-ctl hook pr "My project chat" --stage build --after-merge 'hydra-zellij reset'
+# Run the latest indexed PR (no URL copying)
+chatgpt-ctl hook run "My project chat" --pr latest
 # Explicitly run an existing link from this chat
 chatgpt-ctl hook run "My project chat" --pr https://github.com/OWNER/REPO/pull/42
 chatgpt-ctl hook pr "My project chat" --disable
@@ -855,7 +857,10 @@ Only enable it for trusted projects. A newly completed assistant answer with
 one distinct PR link triggers the pipeline. Repository-wide polling is removed.
 Multiple links require an explicit choice. Use the header run button for the
 latest open PR or pass its canonical URL to `hook run --pr`. Plain `hook run`
-still targets ZIP files.
+still targets ZIP files. Use `ctl hook run --pr latest` for the latest indexed PR
+in the virtual-focus chat, or `ctl hook run "My project chat" --pr latest` for
+an explicit chat. This works even when a newer ZIP exists. If the latest PR
+answer contains multiple distinct links, supply an exact URL instead.
 
 For an open PR targeting `main` from the configured repository, including
 drafts, the watcher fetches the exact PR head and checks it out detached **in
