@@ -1916,3 +1916,14 @@ Six original synthesized PCM WAV sounds are bundled in `sounds/`. The watcher pl
 Answer completion is announced after live persistence. Hook-enabled answers wait for the eight-second late ZIP window and a successful hook check. Automatic hook transitions play a distinct sound once per assistant message; a ZIP arriving after the grace window can produce both the earlier plain answer sound and the later transition. Hook success and terminal failure have separate sounds; transient download retries and cancellation are silent. Code block success/nonzero exit chimes occur after output persistence, not on history restoration; cancellations and pre-execution failures are silent. Startup baselines and historical rescans do not emit completion sounds. Concurrent sounds may overlap. Actual playback needs an accessible PulseAudio/PipeWire audio server.
 
 `[favicon] animate = true`, `interval_ms = 200` (150..2000) animate blue answer, amber hook, yellow code and purple loading rings. Terminal icons are static; reduced-motion preference disables animation. Chromium may throttle background tab timers. No database migration. Tests: `node tests/notification-sounds.mjs`, `python tests/browser-favicon-animation.py`.
+
+### Edit individual hook stages
+
+```sh
+ctl hook append --chat 1 --pr 'custom@no-nix:hydra-zellij reset'
+ctl hook remove-stage --chat 1 --pr 2
+ctl hook append 'custom@no-nix:echo done'
+ctl hook remove-stage 3
+```
+
+Without `--chat`, use virtual focus. Without `--pr`, edit ZIP stages. Removal uses one-based indices in the JSON stage array printed by `hook show`. PR custom stages appended this way run before automatic merge. Existing hook settings are preserved.
