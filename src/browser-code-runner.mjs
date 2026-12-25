@@ -886,6 +886,35 @@ export function installCodeRunnerButtons(theme = {}) {
     });
   };
   const activeRoots = () => Array.from(document.querySelectorAll('[data-code-block="true"], [data-ctl-fallback-code-root]')).filter(root=>{ const owner=root.closest('[data-chatgpt-conversation-selection-target]'); const id=location.pathname.match(/\/(?:c|local)\/([0-9a-f-]{36})/i)?.[1]; return root.getClientRects().length && (!owner || owner.getAttribute('data-chatgpt-conversation-selection-target')===id || (owner.getAttribute('data-chatgpt-conversation-selection-target')||'').startsWith('local-chatgpt:')) && !root.closest('[inert], [data-app-shell-active-page="false"]'); });
+  // React can replace a code block or its toolbar while the watcher is running.
+  // Keep the original live view and stream buffers, but bind them to the new DOM.
+  const reconcileActiveViews = () => {
+    const roots=activeRoots();
+    for(const live of activeRuns.values()){
+      if(live.pageUrl!==location.href)continue;
+      const matches=roots.filter(root=>language(root)===live.language&&blockKey(root,live.language)===live.blockKey);
+      if(matches.length!==1)continue;
+      const root=matches[0];
+      const button=root.querySelector(live.session?'[data-ctl-session-run]':'[data-chatgpt-ctl-run]');
+      const status=root.querySelector('[data-chatgpt-ctl-run-status]');
+      if(!button||!status)continue;
+      if(live.root!==root||!live.panel.isConnected){
+        const history=histories.get(live.root);
+        if(history){root.append(history.host);histories.set(root,history);histories.delete(live.root);histories.set(root,history);for(const item of history.items)item.root=root;}
+        live.root=root;
+      }
+      if(live.button!==button||button.dataset.ctlRunning!==live.runId){
+        const previous=live.button;
+        button.dataset.ctlRunning=live.runId;
+        button.disabled=!!previous?.disabled;
+        button.replaceChildren();
+        if(live.session){const spinner=document.createElement('span');spinner.className='chatgpt-ctl-run-spinner';const square=document.createElement('span');square.className='ctl-session-stop';square.textContent='■';button.append(spinner,square);}else button.textContent='■';
+        button.title=previous?.title||'Stop execution';button.setAttribute('aria-label','Stop code execution');
+      }
+      live.button=button;live.status=status;
+      live.updateRunning?.();
+    }
+  };
   const decorate = () => {
     if (!/^https:\/\/chatgpt\.com(?:\/|$)/.test(location.href)) return;
     ensureCss();
@@ -1130,7 +1159,9 @@ export function installCodeRunnerButtons(theme = {}) {
         btn.setAttribute('aria-label', `Stop code execution (${lang.toUpperCase()})`);
         const startedAt = new Date();
         const started = performance.now();
+        live.button=btn;live.status=status;
         const updateRunning = () => {
+          const status=live.status;
           const waiting=!live.startedMs;
           const elapsed=formatElapsed(Date.now()-(live.startedMs||live.queuedMs));
           const blocker=session?[...activeRuns.values()].find(r=>r.pageUrl===location.href&&r.session&&r.startedMs):null;
@@ -1143,6 +1174,7 @@ export function installCodeRunnerButtons(theme = {}) {
           status.style.color = '';
           const tabText=`${formatClock(new Date(live.startedMs||live.queuedMs))} · ${elapsed} · ${waiting?'waiting':'running'}`;if(live.historyTab.textContent!==tabText)live.historyTab.textContent=tabText;
         };
+        live.updateRunning=updateRunning;
         updateRunning();
         const ticker = setInterval(updateRunning, 1000);
         let exit = null;
@@ -1170,6 +1202,7 @@ export function installCodeRunnerButtons(theme = {}) {
           w.__chatgptCtlCodeRunnerChunk(runId,'stderr',`\n[ctl runner] ${String(error)}\n`);
           live.stderr.tab.click();
         } finally {
+          const btn=live.button,status=live.status;
           for(const stream of ['stdout','stderr']){const state=live[stream];if(state.renderTimer){clearTimeout(state.renderTimer);state.renderTimer=null;state.count.textContent=counters(state.raw.replace(/\x1b\[[0-9;]*m/g,''));appendAnsi(state,state.pendingRender||'');state.pendingRender='';}}
           activeRuns.delete(runId);delete btn.dataset.ctlRunning;renderRestoreProgress();
           live.summary.textContent = `Live output · ${cancelled?'cancelled':failed ? 'error' : 'finished'}`;
@@ -1194,7 +1227,7 @@ export function installCodeRunnerButtons(theme = {}) {
           btn.title=`Execute ${lang.toUpperCase()} via wcc (Ctrl+Enter)`;
           btn.setAttribute('aria-label', `Run ${lang.toUpperCase()} with wcc`);
           btn.disabled = false;
-          if(session){btn.setAttribute('aria-label','Run in persistent shell');refreshShellButton(root);}
+          if(session){btn.setAttribute('aria-label','Run in persistent shell');refreshShellButton(live.root);}
         }
       };
       btn.addEventListener('click',event=>void run(event,btn));
@@ -1206,6 +1239,7 @@ export function installCodeRunnerButtons(theme = {}) {
       controls.appendChild(sessionBtn);refreshShellButton(root);
       controls.appendChild(status);
     }
+    reconcileActiveViews();
   };
   // Restore metadata first; never transfer historical stream bodies merely to
   // populate tabs. Only the visible stream of an open history panel is loaded.
