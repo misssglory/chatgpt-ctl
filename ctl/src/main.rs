@@ -1152,7 +1152,23 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
                     }
                 }
             }
+            let pr_enabled = row.get::<_, bool>(4) && pr.as_ref().and_then(|v| v.as_array()).is_some_and(|v| !v.is_empty());
+            println!("PR enabled: {pr_enabled}");
             println!("PR stages: {}", pr.map(|v| v.to_string()).unwrap_or_else(|| "disabled".into()));
+            match watcher_request("GET", &format!("/hook/status?chat_id={id}"), None) {
+                Ok(response) => {
+                    let status: serde_json::Value = serde_json::from_str(&response)?;
+                    if let Some(url) = status["latest_pr"]["url"].as_str() {
+                        println!("latest PR: {} [{}]", url, status["latest_pr"]["state"].as_str().unwrap_or("UNKNOWN"));
+                    } else {
+                        println!("latest PR: none selected");
+                    }
+                    if let Some(progress) = status.get("progress").filter(|v| !v.is_null()) {
+                        println!("hook progress: {progress}");
+                    }
+                }
+                Err(error) => eprintln!("live hook status unavailable: {error}"),
+            }
             println!("chat: {id}\nfolder: {}\nchild_folder: {}\nbuild_command: {}\nnix_flake: {}\nenabled: {}\nclipboard_command: {}\nstages: {}", row.get::<_, String>(0), row.get::<_, String>(1), build_command.as_deref().unwrap_or("none"), row.get::<_, bool>(2), row.get::<_, bool>(4), command, stages.map(|v| v.to_string()).unwrap_or_else(|| "legacy default: build + git-add".into()));
         }
         HookAction::Run { chat, pr } => {

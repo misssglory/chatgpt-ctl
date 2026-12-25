@@ -13,10 +13,9 @@ assert.match(rust, /run_hook_request\(chat, pr, &url\)/,
   "dispatcher delegates to watcher");
 assert.match(rust, /"chat_id": requested_id, "pr":pr/,
   "watcher receives optional chat and PR selectors");
-assert.match(server, /body\.pr === "latest" \? await sql/,
-  "latest PR resolves in watcher");
-assert.match(server, /new Set\(latest\.map\(row=>row\.url\)\)\.size !== 1/,
-  "ambiguous or missing latest PR is rejected");
+assert.match(server, /body\.pr === "latest" \? await latestPrForHeader\(sql,chatId\)/,
+  "manual PR selection must match the header");
+assert.match(rust, /latest PR: /, "hook show exposes PR target");
 assert.match(server, /const chatId = requestedChatId \|\| normalizeUuid\(page\.url\(\)\)/,
   "watcher should resolve omitted chat_id from the virtual-focus page URL");
 assert.match(server, /const hook = await loadChatHook\(sql, chatId\)/,
