@@ -309,18 +309,21 @@ export function installBrowserHookHeader(theme = {}) {
     const heading=document.createElement('span'); heading.textContent=`Hook logs · ${snapshot?.stats?.lines ?? 0} L · ${snapshot?.stats?.words ?? 0} W`;
     const runButton=document.createElement('button'); runButton.type='button';
     runButton.className='ctl-hook-icon';runButton.textContent=pending?'◌':'▶';runButton.setAttribute('aria-label','Run hook');
-    runButton.disabled=pending || saved?.status==='running' || !!(pr && (!snapshot.pr_enabled || pr.state!=='OPEN')) || !snapshot?.configured || typeof g.__chatgptCtlRunHook!=='function';
+    runButton.disabled=pending || !!(pr && (!snapshot.pr_enabled || pr.state!=='OPEN')) || !snapshot?.configured || typeof g.__chatgptCtlRunHook!=='function';
     runButton.title=pr ? (snapshot.pr_enabled ? 'Run the configured PR hook for '+pr.url : 'Enable the PR hook first') : snapshot?.configured?'Run the configured hook on the latest assistant ZIP':'No hook configured for this chat';
     runButton.addEventListener('click',async()=>{
       if(activeChat()!==chat || manualPending.has(chat) || runButton.disabled)return;
       manualPending.add(chat);manualErrors.delete(chat);render();
-      try { await g.__chatgptCtlRunHook(chat,pr?.url); }
+      try { await g.__chatgptCtlRunHook(chat,linked?.url); }
       catch(error){manualErrors.set(chat,String(error));}
       finally {manualPending.delete(chat);render();}
     });
     const session=document.createElement('button');session.type='button';session.className='ctl-hook-icon';session.dataset.active=String(!!shell?.active);session.textContent=shellPending||shell?.starting?'◌':shell?.nix?'❄':'$_';session.disabled=shellPending||!shell?.configured;session.title=shell?.starting?'Persistent shell initializing (click to stop)':shell?.active?`Stop ${shell.nix?'Nix':'Bash'} session (${shell.pending} queued/running)`:`Start persistent ${shell?.nix?'Nix':'Bash'} session`;session.setAttribute('aria-label',session.title);
     session.onclick=async()=>{if(shellPending)return;const url=location.href;shellPending=true;shellError='';render();try{const state=await g.__chatgptCtlShell('toggle');if(location.href===url){g.__ctlShellState={...state,url};if(state.active){terminals.delete(chat);selectedStage='terminal';}}}catch(e){shellError=String(e);}finally{shellPending=false;render();}};
-    const buttons=document.createElement('span');buttons.append(runButton,session);actions.append(heading,buttons);h.append(actions);
+    const stop=document.createElement('button');stop.type='button';stop.className='ctl-hook-icon';stop.textContent='■';stop.title='Stop active hook and advance queue';stop.setAttribute('aria-label',stop.title);stop.disabled=saved?.status!=='running';
+    stop.onclick=async()=>{if(activeChat()!==chat||stop.disabled)return;stop.disabled=true;try{await g.__chatgptCtlStopHook(chat);}catch(error){manualErrors.set(chat,String(error));}finally{render();}};
+    const buttons=document.createElement('span');buttons.append(runButton,stop,session);actions.append(heading,buttons);h.append(actions);
+    if(snapshot?.queue?.length){const queue=document.createElement('div');queue.textContent='Hook queue ('+snapshot.queue.length+')';for(const [i,item] of snapshot.queue.entries()){const row=document.createElement('div');row.textContent=(i+1)+'. '+item.label+' · waiting';queue.append(row);}h.append(queue);}
     if(shellError||shell?.error){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=shellError||shell.error;h.append(err);}
     if(manualErrors.has(chat)){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=manualErrors.get(chat);h.append(err);}
     const tabs=document.createElement('div');tabs.className='ctl-hook-tabs';tabs.setAttribute('role','tablist');

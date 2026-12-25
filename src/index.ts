@@ -406,6 +406,20 @@ function finishHookProgress(chatId: string, status: "completed" | "failed" | "ab
   if (notify && status !== "aborted") playNotification(status === "completed" ? "hook_complete" : "hook_failed");
 }
 
+type QueuedHook = {key:string; label:string; queued_at:string};
+const hookQueues = new Map<string, QueuedHook[]>();
+async function acquireHook(id:string, key:string, label:string, running:Map<string,RunningHook>, active:Set<string>):Promise<RunningHook|null>{
+  const queue=hookQueues.get(id)??[];
+  if(queue.some(item=>item.key===key))return null;
+  const item={key,label,queued_at:new Date().toISOString()};
+  queue.push(item);hookQueues.set(id,queue);
+  while(queue[0]!==item || running.has(id)){
+    const current=running.get(id);
+    if(current)await current.finished;else await new Promise(resolve=>setTimeout(resolve,25));
+  }
+  queue.shift();if(!queue.length)hookQueues.delete(id);
+  const execution=createHookExecution(id);running.set(id,execution);active.add(id);return execution;
+}
 type RunningHook = {
   controller: AbortController;
   finished: Promise<void>;
@@ -4369,6 +4383,12 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if (!response.ok) throw new Error(result.error || `Hook request failed (${response.status})`);
     return result;
   });
+  await runtime.context.exposeBinding("__chatgptCtlStopHook", async (source, requested:string) => {
+    const page=source.page,chatId=normalizeUuid(page.url());
+    if(!chatId||chatId!==requested||page.isClosed()||source.frame!==page.mainFrame()||new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin)throw new Error("Hook target unavailable");
+    const response=await fetch(`http://${CONTROL_HOST}:${CONTROL_PORT}/hook/stop`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({chat_id:chatId})});
+    if(!response.ok)throw new Error(await response.text());
+  });
   await runtime.context.exposeBinding("__chatgptWatcherSaveHtmlSnapshot", async (source) => {
     const page = source.page;
     if (page.isClosed() || focus.restoring) return;
@@ -5370,20 +5390,27 @@ function startControlServer(
       const url = new URL(request.url);
       if (["/hook/run", "/rescan", "/rescan-all/list"].includes(url.pathname)) server.timeout(request, 0);
       const opened = openConversationPages(runtimes);
+      if(request.method==="POST" && url.pathname==="/hook/stop"){
+        const body=await request.json() as {chat_id?:string};
+        const id=normalizeUuid(body.chat_id??"");
+        const execution=id?sendGate.runningHooks.get(id):undefined;
+        if(!execution)return Response.json({error:"No active hook"},{status:409});
+        execution.controller.abort();return Response.json({ok:true});
+      }
       if (request.method === "GET" && url.pathname === "/hook/status") {
         const chatId = normalizeUuid(url.searchParams.get("chat_id") || "");
         if (!chatId) return Response.json({ error: "valid chat_id required" }, { status: 400 });
         const hook = await loadChatHook(sql, chatId);
         if (hookStateDirty.has(chatId) && !hookStateWrites.has(chatId)) await persistHookState(chatId);
         const latest_pr=await latestPrForHeader(sql,chatId);
-        if (!hook) return Response.json({ latest_pr, chat_id: chatId, configured: false, progress: hookProgressByChat.get(chatId) ?? null,
+        if (!hook) return Response.json({ latest_pr, chat_id: chatId, configured: false, queue: hookQueues.get(chatId) ?? [], progress: hookProgressByChat.get(chatId) ?? null,
           latest_zip: hookArchiveByChat.get(chatId) ?? null, events: hookTraceByChat.get(chatId) ?? [],
           stats: hookTraceStats(hookTraceByChat.get(chatId) ?? []) });
         const directory = path.resolve(resolveFromConfig(configPath, hook.folder), ".chatgpt-ctl-downloads");
         const latest = await latestHookArchive(directory, chatId);
         return Response.json({ latest_pr, pr_enabled:hook.enabled && Boolean(hook.prStages?.length), chat_id: chatId, configured: true, enabled: hook.enabled,
           latest_zip: latest,
-          progress: hookProgressByChat.get(chatId) ?? null,
+          queue: hookQueues.get(chatId) ?? [], progress: hookProgressByChat.get(chatId) ?? null,
           events: hookTraceByChat.get(chatId) ?? [],
           stats: hookTraceStats(hookTraceByChat.get(chatId) ?? []) });
       }
@@ -5970,17 +5997,8 @@ function startControlServer(
             WHERE chat_id=${chatId} AND url=${body.pr} LIMIT 1`)[0] : null;
           if (body.pr && (!linked || !hook.enabled || !hook.prStages?.length))
             return Response.json({error:"PR must be linked in this chat and its PR hook enabled"}, {status:409});
-          // Manual hook run replaces an ongoing automatic or manual hook.
-          const previous = sendGate.runningHooks.get(chatId);
-          if (previous && body.reject_running) return Response.json({error: "Hook already running"}, {status:409});
-          if (previous) {
-            log.warn(`[hook] replacing running hook chat=${chatId}; cancelling previous execution`);
-            previous.controller.abort();
-            await previous.finished;
-          }
-          const execution = createHookExecution(chatId);
-          sendGate.runningHooks.set(chatId, execution);
-          sendGate.activeHooks.add(chatId);
+          const execution=await acquireHook(chatId,linked?.url??"manual-zip",linked?.url??"Latest ZIP",sendGate.runningHooks,sendGate.activeHooks);
+          if(!execution)return Response.json({ok:true,queued:true});
           startHookProgress(chatId,linked?.message_id,linked?.url);
           let archive: string;
           try {
@@ -6318,7 +6336,7 @@ async function watch(cfg: Config, configPath: string) {
   async function pollPullRequest(page: Page, chat: ScrapedChat, hook: ChatHook) {
     const id = chat.id;
     const assistant = chat.messages.filter(m=>m.role==="assistant").at(-1);
-    if (!hook.prStages?.length || !assistant?.completed || activeHookChats.has(id) ||
+    if (!hook.prStages?.length || !assistant?.completed ||
         rescanHookQuarantine.has(id) || pagesReadingAttachmentHistory.has(page)) return;
     const links = pullLinks(assistant);
     if (links.length !== 1) return;
@@ -6349,11 +6367,10 @@ async function watch(cfg: Config, configPath: string) {
         RETURNING url`;
       if (!claimed.length) return;
     }
-    if (activeHookChats.has(id) || normalizeUuid(page.url()) !== id ||
+    if (normalizeUuid(page.url()) !== id ||
         rescanHookQuarantine.has(id) || pagesReadingAttachmentHistory.has(page)) return;
-    const execution = createHookExecution(id);
-    runningHooks.set(id, execution);
-    activeHookChats.add(id);
+    const execution=await acquireHook(id,pr,pr,runningHooks,activeHookChats);
+    if(!execution)return;
     const signal = execution.controller.signal;
     try {
       answerSounds.transition(id, assistant.id);
@@ -6871,7 +6888,7 @@ async function watch(cfg: Config, configPath: string) {
             }
 
             if (hook && hook.enabled) {
-              if (hookWasInitialized && chat.tailMounted && !chat.isStreaming) await pollPullRequest(page, chat, hook);
+              if (hookWasInitialized && chat.tailMounted && !chat.isStreaming) void pollPullRequest(page, chat, hook).catch(error=>log.error(`[hook] PR scheduling failed: ${formatError(error)}`));
               const targets = await findZipTargets(page);
               // File browsing traverses older messages while the polling loop is
               // active. Record what appeared, but never auto-run a hook for it.
@@ -6934,7 +6951,7 @@ async function watch(cfg: Config, configPath: string) {
                   new Set(associated.filter((target) => handledHookDownloads.has(`${chat.id}:${target.identity}`)).map((target) => target.identity)),
                   savedCursor?.targetIdentity
                 );
-                if (unseen.length && !activeHookChats.has(chat.id) && !rescanHookQuarantine.has(chat.id)) {
+                if (unseen.length && !rescanHookQuarantine.has(chat.id)) {
                   // Only retry the newest candidate. Older contemporaneous ZIPs
                   // must never be applied just because the newest is unavailable.
                   const newest = unseen[0]!;
@@ -6952,9 +6969,9 @@ async function watch(cfg: Config, configPath: string) {
                     handledHookDownloads.add(`${chat.id}:${older.identity}`);
                     pendingZipDownloads.delete(`${chat.id}:${older.identity}`);
                   }
-                  const execution = createHookExecution(chat.id);
-                  runningHooks.set(chat.id, execution);
-                  activeHookChats.add(chat.id);
+                  void (async()=>{
+                  const execution=await acquireHook(chat.id,hookKey,newest.label,runningHooks,activeHookChats);
+                  if(!execution)return;
                   answerSounds.transition(chat.id, newest.messageId ?? undefined);
                   startHookProgress(chat.id, newest.messageId ?? undefined);
                   let downloaded = false;
@@ -7023,6 +7040,7 @@ async function watch(cfg: Config, configPath: string) {
                     }
                     execution.finish();
                   }
+                  })().catch(error=>log.error(`[hook] ZIP scheduling failed: ${formatError(error)}`));
                 }
               }
             } else {
