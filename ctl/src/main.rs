@@ -7,6 +7,7 @@
 
 mod watch;
 mod send_composer;
+mod chat_index;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -116,6 +117,15 @@ enum Commands {
         /// Alternative explicit chat selector (supports negative indices)
         #[arg(short = 'c', long = "chat", value_name = "CHAT", allow_hyphen_values = true, conflicts_with = "chat")]
         chat_option: Option<String>,
+        /// Search chats configured for this hook root (omit DIR for current directory)
+        #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath, num_args = 0..=1, default_missing_value = ".", conflicts_with_all = ["chat", "chat_option", "repo", "hooks"])]
+        folder: Option<PathBuf>,
+        /// Search hook chats for GitHub OWNER/REPO or the current checkout's origin
+        #[arg(long, value_name = "OWNER/REPO", num_args = 0..=1, default_missing_value = ".", conflicts_with_all = ["chat", "chat_option", "folder", "hooks"])]
+        repo: Option<String>,
+        /// Search every configured hook, including disabled hooks
+        #[arg(long, conflicts_with_all = ["chat", "chat_option", "folder", "repo"])]
+        hooks: bool,
     },
 
     /// Close an open chat by UUID, title, or live pane index (0 = first, -1 = last).
@@ -346,12 +356,23 @@ enum HookAction {
         #[arg(long)]
         replace: bool,
     },
-    /// List all chats with this hook root, including disabled hooks (default: current directory)
+    /// List or open hook-associated chats by folder or GitHub repo (includes disabled hooks)
     Chats {
+        /// Hook root (default: current directory)
         #[arg(value_hint = clap::ValueHint::DirPath)]
         folder: Option<PathBuf>,
+        /// Hook root
         #[arg(long = "folder", value_name = "DIR", conflicts_with = "folder", value_hint = clap::ValueHint::DirPath)]
         folder_option: Option<PathBuf>,
+        /// GitHub OWNER/REPO or the current checkout's origin when omitted
+        #[arg(long, value_name = "OWNER/REPO", num_args = 0..=1, default_missing_value = ".", conflicts_with_all = ["folder", "folder_option", "all"])]
+        repo: Option<String>,
+        /// Show every configured hook
+        #[arg(long, conflicts_with_all = ["folder", "folder_option", "repo"])]
+        all: bool,
+        /// Select and open a chat in the same fzf picker used by ctl open
+        #[arg(short = 'o', long)]
+        open: bool,
     },
     /// Configure an additional PR pipeline for an existing chat hook
     Pr {
@@ -1106,20 +1127,11 @@ async fn run_hook_action(client: &Client, action: HookAction) -> Result<()> {
             if !copied.get::<_, bool>(2) { anyhow::bail!("hook already configured for {to}. Use --replace to overwrite it"); }
             println!("Copied hook settings from {from} to {to}");
         }
-        HookAction::Chats { folder, folder_option } => {
-            let root = folder.or(folder_option).unwrap_or_else(|| PathBuf::from("."));
-            let root = root.canonicalize().with_context(|| format!("resolve hook folder {}", root.display()))?;
-            let rows = client.query(
-                "SELECT h.chat_id, c.title, h.enabled FROM chat_hooks h JOIN chats c ON c.id=h.chat_id
-                 WHERE h.folder=$1 ORDER BY c.updated_at DESC NULLS LAST, h.chat_id",
-                &[&root.to_string_lossy().as_ref()],
-            ).await?;
-            if rows.is_empty() { println!("No chats with hook folder {}", root.display()); }
-            for row in rows {
-                let id: Uuid = row.get(0);
-                let title: Option<String> = row.get(1);
-                let enabled: bool = row.get(2);
-                println!("{id} [{}] {}", if enabled { "enabled" } else { "disabled" }, title.as_deref().unwrap_or("(untitled)"));
+        HookAction::Chats { folder, folder_option, repo, all, open } => {
+            let started = std::time::Instant::now();
+            let scope = chat_index::Scope::from_args(folder.or(folder_option), repo, all)?;
+            if let Some(id) = chat_index::browse(client, scope, open).await? {
+                open_chat(id, false, started)?;
             }
         }
         HookAction::Pr { chat, stages, build_command, after_merge, disable } => {
@@ -1521,29 +1533,43 @@ async fn interactive_open(client: &Client) -> Result<Option<Uuid>> {
     if rows.is_empty() {
         anyhow::bail!("no chats in database — run `chatgpt-ctl chats --refresh` first");
     }
+    let lines = rows.into_iter().map(|row| {
+        let id: Uuid = row.get(0);
+        let title: String = row.get(1);
+        let browser: String = row.get(2);
+        let index: i64 = row.get(3);
+        // First field is the selected ID; all remaining fields are searchable.
+        format!("{id}\t{index}\t{id}\t{browser}\t{}\n",
+            title.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>())
+    });
+    pick_chat_lines(lines, "Search by index, chat UUID or title (Esc to cancel)")
+}
+
+/// Shared UUID-backed fzf picker for global and project-scoped chat selection.
+fn pick_chat_lines(lines: impl IntoIterator<Item = String>, header: &str) -> Result<Option<Uuid>> {
     let mut child = Command::new("fzf")
         .args(["--ansi", "--delimiter=\t", "--with-nth=2..", "--prompt=chat> ",
-               "--header=Search by index, chat UUID or title (Esc to cancel)",
-               "--layout=reverse", "--height=80%"])
+               "--layout=reverse", "--height=80%", "--no-multi"])
+        .arg(format!("--header={header}"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
-        .context("start fzf; install fzf or pass an explicit chat UUID/title/index")?;
+        .context("start fzf; install fzf or use an explicit chat UUID/title/index")?;
     {
         let mut input = child.stdin.take().context("fzf stdin unavailable")?;
-        for row in rows {
-            let id: Uuid = row.get(0);
-            let title: String = row.get(1);
-            let browser: String = row.get(2);
-            let index: i64 = row.get(3);
-            // First field is the selected ID; all remaining fields are searchable.
-            let line = format!("{id}\t{index}\t{id}\t{browser}\t{}\n",
-                               title.replace('\n', " ").replace('\r', " ").replace('\t', " "));
-            if input.write_all(line.as_bytes()).is_err() { break; } // Esc closes fzf early.
+        for line in lines {
+            if let Err(error) = input.write_all(line.as_bytes()) {
+                if error.kind() == io::ErrorKind::BrokenPipe { break; } // Esc closes fzf early.
+                return Err(error).context("write chat candidates to fzf");
+            }
         }
     }
     let result = child.wait_with_output().context("wait for fzf")?;
-    if !result.status.success() { return Ok(None); } // Escape / Ctrl-C
+    match result.status.code() {
+        Some(0) => {},
+        Some(1 | 130) => return Ok(None), // no match / Esc / Ctrl-C
+        _ => anyhow::bail!("fzf failed with {}", result.status),
+    }
     let line = String::from_utf8(result.stdout).context("fzf returned invalid UTF-8")?;
     let id = line.split('\t').next().unwrap_or("").trim();
     Ok(Some(Uuid::parse_str(id).context("fzf returned an invalid chat ID")?))
@@ -1908,6 +1934,30 @@ fn watcher_request(method: &str, path: &str, body: Option<&str>) -> Result<Strin
     Ok(body.to_string())
 }
 
+
+fn open_chat(chat_id: Uuid, local: bool, command_started: std::time::Instant) -> Result<()> {
+    let (open_chats, focused_chat) = watcher_status();
+    if focused_chat == Some(chat_id) && open_chats.contains(&chat_id) {
+        // Do not call /open or bringToFront for an already focused chat.
+        println!("chat {chat_id} is already under virtual focus (no action; {} ms)",
+            command_started.elapsed().as_millis());
+        return Ok(());
+    }
+    let body = serde_json::json!({ "chat_id": chat_id, "local": local }).to_string();
+    let response = watcher_request("POST", "/open", Some(&body))?;
+    let value: serde_json::Value = serde_json::from_str(&response)?;
+    let already_open = value.get("already_open").and_then(|v| v.as_bool()).unwrap_or(false);
+    let pane_index = value.get("pane_index").and_then(|v| v.as_i64());
+    let browser_name = value.get("browser_name").and_then(|v| v.as_str()).unwrap_or("default");
+    let watcher_ms = value.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    let total_ms = command_started.elapsed().as_millis();
+    if already_open {
+        println!("focused existing pane{} for {chat_id} in browser {browser_name} (total {total_ms} ms; watcher {watcher_ms} ms)", pane_index.map(|i| format!(" [{i}] ")).unwrap_or_else(|| " ".into()));
+    } else {
+        println!("opened {chat_id} in browser {browser_name} in a new pane{} (total {total_ms} ms; watcher {watcher_ms} ms)", pane_index.map(|i| format!(" [{i}] ")).unwrap_or_default());
+    }
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -2286,43 +2336,32 @@ async fn main() -> Result<()> {
                 println!("message sent to {destination} [{browser_name}] ({url})");
             }
         }
-        Commands::Open { chat, chat_option } => {
+        Commands::Open { chat, chat_option, folder, repo, hooks } => {
             let command_started = std::time::Instant::now();
-            // UUIDs require no DB lookup. All other selectors need a DB query;
-            // fzf is launched only when no argument is provided.
             let selector = chat_option.or(chat);
             let local = selector.as_deref().and_then(local_chat_id);
-            let chat_id = match selector {
-                Some(_) if local.is_some() => local.unwrap(),
-                Some(spec) => resolve_live_chat_selector(&url, &spec).await?,
-                None => {
-                    let client = connect(&url).await?;
-                    match interactive_open(&client).await? {
-                        Some(id) => id,
-                        None => return Ok(()),
+            let chat_id = if folder.is_some() || repo.is_some() || hooks {
+                let client = connect(&url).await?;
+                ensure_hook_table(&client).await?;
+                let scope = chat_index::Scope::from_args(folder, repo, hooks)?;
+                match chat_index::browse(&client, scope, true).await? {
+                    Some(id) => id,
+                    None => return Ok(()),
+                }
+            } else {
+                match selector {
+                    Some(_) if local.is_some() => local.unwrap(),
+                    Some(spec) => resolve_live_chat_selector(&url, &spec).await?,
+                    None => {
+                        let client = connect(&url).await?;
+                        match interactive_open(&client).await? {
+                            Some(id) => id,
+                            None => return Ok(()),
+                        }
                     }
                 }
             };
-            let (open_chats, focused_chat) = watcher_status();
-            if focused_chat == Some(chat_id) && open_chats.contains(&chat_id) {
-                // Do not call /open or bringToFront for an already focused chat.
-                println!("chat {chat_id} is already under virtual focus (no action; {} ms)",
-                    command_started.elapsed().as_millis());
-                return Ok(());
-            }
-            let body = serde_json::json!({ "chat_id": chat_id, "local": local.is_some() }).to_string();
-            let response = watcher_request("POST", "/open", Some(&body))?;
-            let value: serde_json::Value = serde_json::from_str(&response)?;
-            let already_open = value.get("already_open").and_then(|v| v.as_bool()).unwrap_or(false);
-            let pane_index = value.get("pane_index").and_then(|v| v.as_i64());
-            let browser_name = value.get("browser_name").and_then(|v| v.as_str()).unwrap_or("default");
-            let watcher_ms = value.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-            let total_ms = command_started.elapsed().as_millis();
-            if already_open {
-                println!("focused existing pane{} for {chat_id} in browser {browser_name} (total {total_ms} ms; watcher {watcher_ms} ms)", pane_index.map(|i| format!(" [{i}] ")).unwrap_or_else(|| " ".into()));
-            } else {
-                println!("opened {chat_id} in browser {browser_name} in a new pane{} (total {total_ms} ms; watcher {watcher_ms} ms)", pane_index.map(|i| format!(" [{i}] ")).unwrap_or_default());
-            }
+            open_chat(chat_id, local.is_some(), command_started)?;
         }
         Commands::Close { chat } => {
             let client = connect(&url).await?;
@@ -2467,11 +2506,38 @@ mod cli_completion_tests {
     fn open_accepts_explicit_chat_option() {
         let cli = Cli::try_parse_from(["chatgpt-ctl", "open", "-c", "-1"]).unwrap();
         match cli.command {
-            Commands::Open { chat, chat_option } => {
+            Commands::Open { chat, chat_option, .. } => {
                 assert!(chat.is_none());
                 assert_eq!(chat_option.as_deref(), Some("-1"));
             }
             _ => panic!("expected open command"),
+        }
+    }
+
+    #[test]
+    fn project_chat_index_options() {
+        let cli = Cli::try_parse_from(["ctl", "open", "--repo"]).unwrap();
+        assert!(matches!(cli.command, Commands::Open { repo: Some(repo), .. } if repo == "."));
+        let cli = Cli::try_parse_from(["ctl", "open", "--folder"]).unwrap();
+        assert!(matches!(cli.command, Commands::Open { folder: Some(path), .. } if path == PathBuf::from(".")));
+        for args in [
+            vec!["open", "--folder", "/tmp"],
+            vec!["open", "--repo", "owner/project"],
+            vec!["open", "--hooks"],
+            vec!["hook", "chats", "--all", "--open"],
+            vec!["hook", "chats", "--repo", "owner/project", "-o"],
+            vec!["hook", "chats", "--folder", "/tmp", "--open"],
+        ] {
+            Cli::try_parse_from(["ctl"].into_iter().chain(args)).unwrap();
+        }
+        for args in [
+            vec!["open", "--repo", "owner/project", "--folder", "."],
+            vec!["open", "-c", "-1", "--hooks"],
+            vec!["open", "title", "--folder", "."],
+            vec!["hook", "chats", ".", "--repo", "owner/project"],
+            vec!["hook", "chats", "--all", "--folder", "."],
+        ] {
+            assert!(Cli::try_parse_from(["ctl"].into_iter().chain(args)).is_err());
         }
     }
 
