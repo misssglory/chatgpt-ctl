@@ -4,6 +4,7 @@ import { mergeConversationOrder, observedConversationIds } from "./conversation-
 import { continuationHandoff, lastExchange } from "./continuation-handoff.mjs";
 import { postgresSafeJson, postgresSafeText } from "./postgres-safe-json.mjs";
 import { recoverHookProgress } from "./hook-state-recovery.mjs";
+import { GENERATION_SCHEMA, generationEvidence, generationTransition, idleGenerationSample } from "./answer-generation.mjs";
 import { PersistentShell } from "./persistent-shell.mjs";
 import { waitForShellHook } from "./shell-hook-gate.mjs";
 import { codeExecution, sqlSessionCommand } from "./code-execution.mjs";
@@ -27,7 +28,7 @@ import { access, constants, lstat, mkdir, mkdtemp, readdir, rename, rm, readFile
 import { existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import postgres from "postgres";
 import { zipTargetsAfterCursor, zipTargetIsAfterCursor } from "./zip-cursor.mjs";
 import { shouldMarkZipHandled } from "./historical-zip-eligibility.mjs";
@@ -1513,8 +1514,8 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
     const title = [headerTitle, sidebarTitle, documentTitle].find(usableTitle) || "";
 
     // --- streaming? ---
-    const stopBtn = Array.from(document.querySelectorAll('main button, button[data-testid="stop-button"]')).find(b =>
-      b.getClientRects().length > 0 && !b.closest('[inert]') && getComputedStyle(b).visibility !== 'hidden' &&
+    const stopBtn = Array.from(document.querySelectorAll('main button, button[data-testid="stop-button"], button[data-composer-navigation-target="stop"]')).find(b =>
+      b.getClientRects().length > 0 && !b.closest('[inert], [data-app-shell-active-page="false"], [data-chatgpt-ctl-local-ui], [data-ctl-code-language]') && getComputedStyle(b).visibility !== 'hidden' &&
       (b.matches('[data-testid="stop-button"], [data-composer-navigation-target="stop"]') ||
        /^stop(?:$|\s+(?:generating|generation|streaming|response|responding|answer)\b)/i.test(b.getAttribute('aria-label') || '') ||
        /stop generating/i.test(b.textContent || '')));
@@ -1729,6 +1730,100 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
       tailMounted,
     };
   });
+}
+
+// Generation observation is independent of normal hook/history readiness.
+// Read the latest persisted row even after watcher or Chromium restarts.
+async function latestAnswerGeneration(sql: Sql, chatId: string) {
+  const rows = await sql`SELECT run_id::text, question_id::text, assistant_id::text,
+    started_at, last_streaming_at, finished_at, resolved_at, status
+    FROM chat_answer_generations WHERE chat_id=${chatId}::uuid
+    ORDER BY started_at DESC, run_id DESC LIMIT 1`;
+  return rows[0] ?? null;
+}
+
+type AnswerIdleSample = NonNullable<ReturnType<typeof idleGenerationSample>>;
+const answerIdleByPage = new WeakMap<Page, AnswerIdleSample>();
+
+async function observeAnswerGeneration(sql: Sql, page: Page, chatId: string) {
+  // Avoid scraping large conversations again when no generation is active.
+  const native = await page.evaluate(() => {
+    const w=window as any;
+    return {visible:w.__ctlAnswerGenerationVisible?.() === true, timer:w.__ctlAnswerGeneration ?? null};
+  });
+  if (!native.visible && (await latestAnswerGeneration(sql, chatId))?.status !== "running") {
+    answerIdleByPage.delete(page);
+    return;
+  }
+  const chat = await scrapeCurrentChat(page);
+  if (!chat || chat.id !== chatId || normalizeUuid(chat.url) !== chatId || normalizeUuid(page.url()) !== chatId) {
+    answerIdleByPage.delete(page);
+    return;
+  }
+  const observedAt = new Date().toISOString();
+  const evidence = generationEvidence(chat);
+  if (!evidence.streaming) {
+    // A missing Stop button during route hydration or history navigation
+    // must not finish an unseen generation. Require the real mounted tail.
+    if (!await page.evaluate(isConversationMounted, chatId).catch(() => false)) {
+      answerIdleByPage.delete(page);
+      return;
+    }
+  }
+  const idle = idleGenerationSample(answerIdleByPage.get(page), chatId, evidence, observedAt);
+  if (idle) answerIdleByPage.set(page, idle);
+  else answerIdleByPage.delete(page);
+  if (!evidence.streaming && (!idle || idle.count < 2)) return;
+  if (normalizeUuid(page.url()) !== chatId) return;
+
+  // Serialize observations from duplicate panes and avoid a stale idle sample
+  // closing a generation another pane has seen streaming more recently.
+  await sql.begin(async tx => {
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${chatId + ':answer-generation'}, 0))`;
+    const rows = await tx`SELECT run_id::text, question_id::text, assistant_id::text, last_streaming_at
+      FROM chat_answer_generations WHERE chat_id=${chatId}::uuid AND status='running'`;
+    const active = rows[0] ?? null;
+    const at = evidence.streaming ? observedAt : idle!.firstAt;
+    if (active && +new Date(active.last_streaming_at) > +new Date(at)) {
+      if (!evidence.streaming) answerIdleByPage.delete(page);
+      return;
+    }
+    // Use the browser\'s first observed Stop-control timestamp when available.
+    let startedAt = observedAt;
+    if (!active && evidence.streaming) {
+      const latest = await tx`SELECT resolved_at FROM chat_answer_generations
+        WHERE chat_id=${chatId}::uuid ORDER BY started_at DESC LIMIT 1`;
+      const previousEnd=latest[0]?.resolved_at ? +new Date(latest[0].resolved_at) : 0;
+      if (previousEnd >= +new Date(at)) return;
+      const local=Number(native.timer?.localStartedMs);
+      if (native.visible && native.timer?.chat===chatId && Number.isFinite(local) &&
+          local>previousEnd && local<=+new Date(observedAt) && local>0) startedAt=new Date(local).toISOString();
+    }
+    const action = generationTransition(active, evidence, !evidence.streaming && !!idle && idle.count >= 2);
+    if (action === "replace" || action === "unobserved") {
+      await tx`UPDATE chat_answer_generations SET status='unobserved', resolved_at=${observedAt}::timestamptz
+        WHERE run_id=${active!.run_id}::uuid`;
+    }
+    if (action === "start" || action === "replace") {
+      // Thinking can begin before the normal persistence gate establishes a
+      // baseline, including the first turn of a newly created chat.
+      await tx`INSERT INTO chats(id,title,url) VALUES(${chatId}::uuid,${chat.title},${chat.url}) ON CONFLICT(id) DO NOTHING`;
+      await tx`INSERT INTO chat_answer_generations(run_id,chat_id,question_id,assistant_id,started_at,last_streaming_at,status)
+        VALUES(${randomUUID()}::uuid,${chatId}::uuid,${evidence.questionId}::uuid,${evidence.assistantId}::uuid,
+          ${startedAt}::timestamptz,${observedAt}::timestamptz,'running')`;
+    } else if (action === "continue") {
+      await tx`UPDATE chat_answer_generations SET
+        question_id=COALESCE(question_id,${evidence.questionId}::uuid),
+        assistant_id=COALESCE(${evidence.assistantId}::uuid,assistant_id),
+        last_streaming_at=${observedAt}::timestamptz WHERE run_id=${active!.run_id}::uuid`;
+    } else if (action === "finish") {
+      await tx`UPDATE chat_answer_generations SET status='finished',
+        question_id=COALESCE(question_id,${evidence.questionId}::uuid),
+        assistant_id=COALESCE(${evidence.assistantId}::uuid,assistant_id),
+        finished_at=${at}::timestamptz, resolved_at=${observedAt}::timestamptz WHERE run_id=${active!.run_id}::uuid`;
+    }
+  });
+  // No close/navigation handler fabricates a finished_at.
 }
 
 /** Opening a pane requires hydration, not completion of an assistant turn. */
@@ -5017,6 +5112,9 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
           if (native?.trim() && normalizeUuid(page.url()) === chatId) await sql`UPDATE chats SET title=${native.trim()},title_override=NULL WHERE id=${chatId}::uuid AND (title IS DISTINCT FROM ${native.trim()} OR title_override IS NOT NULL)`;
         }
         if (!chatId) return;
+        try { await observeAnswerGeneration(sql, page, chatId); }
+        catch (error) { if (!page.isClosed()) log.debug(`[answer-generation] ${String(error)}`); }
+        if (page.isClosed() || normalizeUuid(page.url()) !== chatId) return;
         const response = await fetch(`http://${CONTROL_HOST}:${CONTROL_PORT}/hook/status?chat_id=${chatId}`);
         if (!response.ok) return;
         const data = await response.json();
@@ -5412,12 +5510,17 @@ function startControlServer(
         const hook = await loadChatHook(sql, chatId);
         if (hookStateDirty.has(chatId) && !hookStateWrites.has(chatId)) await persistHookState(chatId);
         const latest_pr=await latestPrForHeader(sql,chatId);
-        if (!hook) return Response.json({ latest_pr, chat_id: chatId, configured: false, queue: hookQueues.get(chatId) ?? [], progress: hookProgressByChat.get(chatId) ?? null,
+        const savedGeneration = await latestAnswerGeneration(sql, chatId);
+        const generation = savedGeneration ? {...savedGeneration,
+          observing: savedGeneration.status === "running" &&
+            opened.some(item => item.chatId === chatId) &&
+            Date.now() - +new Date(savedGeneration.last_streaming_at) < 10_000} : null;
+        if (!hook) return Response.json({ latest_pr, generation, chat_id: chatId, configured: false, queue: hookQueues.get(chatId) ?? [], progress: hookProgressByChat.get(chatId) ?? null,
           latest_zip: hookArchiveByChat.get(chatId) ?? null, events: hookTraceByChat.get(chatId) ?? [],
           stats: hookTraceStats(hookTraceByChat.get(chatId) ?? []) });
         const directory = path.resolve(resolveFromConfig(configPath, hook.folder), ".chatgpt-ctl-downloads");
         const latest = await latestHookArchive(directory, chatId);
-        return Response.json({ latest_pr, pr_enabled:hook.enabled && Boolean(hook.prStages?.length), chat_id: chatId, configured: true, enabled: hook.enabled,
+        return Response.json({ latest_pr, generation, pr_enabled:hook.enabled && Boolean(hook.prStages?.length), chat_id: chatId, configured: true, enabled: hook.enabled,
           latest_zip: latest,
           queue: hookQueues.get(chatId) ?? [], progress: hookProgressByChat.get(chatId) ?? null,
           events: hookTraceByChat.get(chatId) ?? [],
@@ -6181,6 +6284,7 @@ async function watch(cfg: Config, configPath: string) {
   const sql = openDb(cfg);
   await ensureHookSchema(sql);
   await restoreHookStates(sql);
+  await sql.unsafe(GENERATION_SCHEMA);
   playNotification = createSoundPlayer(cfg.sounds, configPath, message => log.warn(message));
   const answerSounds = createAnswerSounds(event => playNotification(event));
   await ensureChatLinkSchema(sql);
@@ -6661,8 +6765,9 @@ async function watch(cfg: Config, configPath: string) {
             }
           } catch (error) {
             if (closedContexts.has(runtime.context) || isClosedTargetError(error)) {
-              closedContexts.add(runtime.context);
-              runtime.activePage = undefined;
+              // Context close is recorded by attachBrowserClose. A single tab
+              // closing during sidebar sync must not mark the entire browser dead.
+              if (closedContexts.has(runtime.context) || runtime.activePage?.isClosed()) runtime.activePage = undefined;
               continue;
             }
             throw error;
