@@ -90,37 +90,96 @@ export function installBrowserHookHeader(theme = {}) {
   let lastDecoratedTitle = '';
   let titleChat = activeChat();
   let tabIconState = '';
+  let tabIconAnimated = false;
   let iconStarted = 0;
   let lastIconFrame = -1;
+  let generationChat = '', localGenerationStart = 0, lastNativeGenerating = false, lastNativeSeenAt = 0;
   const iconInterval = Math.min(2000, Math.max(150, Number(theme.interval_ms) || 200));
+  // Preserve the configured rotation period (12 legacy steps), but interpolate
+  // four frames per step. Reuse PNGs and a single link, not a canvas per tick.
+  const iconFrameInterval = Math.max(32, iconInterval / 4);
+  const iconFrameCount = 48;
+  const iconFrames = new Map();
+  const colors = {running:theme.running||'#c49c47',generating:'#a855f7',code:'#e5c34b',loading:'#b78cff',failed:theme.failed||'#b7545e',aborted:theme.aborted||'#b78cff',completed:theme.completed||'#56d48b',idle:theme.idle||'#73b5e0'};
+  let iconCanvas = null;
+  let iconContext = null;
   function visibleHookProgress(chat) {
     if (snapshotChat !== chat) return null;
     const linked=snapshot?.latest_pr;
     const saved=snapshot?.progress;
     return saved?.status==='running' || (linked ? saved?.pr===linked.url : !saved?.pr || !snapshot?.latest_zip) ? saved : null;
   }
-  function updateTabIcon(chat) {
-    const hook=visibleHookProgress(chat)?.status;
+  function nativeGenerating() {
+    return Array.from(document.querySelectorAll('main button, button[data-testid="stop-button"], button[data-composer-navigation-target="stop"]')).some(b=>
+      b.getClientRects().length && !b.closest('[inert], [data-app-shell-active-page="false"], [data-chatgpt-ctl-local-ui], [data-ctl-code-language]') &&
+      getComputedStyle(b).visibility!=='hidden' &&
+      (b.matches('[data-testid="stop-button"], [data-composer-navigation-target="stop"]') ||
+        /^stop(?:$|\s+(?:generating|generation|streaming|response|responding|answer)\b)/i.test(b.getAttribute('aria-label')||'') ||
+        /stop generating/i.test(b.textContent||'')));
+  }
+  g.__ctlAnswerGenerationVisible = nativeGenerating;
+  function answerGeneration(chat, now) {
+    if (generationChat !== chat) {
+      generationChat=chat;localGenerationStart=0;lastNativeGenerating=false;lastNativeSeenAt=0;
+    }
+    const native=!!chat && nativeGenerating();
+    if(native)lastNativeSeenAt=now;
+    // Ignore a brief Stop-button remount; don't restart the timer or flicker
+    // the favicon while React rebuilds the native composer.
+    const generating=!!chat && (native || (lastNativeGenerating && now-lastNativeSeenAt<400));
+    const saved=snapshotChat===chat?snapshot?.generation:null;
+    if(generating && !lastNativeGenerating) {
+      localGenerationStart=now;
+    }
+    if(!generating) localGenerationStart=0;
+    lastNativeGenerating=generating;
+    let started=localGenerationStart;
+    if(generating && saved?.status==='running') {
+      const persisted=Date.parse(saved.started_at||'');
+      if(Number.isFinite(persisted) && persisted<=now) started=Math.min(started||persisted,persisted);
+    }
+    const view=generating?{chat,startedMs:started,localStartedMs:localGenerationStart}:null;
+    const previous=g.__ctlAnswerGeneration;
+    if(previous?.chat!==view?.chat || previous?.startedMs!==view?.startedMs || previous?.localStartedMs!==view?.localStartedMs) {
+      g.__ctlAnswerGeneration=view;
+      g.__ctlRefreshAnswerActivity?.();
+    }
+    return view;
+  }
+  function frameImage(state, animated, frame) {
+    const key=state+':'+(animated?frame:'static');
+    if(iconFrames.has(key))return iconFrames.get(key);
+    if(!iconCanvas){iconCanvas=document.createElement('canvas');iconCanvas.width=32;iconCanvas.height=32;iconContext=iconCanvas.getContext('2d');}
+    const ctx=iconContext;if(!ctx)return null;
+    ctx.clearRect(0,0,32,32);ctx.strokeStyle=colors[state];ctx.lineWidth=3;ctx.lineCap='round';
+    ctx.globalAlpha=animated ? .23 : 1;ctx.beginPath();ctx.arc(16,16,11,0,Math.PI*2);ctx.stroke();ctx.globalAlpha=1;
+    if(animated){const angle=frame*Math.PI*2/iconFrameCount;ctx.beginPath();ctx.arc(16,16,11,angle,angle+Math.PI*1.35);ctx.stroke();}
+    ctx.fillStyle=colors[state];ctx.beginPath();ctx.arc(16,16,5,0,Math.PI*2);ctx.fill();
+    const image=iconCanvas.toDataURL('image/png');iconFrames.set(key,image);return image;
+  }
+  function drawTabIcon() {
+    if(!tabIconState)return;
     const id='ctl-chat-status-icon';
     let link=document.getElementById(id);
+    const frame=tabIconAnimated?Math.floor((performance.now()-iconStarted)/iconFrameInterval)%iconFrameCount:0;
+    if(lastIconFrame===frame && link?.dataset.status===tabIconState && link?.isConnected)return;
+    const image=frameImage(tabIconState,tabIconAnimated,frame);if(!image)return;
+    if(!link){link=document.createElement('link');link.id=id;link.rel='icon';link.type='image/png';link.setAttribute('sizes','32x32');}
+    if(link.getAttribute('href')!==image)link.href=image;
+    link.dataset.status=tabIconState;link.dataset.color=colors[tabIconState];
+    if(!link.isConnected)document.head?.append(link);
+    lastIconFrame=frame;
+  }
+  function updateTabIcon(chat, generation=answerGeneration(chat,Date.now())) {
+    const hook=visibleHookProgress(chat)?.status;
+    const link=document.getElementById('ctl-chat-status-icon');
     if(!chat){link?.remove();for(const old of document.querySelectorAll('link[data-ctl-original-icon]')){old.rel=old.dataset.ctlOriginalIcon;delete old.dataset.ctlOriginalIcon;}tabIconState='';return;}
     for(const old of document.querySelectorAll('link[rel~="icon"]'))if(old!==link){old.dataset.ctlOriginalIcon=old.rel;old.rel='ctl-inactive-icon';}
-    const generating=Array.from(document.querySelectorAll('button[data-testid="stop-button"], button[data-composer-navigation-target="stop"], button[aria-label^="Stop" i]')).some(b=>b.getClientRects().length&&!b.closest('[inert], [data-app-shell-active-page="false"]')&&getComputedStyle(b).visibility!=='hidden'&&(b.matches('[data-testid="stop-button"], [data-composer-navigation-target="stop"]')||/^stop(?:$| generating| generation| streaming| response| responding| answer)/i.test(b.getAttribute('aria-label')||'')));
-    const state=hook==='running'?'running':generating?'generating':g.__ctlCodeRunning?'code':g.__ctlOutputLoading?'loading':hook==='failed'||hook==='aborted'?hook:hook==='completed'?'completed':'idle';
-    const animate=theme.animate!==false && !window.matchMedia('(prefers-reduced-motion: reduce)').matches && ['running','generating','code','loading'].includes(state);
-    if(tabIconState===state&&link?.isConnected&&!animate)return;
-    if(tabIconState!==state){iconStarted=performance.now();lastIconFrame=-1;}
-    const frame=animate ? Math.floor((performance.now()-iconStarted)/iconInterval)%12 : 0;
-    if(tabIconState===state && link?.isConnected && lastIconFrame===frame)return;
-    lastIconFrame=frame;
-    const colors={running:theme.running||'#c49c47',generating:'#84bfff',code:'#e5c34b',loading:'#b78cff',failed:theme.failed||'#b7545e',aborted:theme.aborted||'#b78cff',completed:theme.completed||'#56d48b',idle:theme.idle||'#73b5e0'};
-    const canvas=document.createElement('canvas');canvas.width=32;canvas.height=32;
-    const ctx=canvas.getContext('2d');if(!ctx)return;
-    ctx.clearRect(0,0,32,32);ctx.strokeStyle=colors[state];ctx.lineWidth=3;ctx.beginPath();ctx.arc(16,16,11,0,Math.PI*2);ctx.globalAlpha=animate ? .25 : 1;ctx.stroke();ctx.globalAlpha=1;
-    if(animate){ctx.lineCap='round';ctx.beginPath();const start=frame*Math.PI/6;ctx.arc(16,16,11,start,start+Math.PI*1.35);ctx.stroke();}
-    ctx.fillStyle=colors[state];ctx.beginPath();ctx.arc(16,16,5,0,Math.PI*2);ctx.fill();
-    if(!link){link=document.createElement('link');link.id=id;link.rel='icon';link.type='image/png';link.setAttribute('sizes','32x32');}
-    link.href=canvas.toDataURL('image/png');link.dataset.status=state;if(!link.isConnected)document.head?.append(link);tabIconState=state;
+    // Answer generation always has purple priority, even if a hook is active.
+    const state=generation?'generating':hook==='running'?'running':g.__ctlCodeRunning?'code':g.__ctlOutputLoading?'loading':hook==='failed'||hook==='aborted'?hook:hook==='completed'?'completed':'idle';
+    const animate=theme.animate!==false&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches&&['running','generating','code','loading'].includes(state);
+    if(tabIconState!==state||tabIconAnimated!==animate){tabIconState=state;tabIconAnimated=animate;iconStarted=performance.now();lastIconFrame=-1;}
+    drawTabIcon();
   }
   function updateTabTitle(parts) {
     const chat = activeChat();
@@ -243,6 +302,9 @@ export function installBrowserHookHeader(theme = {}) {
     const latest=progress?.zip ? {label:progress.zip,saved_at:progress.zip_saved_at || progress.stage_started_at} : snapshot?.latest_zip;
     if (root) root.dataset.status = progress?.status || 'idle';
     const parts=[];
+    const generation=answerGeneration(activeChat(),now);
+    if(generation) { parts.push(`ANSWER ${duration(Math.max(0,now-generation.startedMs))}`); g.__ctlRefreshAnswerActivity?.(); }
+    else if(snapshot?.generation?.status==='running') parts.push('Answer: verifying status…');
     const clock = iso => { const t = Date.parse(iso || ''); return Number.isFinite(t) ? new Date(t).toLocaleTimeString([], {hour12:false}) : ''; };
     if (pr && (!progress?.pr || progress.pr===pr.url)) parts.push('PR '+pr.url.replace('https://github.com/','').replace('/pull/',' #')+' · '+pr.state);
     else if (progress?.pr) parts.push('PR #'+progress.pr.split('/').pop());
@@ -263,7 +325,7 @@ export function installBrowserHookHeader(theme = {}) {
     } else if (pr) { /* GitHub status is independent of historical ZIP output. */ } else if (snapshot?.events?.length) parts.push(snapshot.events[snapshot.events.length-1].label);
     else parts.push(snapshot ? (snapshot.configured ? 'Hook: idle' : 'Hook: not configured') : 'Hook: checking…');
     if(progress?.status!=='running'&&g.__ctlCodeStartedMs)parts.push(`CODE ${duration(now-g.__ctlCodeStartedMs)}`);
-    updateTabTitle(parts); updateTabIcon(activeChat());
+    updateTabTitle(parts); updateTabIcon(activeChat(),generation);
     if (!root) return;
     const summary=root.querySelector('.ctl-hook-text'); if(summary && summary.textContent !== parts.join(' · ')) summary.textContent=parts.join(' · ');
     const button=root.querySelector('.ctl-hook-summary');
@@ -320,7 +382,7 @@ export function installBrowserHookHeader(theme = {}) {
     });
     const session=document.createElement('button');session.type='button';session.className='ctl-hook-icon';session.dataset.active=String(!!shell?.active);session.textContent=shellPending||shell?.starting?'◌':shell?.nix?'❄':'$_';session.disabled=shellPending||!shell?.configured;session.title=shell?.starting?'Persistent shell initializing (click to stop)':shell?.active?`Stop ${shell.nix?'Nix':'Bash'} session (${shell.pending} queued/running)`:`Start persistent ${shell?.nix?'Nix':'Bash'} session`;session.setAttribute('aria-label',session.title);
     session.onclick=async()=>{if(shellPending)return;const url=location.href;shellPending=true;shellError='';render();try{const state=await g.__chatgptCtlShell('toggle');if(location.href===url){g.__ctlShellState={...state,url};if(state.active){terminals.delete(chat);selectedStage='terminal';}}}catch(e){shellError=String(e);}finally{shellPending=false;render();}};
-    const stop=document.createElement('button');stop.type='button';stop.className='ctl-hook-icon';stop.textContent='■';stop.title='Stop active hook and advance queue';stop.setAttribute('aria-label',stop.title);stop.disabled=saved?.status!=='running';
+    const stop=document.createElement('button');stop.type='button';stop.className='ctl-hook-icon';stop.textContent='■';stop.title='Stop active hook and advance queue';stop.setAttribute('aria-label',stop.title);stop.disabled=snapshot?.progress?.status!=='running';
     stop.onclick=async()=>{if(activeChat()!==chat||stop.disabled)return;stop.disabled=true;try{await g.__chatgptCtlStopHook(chat);}catch(error){manualErrors.set(chat,String(error));}finally{render();}};
     const buttons=document.createElement('span');buttons.append(runButton,stop,session);actions.append(heading,buttons);h.append(actions);
     if(snapshot?.queue?.length){const queue=document.createElement('div');queue.textContent='Hook queue ('+snapshot.queue.length+')';for(const [i,item] of snapshot.queue.entries()){const row=document.createElement('div');row.textContent=(i+1)+'. '+item.label+' · waiting';queue.append(row);}h.append(queue);}
@@ -362,7 +424,9 @@ export function installBrowserHookHeader(theme = {}) {
   };
   const observer=new MutationObserver(records => { if(!records.some(r=>!r.target.closest?.('head,[data-chatgpt-ctl-local-ui]')&&[...r.addedNodes,...r.removedNodes].some(n=>!(n instanceof Element&&n.matches('[data-chatgpt-ctl-local-ui]')))))return;const root=document.getElementById('chatgpt-ctl-hook-header'); if (activeChat() && (!root?.isConnected || root.parentElement!==findToolbar())) render(); });
   observer.observe(document.documentElement,{childList:true,subtree:true});
-  setInterval(()=>{const chat=activeChat();if(chat)updateTabIcon(chat);},iconInterval);
+  // Fast ticks only draw a cached animation frame; slower status polls inspect DOM.
+  setInterval(()=>{if(tabIconAnimated)drawTabIcon();},iconFrameInterval);
+  setInterval(()=>updateTabIcon(activeChat()),Math.min(200,iconInterval));
   setInterval(render, 1000);setInterval(()=>void pollShell(),1500);void pollShell();
   document.addEventListener('pointerdown',e=>{if(expanded&&!pane?.contains(e.target)&&!document.getElementById('chatgpt-ctl-hook-header')?.contains(e.target)){expanded=false;render();}},true);
   window.addEventListener('resize', () => { if (expanded) render(); });

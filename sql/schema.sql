@@ -134,3 +134,20 @@ CREATE TABLE IF NOT EXISTS chat_hook_status (
     events jsonb NOT NULL DEFAULT '[]'::jsonb,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- Observed assistant generation attempts (a closed tab never implies completion).
+CREATE TABLE IF NOT EXISTS chat_answer_generations (
+  run_id uuid PRIMARY KEY,
+  chat_id uuid NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  question_id uuid,
+  assistant_id uuid,
+  started_at timestamptz NOT NULL,
+  last_streaming_at timestamptz NOT NULL,
+  finished_at timestamptz,
+  resolved_at timestamptz,
+  status text NOT NULL CHECK (status IN ('running','finished','unobserved'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS chat_answer_generations_active_idx
+  ON chat_answer_generations(chat_id) WHERE status='running';
+CREATE INDEX IF NOT EXISTS chat_answer_generations_recent_idx
+  ON chat_answer_generations(chat_id, started_at DESC);
