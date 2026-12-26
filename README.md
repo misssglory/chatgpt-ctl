@@ -1927,3 +1927,21 @@ ctl hook remove-stage 3
 ```
 
 Without `--chat`, use virtual focus. Without `--pr`, edit ZIP stages. Removal uses one-based indices in the JSON stage array printed by `hook show`. PR custom stages appended this way run before automatic merge. Existing hook settings are preserved.
+
+
+### Persistent answer-generation timing and smoother status favicon
+
+The watcher records observed answer generation as soon as the native Stop control appears, including the thinking phase before assistant text arrives. The composer activity badge, browser header/title and `ctl watch` show elapsed generation time. The answer favicon is purple (including when a hook is running concurrently); hook amber, code yellow and loading/aborted lavender are unchanged. The existing `[favicon]` settings remain valid: the configured legacy step interval now interpolates four cached frames per step (48 frames per turn, 50 ms default frame interval instead of 200 ms). Reduced-motion and disabled animation still produce static icons. Chromium can throttle background tabs or favicon updates, so actual native-tab frame rate is not guaranteed.
+
+The additive PostgreSQL table `chat_answer_generations` stores a run UUID, chat/question/assistant UUIDs when observed, `started_at`, `last_streaming_at`, `finished_at`, `resolved_at` and status. Watcher startup and `bun run migrate` create it automatically. The same active record is reused on reload/reopen/restart; a tab close does not mark generation as finished or reopen the tab. When the watcher later sees two matching idle snapshots of the real conversation tail, it records the first observed idle timestamp if attributable to that generation. If a different question appears or attribution is unavailable, the old run is marked unobserved, with no fabricated finish time. `ctl watch` labels an active record with no recent open-tab evidence as unobserved.
+
+Timestamps are locally observed bounds, not server-side start/finish times. If an answer finishes while the tab is closed, the exact finish time is unknowable: `last_streaming_at` and `finished_at` bound the observation gap. A generation that both starts and ends entirely outside the watcher may not be recorded. A new generation for the same question between observations can be indistinguishable from continuation. Historical browsing is not forcibly scrolled to resolve an old run.
+
+```sql
+SELECT chat_id, question_id, assistant_id, status,
+       started_at, last_streaming_at, finished_at, resolved_at
+FROM chat_answer_generations
+ORDER BY started_at DESC;
+```
+
+Restart watcher, reload controlled tabs and rebuild ctl for the TUI display. Regression tests: `node tests/answer-generation.mjs`, `python tests/browser-favicon-animation.py`. 

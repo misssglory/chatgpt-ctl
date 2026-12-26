@@ -155,6 +155,7 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-zip-retries][data-busy="true"] {color:#ffd54a;}
       #ctl-output-progress {display:inline-flex;align-items:center;gap:5px;flex:none;white-space:nowrap;font:inherit;font-size:var(--text-sm,14px);align-self:center;color:${theme.active ?? "#84bfff"};padding-inline:4px;}
       #ctl-output-progress:not([data-error="true"])::before {content:'';width:9px;height:9px;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;animation:chatgpt-ctl-run-spin .8s linear infinite;}
+      #ctl-output-progress[data-generating="true"] {color:#b78cff;}
       #ctl-output-progress[data-running="true"] {cursor:pointer;}
       #ctl-output-progress[data-running="true"]:hover {filter:brightness(1.4);}
       #ctl-output-progress[data-error="true"] {color:${theme.stderr ?? "#ff9b9b"};}
@@ -335,6 +336,7 @@ export function installCodeRunnerButtons(theme = {}) {
     if(run.root?.isConnected){w.__ctlQuestionNavigationHistory=true;w.__ctlOutputNavigationActive=true;run.root.scrollIntoView({block:"center",behavior:"instant"});run.historyTab.click();run.root.animate?.([{outline:"2px solid currentColor"},{outline:"2px solid transparent"}],{duration:900});}
     else void jumpOutput(run,"stdout");
   }
+  w.__ctlRefreshAnswerActivity=()=>renderRestoreProgress();
   function renderRestoreProgress() {
     const el=composer();
     if(draftExpected.length && !draftError){const ready=new Set(readyDraftFiles());const done=draftExpected.filter(n=>ready.has(n)).length;if(draftBusy||done<draftExpected.length){restoreStatus={label:'Loading files',done,total:draftExpected.length,error:false};}else{if(restoreStatus.label==='Loading files')restoreStatus={label:'',done:0,total:0,error:false};draftExpected=[];}}
@@ -345,7 +347,9 @@ export function installCodeRunnerButtons(theme = {}) {
     const running=executing.length;
     w.__ctlCodeRunning=runs.length;
     w.__ctlCodeStartedMs=running?Math.min(...executing.map(r=>r.startedMs)):0;
-    const activity=[running?`Running code ${running} · ${formatElapsed(Date.now()-w.__ctlCodeStartedMs)}`:'',waiting?`Waiting ${waiting}`:''].filter(Boolean).join(' · ');
+    const generation=w.__ctlAnswerGeneration;
+    const generating=!!generation&&generation.chat===location.pathname.match(/\/(?:c|local)\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
+    const activity=[generating?`Generating · ${formatElapsed(Math.max(0,Date.now()-generation.startedMs))}`:'',running?`Running code ${running} · ${formatElapsed(Date.now()-w.__ctlCodeStartedMs)}`:'',waiting?`Waiting ${waiting}`:''].filter(Boolean).join(' · ');
     w.__ctlOutputLoading=Boolean(restoreStatus.label&&!restoreStatus.error);
     if((!restoreStatus.label&&!activity)||!picker){badge?.remove();return;}
     if(!badge){badge=document.createElement('span');badge.id='ctl-output-progress';badge.dataset.chatgptCtlLocalUi='';badge.setAttribute('role','status');badge.setAttribute('aria-live','polite');badge.addEventListener('click',()=>jumpRunningCode());badge.addEventListener('keydown',e=>{if(badge.dataset.running==='true'&&(e.key==='Enter'||e.key===' ')){e.preventDefault();e.stopPropagation();jumpRunningCode();}});}
@@ -356,7 +360,7 @@ export function installCodeRunnerButtons(theme = {}) {
     if(badge.nextElementSibling!==slot)slot.before(badge);
     const text=[activity,restoreStatus.label+(restoreStatus.total?` ${restoreStatus.done}/${restoreStatus.total}`:'')].filter(Boolean).join(' · ');
     if(badge.textContent!==text)badge.textContent=text;
-    badge.dataset.error=String(restoreStatus.error);badge.dataset.running=String(!!running);badge.tabIndex=running?0:-1;badge.title=running?'Jump to running code block (click again to cycle)':'CTL saved execution output: '+text;
+    badge.dataset.error=String(restoreStatus.error);badge.dataset.running=String(!!running);badge.dataset.generating=String(generating);badge.tabIndex=running?0:-1;badge.title=running?'Jump to running code block (click again to cycle)':generating?'Observed answer generation elapsed time':'CTL saved execution output: '+text;
   }
   const invalidateHistory=()=>{metadataAt=0;metadataRevision++;};
   const shareSelected = (button) => button.getAttribute('aria-pressed') === 'true';

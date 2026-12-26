@@ -444,12 +444,27 @@ fn elapsed_since(iso: &str) -> Option<String> {
     DateTime::parse_from_rfc3339(iso).ok()
         .map(|at| concise_duration(Utc::now().signed_duration_since(at.with_timezone(&Utc)).num_seconds()))
 }
+fn answer_generation_label(data: &serde_json::Value) -> String {
+    let run = &data["generation"];
+    if run["status"] == "running" {
+        let elapsed = run["started_at"].as_str().and_then(elapsed_since).unwrap_or_else(|| "?".into());
+        if run["observing"].as_bool() == Some(true) {
+            format!("ANSWER generating {elapsed}")
+        } else {
+            format!("ANSWER {elapsed} since start (unobserved)")
+        }
+    } else { String::new() }
+}
+fn with_answer_status(answer: &str, hook: String) -> String {
+    if answer.is_empty() { hook } else { format!("{answer} | {hook}") }
+}
 fn fetch_hook_detail(chat_id: Uuid) -> (String, Vec<String>) {
     let response = match watcher_request("GET", &format!("/hook/status?chat_id={chat_id}"), None) {
         Ok(response) => response,
         Err(_) => return ("hook: watcher offline".into(), Vec::new()),
     };
     let Ok(data) = serde_json::from_str::<serde_json::Value>(&response) else { return ("hook: unavailable".into(),Vec::new()); };
+    let answer = answer_generation_label(&data);
     let events = data.get("events").and_then(|e|e.as_array()).map(|events| events.iter().map(|event| {
         let at=event.get("at").and_then(|v|v.as_str()).unwrap_or("?");
         let time=at.get(11..19).unwrap_or(at);
@@ -460,7 +475,7 @@ fn fetch_hook_detail(chat_id: Uuid) -> (String, Vec<String>) {
         format!("{time} {label}{elapsed}: {detail}")
     }).collect::<Vec<_>>()).unwrap_or_default();
     if data.get("configured").and_then(|v| v.as_bool()) != Some(true) {
-        return ("hook: not configured".into(),events);
+        return (with_answer_status(&answer, "hook: not configured".into()),events);
     }
     let zip = data.get("latest_zip");
     let label = zip.and_then(|v| v.get("label")).and_then(|v| v.as_str()).unwrap_or("none");
@@ -472,7 +487,7 @@ fn fetch_hook_detail(chat_id: Uuid) -> (String, Vec<String>) {
         let state = pr["state"].as_str().unwrap_or("UNKNOWN");
         result = format!("PR: {url} · {state}");
         if data["progress"]["status"] != "running" && data["progress"]["pr"] != pr["url"] {
-            return (result, events);
+            return (with_answer_status(&answer,result), events);
         }
     }
     if let Some(progress) = data.get("progress").filter(|p| !p.is_null()) {
@@ -503,7 +518,7 @@ fn fetch_hook_detail(chat_id: Uuid) -> (String, Vec<String>) {
             result.push_str(&format!(" | {label}"));
         }
     }
-    (result,events)
+    (with_answer_status(&answer,result),events)
 }
 fn fetch_hook_status(chat_id: Uuid) -> String { fetch_hook_detail(chat_id).0 }
 fn hook_log_text(m: &Model, height: usize) -> String {
