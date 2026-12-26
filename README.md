@@ -964,6 +964,9 @@ chatgpt-ctl hook set "No build chat" --folder ~/src/docs --child-folder website 
 chatgpt-ctl hook list
 chatgpt-ctl hook chats                        # hook root is the current directory
 chatgpt-ctl hook chats --folder ~/src/docs    # also accepts a positional path
+chatgpt-ctl hook chats --repo owner/repo      # match GitHub origin across checkouts
+chatgpt-ctl hook chats --repo --open         # select chats for current checkout's GitHub origin
+chatgpt-ctl hook chats --all --open          # fuzzy search all configured hooks
 chatgpt-ctl hook copy 0 -1                    # first open pane to last
 chatgpt-ctl hook copy "My Rust chat" "New project" --replace
 chatgpt-ctl hook show "My project chat"
@@ -1927,3 +1930,27 @@ ctl hook remove-stage 3
 ```
 
 Without `--chat`, use virtual focus. Without `--pr`, edit ZIP stages. Removal uses one-based indices in the JSON stage array printed by `hook show`. PR custom stages appended this way run before automatic merge. Existing hook settings are preserved.
+
+### Project chat index
+
+Use the hook directory or its GitHub origin to find related conversations without scrolling the ChatGPT sidebar.
+
+```sh
+ctl hook chats                               # list chats with this exact hook root
+ctl hook chats --folder ~/src/chatgpt-ctl
+ctl hook chats --repo misssglory/chatgpt-ctl  # list across checkout paths
+ctl hook chats --repo                        # detect the current checkout's origin
+ctl hook chats --all                         # list all configured hooks
+ctl hook chats --all --open                  # select a chat with fzf
+ctl open --folder                            # interactive picker for current hook root
+ctl open --folder ~/src/chatgpt-ctl
+ctl open --repo misssglory/chatgpt-ctl
+ctl open --repo                              # current checkout's GitHub origin
+ctl open --hooks                             # interactive picker for all configured hooks
+```
+
+All listings are newest indexed message first, with local date/time, indexed message count, stored UTF-8 message text size (B/KiB/MiB/GiB), hook state, title, normalized GitHub repository, root directory and chat UUID. Dates represent recorded message creation/completion timestamps (the watcher observes these locally), with chat metadata as a fallback if no messages have been indexed. They are not guaranteed to be the original ChatGPT timestamps for older rescanned conversations. Sizes describe indexed message text only; attachments and code-run output are excluded. Partial or unindexed conversations have correspondingly partial or zero sizes.
+
+Folder matching uses the configured canonical hook root, not title text or a nested build directory. Repository matching resolves each distinct hook folder's local Git origin once per invocation and normalizes HTTPS and SSH GitHub URLs to case-insensitive owner/repo names. Both enabled and disabled hooks are included. Missing/non-GitHub origins remain available in folder/all listings but cannot be associated with a GitHub repository automatically. Chats without a configured hook are not included. No GitHub network calls or new database schema are required.
+
+The picker uses the same fzf layout as `ctl open`, with ANSI-colored searchable rows; Enter opens/focuses the selected UUID, Esc cancels. Normal listings colorize terminals only (respecting NO_COLOR). Listing requires PostgreSQL; opening a selection also requires the running watcher. Rebuild the Rust CLI after updating. Unit tests cover repository normalization, filtering, row formatting and argument conflicts (`cargo test --manifest-path ctl/Cargo.toml`).
