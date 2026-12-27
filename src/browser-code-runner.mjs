@@ -159,6 +159,8 @@ export function installCodeRunnerButtons(theme = {}) {
       #ctl-output-progress[data-running="true"] {cursor:pointer;}
       #ctl-output-progress[data-running="true"]:hover {filter:brightness(1.4);}
       #ctl-output-progress[data-error="true"] {color:${theme.stderr ?? "#ff9b9b"};}
+      #ctl-stream-retry-status {display:inline-flex;align-items:center;flex:none;white-space:nowrap;font:inherit;font-size:var(--text-sm,14px);align-self:center;color:#e5ad5d;padding-inline:4px;}
+      #ctl-stream-retry-status[data-phase="recovered"] {color:#56d48b;}
       .ctl-run-history {margin:0;border:0;border-top:1px solid var(--ctl-code-border);border-radius:0 0 7px 7px;background:#000;}
       .ctl-run-history-nav {display:flex;gap:4px;overflow-x:auto;padding:6px;}
       .ctl-run-history-nav button {white-space:nowrap;color:#aaa;border:1px solid #555;border-radius:5px;padding:4px 8px;font:11px monospace;}
@@ -336,12 +338,46 @@ export function installCodeRunnerButtons(theme = {}) {
     if(run.root?.isConnected){w.__ctlQuestionNavigationHistory=true;w.__ctlOutputNavigationActive=true;run.root.scrollIntoView({block:"center",behavior:"instant"});run.historyTab.click();run.root.animate?.([{outline:"2px solid currentColor"},{outline:"2px solid transparent"}],{duration:900});}
     else void jumpOutput(run,"stdout");
   }
+  function renderStreamRetryStatus(form,picker) {
+    const chat=location.pathname.match(/\/(?:c|local)\/([0-9a-f-]{36})(?:\/|$)/i)?.[1]?.toLowerCase();
+    const retry=w.__ctlStreamRetryState;
+    let badge=document.getElementById('ctl-stream-retry-status');
+    if(!form || !chat || retry?.chat!==chat || (retry.phase==='recovered'&&!retry.attempts)){
+      badge?.remove();return;
+    }
+    const seconds=Math.max(0,Math.ceil((Number(retry.next_attempt_at)-Date.now())/1000));
+    const remaining=seconds>=3600?Math.floor(seconds/3600)+'h '+Math.floor(seconds%3600/60)+'m':
+      seconds>=60?Math.floor(seconds/60)+'m '+seconds%60+'s':seconds+'s';
+    const phase=retry.phase;
+    let suffix=phase==='clicking'?'retrying #'+(retry.attempts+1)+'…':
+      phase==='regenerating'?'regenerating':
+      phase==='verifying'?'checking response':
+      phase==='recovered'?'recovered':
+      seconds>0?'next in '+remaining:retry.available?'retry due':'waiting for Retry button';
+    if(!badge){
+      badge=document.createElement('span');badge.id='ctl-stream-retry-status';badge.dataset.chatgptCtlLocalUi='';
+      badge.setAttribute('role','status');badge.setAttribute('aria-live','off');
+      badge.title='Automatic message-stream retries (separate from ZIP retries)';
+    }
+    badge.dataset.phase=phase;
+    const caption='Retries: '+retry.attempts+' · '+suffix;
+    if(badge.textContent!==caption)badge.textContent=caption;
+    // Keep the existing running-code/answer badge adjacent to its anchor,
+    // with the independent retry count immediately before it.
+    const pickerSlot=picker?.closest('[data-composer-trailing-picker]')||picker;
+    const zip=pickerSlot?.querySelector(':scope > [data-ctl-zip-retries]')||pickerSlot?.parentElement?.querySelector(':scope > [data-ctl-zip-retries]');
+    const waiting=zip?.previousElementSibling?.matches('[data-ctl-wait-send]')?zip.previousElementSibling:null;
+    const slot=form.querySelector('#ctl-output-progress')||waiting||zip||pickerSlot;
+    if(slot){if(badge.nextElementSibling!==slot)slot.before(badge);}
+    else if(badge.parentElement!==form)form.append(badge);
+  }
   w.__ctlRefreshAnswerActivity=()=>renderRestoreProgress();
   function renderRestoreProgress() {
     const el=composer();
     if(draftExpected.length && !draftError){const ready=new Set(readyDraftFiles());const done=draftExpected.filter(n=>ready.has(n)).length;if(draftBusy||done<draftExpected.length){restoreStatus={label:'Loading files',done,total:draftExpected.length,error:false};}else{if(restoreStatus.label==='Loading files')restoreStatus={label:'',done:0,total:0,error:false};draftExpected=[];}}
     const form=el?.closest('[data-chatgpt-composer],[data-codex-composer-root], form');
     const picker=[...(form?.querySelectorAll('button[aria-label="Select ChatGPT model"],button[data-composer-navigation-target="reasoning"],button[aria-label*="thinking effort" i],button[aria-label*="reasoning effort" i],button[data-testid="model-switcher-dropdown-button"]')||[])].find(visibleControl);
+    renderStreamRetryStatus(form,picker);
     let badge=document.getElementById('ctl-output-progress');
     const runs=[...activeRuns.values()].filter(r=>r.pageUrl===location.href), executing=runs.filter(r=>r.startedMs), waiting=runs.length-executing.length;
     const running=executing.length;
