@@ -288,14 +288,24 @@ export function installBrowserHookHeader(theme = {}) {
     pane.style.left = Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12)) + 'px';
     pane.style.top = Math.min(window.innerHeight - 80, rect.bottom + 6) + 'px';
   }
+  function publishStreamRetry(chat) {
+    const retry=chat&&snapshotChat===chat?snapshot?.stream_retry:null;
+    const previous=g.__ctlStreamRetryState;
+    g.__ctlStreamRetryState=retry?{...retry,chat}:null;
+    // Refresh countdown each second, including when there is no answer
+    // currently generating. Null updates remove stale counts on navigation.
+    if(retry||previous)g.__ctlRefreshAnswerActivity?.();
+  }
   function render() {
     if (!activeChat()) {
+      publishStreamRetry('');
       document.getElementById('chatgpt-ctl-hook-header')?.remove();
       pane?.remove(); pane = null; updateTabTitle([]); updateTabIcon(''); return;
     }
     const root = mount();
     const now=Date.now();
     if (snapshotChat !== activeChat()) { snapshot=null; snapshotChat=""; }
+    publishStreamRetry(activeChat());
     const linked=snapshot?.latest_pr;
     const progress=visibleHookProgress(activeChat());
     const pr=progress?.status==='running' && !progress.pr ? null : linked;
