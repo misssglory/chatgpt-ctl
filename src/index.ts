@@ -5,6 +5,7 @@ import { continuationHandoff, lastExchange } from "./continuation-handoff.mjs";
 import { postgresSafeJson, postgresSafeText } from "./postgres-safe-json.mjs";
 import { recoverHookProgress } from "./hook-state-recovery.mjs";
 import { GENERATION_SCHEMA, generationEvidence, generationTransition, idleGenerationSample } from "./answer-generation.mjs";
+import { createStreamRetryTracker, terminalStreamErrorEvidence } from "./stream-error-retry.mjs";
 import { PersistentShell } from "./persistent-shell.mjs";
 import { waitForShellHook } from "./shell-hook-gate.mjs";
 import { codeExecution, sqlSessionCommand } from "./code-execution.mjs";
@@ -22,7 +23,7 @@ import { parseWccConnections, wccConnectionChoice, wccSqlCommand, createWccConne
 
 import { TOML } from "bun";
 import packageJson from "../package.json";
-import { chromium, type BrowserContext, type Download, type Page } from "playwright-core";
+import { chromium, type BrowserContext, type Download, type Locator, type Page } from "playwright-core";
 import { Logger } from "tslog";
 import { access, constants, lstat, mkdir, mkdtemp, readdir, rename, rm, readFile, writeFile, open, stat, realpath } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -1005,45 +1006,37 @@ async function retryTimedOutDelivery(page: Page, chatId: string): Promise<boolea
  * conversation. It must not block persistence and automatic ZIP hooks forever.
  * Only the failure panel in the current terminal turn is actionable.
  */
-async function terminalStreamErrorRetryButton(page: Page, chatId: string): Promise<import("playwright").Locator | null> {
+async function terminalStreamErrorPanel(page: Page, chatId: string): Promise<{questionId: string | null; retry: Locator | null} | null> {
   if (normalizeUuid(page.url()) !== chatId) return null;
   const alerts = page.locator('main:visible [role="alert"]:visible')
     .filter({ hasText: "Error in message stream" });
   for (let i = (await alerts.count()) - 1; i >= 0; i--) {
     const alert = alerts.nth(i);
-    const terminal = await alert.evaluate((node) => {
-      if (!/Error in message stream/.test(node.textContent || "")) return false;
-      const thread = node.closest('[data-rail-chat-transcript="true"]');
-      if (!thread) return false;
-      const turn = node.closest('[data-virtualized-turn]');
-      if (!turn) return false;
-      const visibleTurns = Array.from(thread.querySelectorAll('[data-virtualized-turn]'))
-        .filter(el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
-      if (visibleTurns.length === 0 || visibleTurns[visibleTurns.length - 1] !== turn) return false;
-      const scroll = thread.closest('[data-mcp-app-scroll-host="true"]') as HTMLElement | null;
-      // When inspecting a historical page, the last *mounted* turn is not
-      // necessarily the last turn in the conversation (virtualized transcript).
-      if (scroll && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight > 250) return false;
-      return true;
-    }).catch(() => false);
-    if (!terminal) continue;
-    const retry = alert.getByRole("button", { name: "Retry", exact: true });
-    if (await retry.count() !== 1 || !(await retry.isVisible().catch(() => false)) ||
-        !(await retry.isEnabled().catch(() => false))) continue;
-    return retry;
+    const evidence = await alert.evaluate(terminalStreamErrorEvidence, chatId).catch(() => null);
+    if (!evidence || normalizeUuid(page.url()) !== chatId) continue;
+    // Some layouts put Retry beside the alert rather than inside it. Only
+    // fall back to a unique exact-name button within this proven final turn.
+    let retry = alert.getByRole("button", { name: "Retry", exact: true });
+    if (await retry.count() === 0) retry = alert.locator("xpath=ancestor::*[@data-virtualized-turn][1]").getByRole("button", { name: "Retry", exact: true });
+    const available = await retry.count() === 1 && await retry.isVisible().catch(() => false) &&
+      await retry.isEnabled().catch(() => false);
+    // The error is actionable for readiness even while Retry is disabled or
+    // temporarily remounting. Only the click requires an enabled button.
+    return { questionId: evidence.questionId, retry: available ? retry : null };
   }
   return null;
 }
 
 async function hasStreamErrorRetry(page: Page, chatId: string): Promise<boolean> {
-  return (await terminalStreamErrorRetryButton(page, chatId)) !== null;
+  return (await terminalStreamErrorPanel(page, chatId)) !== null;
 }
 
-async function retryStreamError(page: Page, chatId: string): Promise<boolean> {
-  const retry = await terminalStreamErrorRetryButton(page, chatId);
-  if (!retry) return false;
-  await retry.click({ timeout: 3000 });
-  log.info(`[retry] clicked terminal message-stream Retry chat=${chatId}`);
+async function retryStreamError(page: Page, chatId: string, questionId: string | null): Promise<boolean> {
+  const panel = await terminalStreamErrorPanel(page, chatId);
+  if (!panel?.retry || normalizeUuid(page.url()) !== chatId ||
+      (questionId && panel.questionId && questionId !== panel.questionId)) return false;
+  await panel.retry.click({ timeout: 3000 });
+  log.info("[retry] clicked terminal message-stream Retry chat=" + chatId);
   return true;
 }
 
@@ -5268,7 +5261,7 @@ function startControlServer(
   configPath: string,
   sql: Sql,
   ensureRuntimeForChat: (chatId: string) => Promise<BrowserRuntime>,
-  sendGate: { activeHooks: Set<string>; pendingZips: Map<string, unknown>; checkedAssistants: Map<string, string>; runningHooks: Map<string, RunningHook>; pendingHookMessages: Map<string, Map<string, number>> },
+  sendGate: { activeHooks: Set<string>; pendingZips: Map<string, unknown>; checkedAssistants: Map<string, string>; runningHooks: Map<string, RunningHook>; pendingHookMessages: Map<string, Map<string, number>>; streamRetries: ReturnType<typeof createStreamRetryTracker> },
 ) {
   const chooseDefaultRuntime = () => runtimes.find((runtime) => runtime.name === "default") ?? runtimes[0];
   const makePage = async (runtime: BrowserRuntime): Promise<Page> => {
@@ -5312,7 +5305,7 @@ function startControlServer(
     if (requireLatest && !await page.evaluate(isThreadNearEnd, mountedLatest ? "mounted" : false).catch(()=>false)) return "waiting for latest conversation turns";
     const chat = await scrapeCurrentChat(page).catch(() => null);
     if (!chat || chat.id !== chatId) return "previous conversation is still loading";
-    if (await hasStreamErrorRetry(page, chatId)) return "previous assistant answer failed: awaiting message-stream Retry";
+    if (await hasStreamErrorRetry(page, chatId) || sendGate.streamRetries.pending(chatId)) return "previous assistant answer failed: awaiting message-stream Retry/recovery";
     if (chat.isStreaming) return "previous assistant answer is still generating";
     const turns = chat.messages.filter(m => m.role === "assistant" || m.role === "user");
     const lastUserIndex = turns.findLastIndex(m => m.role === "user");
@@ -5515,12 +5508,13 @@ function startControlServer(
           observing: savedGeneration.status === "running" &&
             opened.some(item => item.chatId === chatId) &&
             Date.now() - +new Date(savedGeneration.last_streaming_at) < 10_000} : null;
-        if (!hook) return Response.json({ latest_pr, generation, chat_id: chatId, configured: false, queue: hookQueues.get(chatId) ?? [], progress: hookProgressByChat.get(chatId) ?? null,
+        const stream_retry = sendGate.streamRetries.status(chatId);
+        if (!hook) return Response.json({ latest_pr, generation, stream_retry, chat_id: chatId, configured: false, queue: hookQueues.get(chatId) ?? [], progress: hookProgressByChat.get(chatId) ?? null,
           latest_zip: hookArchiveByChat.get(chatId) ?? null, events: hookTraceByChat.get(chatId) ?? [],
           stats: hookTraceStats(hookTraceByChat.get(chatId) ?? []) });
         const directory = path.resolve(resolveFromConfig(configPath, hook.folder), ".chatgpt-ctl-downloads");
         const latest = await latestHookArchive(directory, chatId);
-        return Response.json({ latest_pr, generation, pr_enabled:hook.enabled && Boolean(hook.prStages?.length), chat_id: chatId, configured: true, enabled: hook.enabled,
+        return Response.json({ latest_pr, generation, stream_retry, pr_enabled:hook.enabled && Boolean(hook.prStages?.length), chat_id: chatId, configured: true, enabled: hook.enabled,
           latest_zip: latest,
           queue: hookQueues.get(chatId) ?? [], progress: hookProgressByChat.get(chatId) ?? null,
           events: hookTraceByChat.get(chatId) ?? [],
@@ -6506,9 +6500,8 @@ async function watch(cfg: Config, configPath: string) {
   const hookCheckedAssistantByChat = new Map<string, string>();
   const retryClickCooldowns = new Map<string, number>();
   const deliveryRetryState = new Map<string, { attempts: number; lastAttempt: number; absentPolls: number }>();
-  // Bound stream-error retries per originating user turn, not per DOM visibility:
-  // the error can disappear during regeneration then reappear on the same turn.
-  const streamErrorRetries = new Map<string, { userId: string; attempts: number; lastAttempt: number; limitLogged: boolean }>();
+  // Per-question backoff survives DOM removal, retry regeneration and tab close.
+  const streamErrorRetries = createStreamRetryTracker();
   const closedContexts = new WeakSet<BrowserContext>();
   const manualVerificationContexts = new WeakSet<BrowserContext>();
   const manualVerificationBrowsers = new Set<string>();
@@ -6701,7 +6694,7 @@ async function watch(cfg: Config, configPath: string) {
     await sessionPersistence.flush();
     log.info(`[watch] restored ${restoredCount} previously open chat pane(s)`);
     controlServer = startControlServer(runtimes, focus, cfg, configPath, sql, ensureRuntimeForChat,
-      { activeHooks: activeHookChats, pendingZips: pendingZipDownloads, checkedAssistants: hookCheckedAssistantByChat, runningHooks, pendingHookMessages });
+      { activeHooks: activeHookChats, pendingZips: pendingZipDownloads, checkedAssistants: hookCheckedAssistantByChat, runningHooks, pendingHookMessages, streamRetries: streamErrorRetries });
     log.info(`[watch] synchronized ${initialTotal} sidebar chats across ${runtimes.length} browser profile(s)`);
     log.info(`[watch] poll=${pollMs}ms settle=${settleMs}ms multi-pane and multi-browser enabled`);
 
@@ -6800,34 +6793,47 @@ async function watch(cfg: Config, configPath: string) {
             // Recover failed assistant generation before the full-history
             // readiness gate and before marking its response as completed.
             // No hook or next ctl send may proceed while the error is visible.
+            const streamError = await terminalStreamErrorPanel(page, chat.id);
+            if (normalizeUuid(page.url()) !== chat.id) return;
+            const tail = generationEvidence(chat);
+            // The error panel can be the latest turn before its failed assistant
+            // text enters the scraped message list. Prefer its native question
+            // ID; otherwise never replace a known ID with an unmounted one.
             const lastUser = [...chat.messages].reverse().find(message => message.role === "user");
-            const lastUserId = lastUser?.id ?? "unknown";
-            const previousStreamState = streamErrorRetries.get(chat.id);
-            if (previousStreamState && previousStreamState.userId !== lastUserId) {
-              streamErrorRetries.delete(chat.id);
+            const questionId = streamError?.questionId ?? tail.questionId ??
+              (streamError && chat.messages.at(-1)?.role === "user" ? lastUser?.id ?? null : null);
+            const assistant = tail.assistantId ? chat.messages.find(m => m.id === tail.assistantId) : undefined;
+            let completeKey: string | null = null;
+            if (streamErrorRetries.pending(chat.id) && !streamError && !chat.isStreaming && tail.tail && assistant?.completed) {
+              completeKey = JSON.stringify([questionId, assistant.id, assistant.content.length]);
             }
-            if (await hasStreamErrorRetry(page, chat.id)) {
-              const state = streamErrorRetries.get(chat.id) ??
-                { userId: lastUserId, attempts: 0, lastAttempt: 0, limitLogged: false };
-              const now = Date.now();
-              if (state.attempts < 3 && now - state.lastAttempt >= 30_000) {
-                state.attempts += 1;
-                state.lastAttempt = now;
-                log.warn(`[retry] message stream error detected chat=${chat.id} user=${lastUserId} attempt=${state.attempts}/3`);
+            if (normalizeUuid(page.url()) !== chat.id) return;
+            const state = streamErrorRetries.observe(chat.id, {
+              questionId, error: !!streamError, available: !!streamError?.retry,
+              streaming: chat.isStreaming, completeKey,
+            });
+            if (streamError) {
+              const claim = streamErrorRetries.claim(chat.id);
+              if (claim) {
+                let clicked = false;
+                log.warn("[retry] message stream error chat=" + chat.id + " user=" + (questionId ?? "unknown") + " retry=" + claim.number);
                 try {
-                  if (!await retryStreamError(page, chat.id)) {
-                    log.warn(`[retry] message-stream Retry disappeared before clicking chat=${chat.id}`);
-                  }
+                  clicked = await retryStreamError(page, chat.id, questionId);
+                  if (!clicked) log.warn("[retry] message-stream Retry disappeared or changed before click chat=" + chat.id);
                 } catch (error) {
-                  log.warn(`[retry] message-stream Retry failed chat=${chat.id}: ${formatError(error)}`);
+                  log.warn("[retry] message-stream Retry failed chat=" + chat.id + ": " + formatError(error));
+                } finally {
+                  streamErrorRetries.finish(claim, clicked);
+                  const status = streamErrorRetries.status(chat.id);
+                  if (clicked && status) log.info("[retry] chat=" + chat.id + " attempts=" + status.attempts +
+                    " next_eligible_at=" + new Date(status.next_attempt_at).toISOString());
                 }
-              } else if (state.attempts >= 3 && !state.limitLogged) {
-                state.limitLogged = true;
-                log.error(`[retry] message stream retry limit reached chat=${chat.id} user=${lastUserId} attempts=3`);
               }
-              streamErrorRetries.set(chat.id, state);
               return;
             }
+            // Do not mistake a transiently missing error panel for a complete
+            // assistant response. Streaming persistence itself remains intact.
+            if (state && state.phase !== "recovered" && !chat.isStreaming) return;
             const previousId = lastSeenChatByPage.get(page);
             if (chat.id !== previousId) {
               log.info(`[watch] pane chat=${chat.id} title="${chat.title}"`);
