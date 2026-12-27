@@ -1954,3 +1954,12 @@ All listings are newest indexed message first, with local date/time, indexed mes
 Folder matching uses the configured canonical hook root, not title text or a nested build directory. Repository matching resolves each distinct hook folder's local Git origin once per invocation and normalizes HTTPS and SSH GitHub URLs to case-insensitive owner/repo names. Both enabled and disabled hooks are included. Missing/non-GitHub origins remain available in folder/all listings but cannot be associated with a GitHub repository automatically. Chats without a configured hook are not included. No GitHub network calls or new database schema are required.
 
 The picker uses the same fzf layout as `ctl open`, with ANSI-colored searchable rows; Enter opens/focuses the selected UUID, Esc cancels. Normal listings colorize terminals only (respecting NO_COLOR). Listing requires PostgreSQL; opening a selection also requires the running watcher. Rebuild the Rust CLI after updating. Unit tests cover repository normalization, filtering, row formatting and argument conflicts (`cargo test --manifest-path ctl/Cargo.toml`).
+
+
+### Automatic message-stream recovery (exponential backoff)
+
+A verified current-turn **Error in message stream** panel is retried automatically: first Retry immediately, then after 1 minute, 2 minutes, 4 minutes, 8 minutes and so on, capped at 60 minutes between clicks. There is no three-attempt limit. The delay runs from the last successful Retry click; an error that returns after the deadline is eligible immediately. A vanished/failed click is not counted and is rechecked after five seconds. Retry must be visible and enabled, generation must not be in progress, and the actual transcript tail must be verified. Historical error panels and disabled controls cannot be clicked.
+
+A separate amber prompt-row status (e.g. `Retries: 2 · next in 1m 43s`) shows successful automatic Retry clicks, the live countdown, regenerating/verifying state, and the recovered count until the next verified user question. This is independent of ZIP retries. A transiently absent error panel and regenerated answer do not reset backoff. The watcher will not auto-click a closed/navigated-away tab; reopening the same chat retains its schedule within the running watcher. A watcher-process restart resets this in-memory recovery state.
+
+Restart the watcher and reload controlled tabs. Offline tests: `node tests/stream-error-retry.mjs` and `python tests/browser-stream-error-retry.py`. No new dependencies or database migrations.
