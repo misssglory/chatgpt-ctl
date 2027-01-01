@@ -854,9 +854,14 @@ merged. Stages before `merge` remain pre-merge checks.
 
 **Enabling the default PR hook allows unattended builds and squash merges.**
 Only enable it for trusted projects. A newly completed assistant answer with
-one distinct PR link triggers the pipeline. Repository-wide polling is removed.
-Multiple links require an explicit choice. Use the header run button for the
-latest open PR or pass its canonical URL to `hook run --pr`. Plain `hook run`
+one unclaimed, verified OPEN PR triggers the pipeline. An answer observed generating
+before the initial baseline is also eligible; opening a historical reply alone is not.
+PR eligibility is independent of late ZIP controls and stays pending within the running
+watcher until a newer verified turn supersedes it. The watcher skips already claimed or
+terminal PR links; multiple remaining OPEN PRs require an explicit choice. Repository-wide
+polling is removed. Use the header run button for the latest linked PR or pass its canonical
+URL to `hook run --pr`. A cached UNKNOWN status no longer disables Play; the backend checks
+GitHub before claiming or running any PR. CLOSED and MERGED targets remain disabled. Plain `hook run`
 still targets ZIP files. Use `ctl hook run --pr latest` for the latest indexed PR
 in the virtual-focus chat, or `ctl hook run "My project chat" --pr latest` for
 an explicit chat. The selector matches the header Play button, including indexed answers whose
@@ -1974,3 +1979,10 @@ Right-click a recognized run output attachment in the composer. The custom menu 
 - **Copy exact output** and the Bash/SQL/Python wrapping options continue to act on the clicked attachment stream.
 
 Insertion never sends the message, removes an attachment, or re-executes the command. Existing capture and 1,000,000-character inline insertion limits remain; larger captured output can still be copied or attached. No database migration or wcc upgrade is required. Regression: `node tests/output-attachment-menu.mjs`.
+
+
+### PR hook status and delayed arrivals
+
+GitHub status lookup failures now leave previously verified states intact, display the lookup error in the hook popup, and retry live unclaimed candidates without the ZIP's former 60-second eligibility deadline. The latest answer's non-terminal PR takes precedence over terminal links in the same answer; numerical PR IDs are used instead of lexical URL ordering. The popup explains why Play is unavailable, including disabled PR-hook configuration and terminal PR states.
+
+A manual or automatic PR is freshly verified after gaining its queue slot and before setting the claim. A transient lookup failure or route change before this point cannot consume its automatic claim. Previously claimed PRs are not automatically replayed after an upgrade; use `ctl hook run --pr latest` or the explicit linked PR URL to recover one intentionally. Read-only history rescans still never arm hooks. In-memory live-turn eligibility survives tab remount but not a watcher restart. Existing verified build/merge and changed-revision retry checks remain in place. No database migration or new dependencies. Regression: `node tests/pr-hook-scheduling.mjs`.
