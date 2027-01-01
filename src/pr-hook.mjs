@@ -122,3 +122,27 @@ export function changedPrRevision(previous, current) {
       typeof current.isDraft !== 'boolean') return false;
   return previous.headRefOid !== current.headRefOid || (previous.isDraft && !current.isDraft);
 }
+
+/** PR eligibility follows the verified live question/answer, independently of
+ * ZIP download expiry. A historical baseline on its own cannot arm a PR. */
+export function prTurnEligibility(previous, evidence, completed, newlyCompleted = false) {
+  if (!evidence.tail || !evidence.questionId) return previous;
+  const questionId = evidence.questionId.toLowerCase();
+  const state = previous?.questionId === questionId ? previous : {questionId, live:false, assistantId:null};
+  if (evidence.streaming) return {questionId, live:true, assistantId:null};
+  if (!completed || !evidence.assistantId) return state;
+  const assistantId = evidence.assistantId.toLowerCase();
+  if (state.live || newlyCompleted) return {questionId, live:false, assistantId};
+  return state.assistantId === assistantId ? state : {questionId, live:false, assistantId:null};
+}
+
+/** Unknown status is not a terminal status. Wait for verification; do not
+ * guess between multiple unclaimed open PR links in the same response. */
+export function selectOpenPr(candidates) {
+  if (candidates.some(candidate=>!['OPEN','CLOSED','MERGED'].includes(candidate.state)))
+    return {reason:'Waiting for GitHub PR status verification'};
+  const open = candidates.filter(candidate=>candidate.state==='OPEN');
+  if (open.length > 1) return {reason:'Multiple unclaimed open PRs; select a PR manually'};
+  if (open.length === 1) return {url:open[0].url};
+  return {reason:'No unclaimed open PR'};
+}
