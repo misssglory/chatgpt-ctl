@@ -1974,3 +1974,12 @@ Right-click a recognized run output attachment in the composer. The custom menu 
 - **Copy exact output** and the Bash/SQL/Python wrapping options continue to act on the clicked attachment stream.
 
 Insertion never sends the message, removes an attachment, or re-executes the command. Existing capture and 1,000,000-character inline insertion limits remain; larger captured output can still be copied or attached. No database migration or wcc upgrade is required. Regression: `node tests/output-attachment-menu.mjs`.
+
+
+### Resize the question composer
+
+Drag the small grip above the composer’s upper-right corner **up** to grow the draft or **down** to shrink it. Only the editable text area's height changes; the native attachment row, send/stop controls, and composer width are preserved. Long drafts scroll within the editor. The grip supports pointer capture and frame-coalesced updates. The height is bounded to leave room for the transcript and the existing composer controls.
+
+The chosen height is remembered in the browser's local storage (shared preference for its chats on this origin) and restored after reloading or replacing the composer. Narrower viewports temporarily clamp the displayed height without changing the saved preference. Double-click the grip, or focus it and press Home, to restore native auto-sizing. Up/Down increase/decrease the height by 24 px; Shift+Up/Down use 80 px. Escape cancels an active drag.
+
+No configuration or database migration is needed. Tests: `node tests/composer-resize.mjs`, `python tests/browser-composer-resize.py` (offline Chromium fixture).
