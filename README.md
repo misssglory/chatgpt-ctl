@@ -1963,3 +1963,14 @@ A verified current-turn **Error in message stream** panel is retried automatical
 A separate amber prompt-row status (e.g. `Retries: 2 · next in 1m 43s`) shows successful automatic Retry clicks, the live countdown, regenerating/verifying state, and the recovered count until the next verified user question. This is independent of ZIP retries. A transiently absent error panel and regenerated answer do not reset backoff. The watcher will not auto-click a closed/navigated-away tab; reopening the same chat retains its schedule within the running watcher. A watcher-process restart resets this in-memory recovery state.
 
 Restart the watcher and reload controlled tabs. Offline tests: `node tests/stream-error-retry.mjs` and `python tests/browser-stream-error-retry.py`. No new dependencies or database migrations.
+
+
+### Insert saved code-run output from an attachment
+
+Right-click a recognized run output attachment in the composer. The custom menu shows separate stdout (green) and stderr (red) character/word/line counts, including the stream not selected for attachment. Counts are for the complete captured output, not the live preview.
+
+- **Insert raw stdout / Insert raw stderr:** insert only the corresponding captured text into the draft.
+- **Insert WCC output (full run):** reconstruct a WCC-style transcript from the original command, both streams (including empty sections), and exit code. Capture-limit truncation is explicitly marked.
+- **Copy exact output** and the Bash/SQL/Python wrapping options continue to act on the clicked attachment stream.
+
+Insertion never sends the message, removes an attachment, or re-executes the command. Existing capture and 1,000,000-character inline insertion limits remain; larger captured output can still be copied or attached. No database migration or wcc upgrade is required. Regression: `node tests/output-attachment-menu.mjs`.
