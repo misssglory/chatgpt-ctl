@@ -73,7 +73,7 @@ export function installBrowserHookHeader(theme = {}) {
     const state=terminalFor(chat), panel=document.createElement('div');panel.className='ctl-terminal';
     const output=document.createElement('div');output.className='ctl-terminal-output';output.setAttribute('role','log');
     for(const entry of state.lines){const line=document.createElement('pre');line.className=entry.kind;line.textContent=entry.text;output.append(line);}
-    if(!state.lines.length)output.textContent='Persistent '+(shell.nix?'Nix':'Bash')+' session ready.';
+    if(!state.lines.length)output.textContent='Persistent '+(shell.nix?'Nix':'Bash')+' session ready'+(shell.cwd?' · '+shell.cwd:'')+'.';
     const form=document.createElement('form');const input=document.createElement('textarea');input.className='ctl-terminal-input';input.rows=2;input.placeholder='Shell command (Enter to run; Shift+Enter for newline)';input.setAttribute('aria-label','Terminal command');input.value=state.draft;
     input.oninput=()=>{state.draft=input.value;};
     const submit=document.createElement('button');submit.type='submit';submit.className='ctl-hook-icon';submit.textContent='▶';submit.setAttribute('aria-label','Run terminal command');submit.disabled=typeof g.__chatgptCtlShellCommand!=='function';
@@ -390,12 +390,14 @@ export function installBrowserHookHeader(theme = {}) {
       catch(error){manualErrors.set(chat,String(error));}
       finally {manualPending.delete(chat);render();}
     });
-    const session=document.createElement('button');session.type='button';session.className='ctl-hook-icon';session.dataset.active=String(!!shell?.active);session.textContent=shellPending||shell?.starting?'◌':shell?.nix?'❄':'$_';session.disabled=shellPending||!shell?.configured;session.title=shell?.starting?'Persistent shell initializing (click to stop)':shell?.active?`Stop ${shell.nix?'Nix':'Bash'} session (${shell.pending} queued/running)`:`Start persistent ${shell?.nix?'Nix':'Bash'} session`;session.setAttribute('aria-label',session.title);
+    const session=document.createElement('button');session.type='button';session.className='ctl-hook-icon';session.dataset.active=String(!!shell?.active);session.textContent=shellPending||shell?.starting?'◌':shell?.nix?'❄':'$_';session.disabled=shellPending||!((shell?.available??shell?.configured)||shell?.active||shell?.starting);session.title=shell?.starting?'Persistent shell initializing (click to stop)':shell?.active?`Stop ${shell.nix?'Nix':'Bash'} session (${shell.pending} queued/running)${shell.targetChanged?' · execution directory changed':''}`:`Start persistent ${shell?.nix?'Nix':'Bash'} session${shell?.targetCwd?' in '+shell.targetCwd:''}`;session.setAttribute('aria-label',session.title);
     session.onclick=async()=>{if(shellPending)return;const url=location.href;shellPending=true;shellError='';render();try{const state=await g.__chatgptCtlShell('toggle');if(location.href===url){g.__ctlShellState={...state,url};if(state.active){terminals.delete(chat);selectedStage='terminal';}}}catch(e){shellError=String(e);}finally{shellPending=false;render();}};
     const stop=document.createElement('button');stop.type='button';stop.className='ctl-hook-icon';stop.textContent='■';stop.title='Stop active hook and advance queue';stop.setAttribute('aria-label',stop.title);stop.disabled=snapshot?.progress?.status!=='running';
     stop.onclick=async()=>{if(activeChat()!==chat||stop.disabled)return;stop.disabled=true;try{await g.__chatgptCtlStopHook(chat);}catch(error){manualErrors.set(chat,String(error));}finally{render();}};
     const buttons=document.createElement('span');buttons.append(runButton,stop,session);actions.append(heading,buttons);h.append(actions);
     if(snapshot?.queue?.length){const queue=document.createElement('div');queue.textContent='Hook queue ('+snapshot.queue.length+')';for(const [i,item] of snapshot.queue.entries()){const row=document.createElement('div');row.textContent=(i+1)+'. '+item.label+' · waiting';queue.append(row);}h.append(queue);}
+    if(shell?.fallback&&shell.targetCwd){const home=document.createElement('div');home.textContent='Code / shell directory: '+shell.targetCwd+' (~, no chat hook)';h.append(home);}
+    if(shell?.targetChanged){const hint=document.createElement('div');hint.textContent='Shell started in '+shell.cwd+'; next execution target is '+shell.targetCwd+'. An idle shell will restart on the next run.';h.append(hint);}
     if(shellError||shell?.error){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=shellError||shell.error;h.append(err);}
     if(manualErrors.has(chat)){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=manualErrors.get(chat);h.append(err);}
     const tabs=document.createElement('div');tabs.className='ctl-hook-tabs';tabs.setAttribute('role','tablist');
