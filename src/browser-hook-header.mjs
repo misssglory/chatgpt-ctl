@@ -381,12 +381,20 @@ export function installBrowserHookHeader(theme = {}) {
     const heading=document.createElement('span'); heading.textContent=`Hook logs · ${snapshot?.stats?.lines ?? 0} L · ${snapshot?.stats?.words ?? 0} W`;
     const runButton=document.createElement('button'); runButton.type='button';
     runButton.className='ctl-hook-icon';runButton.textContent=pending?'◌':'▶';runButton.setAttribute('aria-label','Run hook');
-    runButton.disabled=pending || !!(pr && (!snapshot.pr_enabled || pr.state!=='OPEN')) || !snapshot?.configured || typeof g.__chatgptCtlRunHook!=='function';
-    runButton.title=pr ? (snapshot.pr_enabled ? 'Run the configured PR hook for '+pr.url : 'Enable the PR hook first') : snapshot?.configured?'Run the configured hook on the latest assistant ZIP':'No hook configured for this chat';
+    // The target of Play is the latest linked PR, even while a ZIP hook is
+    // running. UNKNOWN is a verification problem, not a terminal PR state.
+    const playPr=linked;
+    const playReason=!snapshot?.configured?'No hook configured for this chat':
+      playPr&&!snapshot.pr_enabled?'Enable the PR hook first':
+      playPr&&['MERGED','CLOSED'].includes(playPr.state)?'PR is '+playPr.state:
+      typeof g.__chatgptCtlRunHook!=='function'?'Hook control unavailable':
+      pending?'Hook request pending':'';
+    runButton.disabled=Boolean(playReason);
+    runButton.title=playReason || (playPr?'Verify and run the configured PR hook for '+playPr.url:'Run the configured hook on the latest assistant ZIP');
     runButton.addEventListener('click',async()=>{
       if(activeChat()!==chat || manualPending.has(chat) || runButton.disabled)return;
       manualPending.add(chat);manualErrors.delete(chat);render();
-      try { await g.__chatgptCtlRunHook(chat,linked?.url); }
+      try { await g.__chatgptCtlRunHook(chat,playPr?.url); }
       catch(error){manualErrors.set(chat,String(error));}
       finally {manualPending.delete(chat);render();}
     });
@@ -396,6 +404,8 @@ export function installBrowserHookHeader(theme = {}) {
     stop.onclick=async()=>{if(activeChat()!==chat||stop.disabled)return;stop.disabled=true;try{await g.__chatgptCtlStopHook(chat);}catch(error){manualErrors.set(chat,String(error));}finally{render();}};
     const buttons=document.createElement('span');buttons.append(runButton,stop,session);actions.append(heading,buttons);h.append(actions);
     if(snapshot?.queue?.length){const queue=document.createElement('div');queue.textContent='Hook queue ('+snapshot.queue.length+')';for(const [i,item] of snapshot.queue.entries()){const row=document.createElement('div');row.textContent=(i+1)+'. '+item.label+' · waiting';queue.append(row);}h.append(queue);}
+    if(playReason&&!pending){const reason=document.createElement('div');reason.textContent='Play unavailable: '+playReason;h.append(reason);}
+    if(snapshot?.pr_auto||linked?.status_error){const info=document.createElement('div');info.className='ctl-hook-stderr';info.textContent=[snapshot?.pr_auto,linked?.status_error?'GitHub status: '+linked.status_error:''].filter(Boolean).join('\n');h.append(info);}
     if(shellError||shell?.error){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=shellError||shell.error;h.append(err);}
     if(manualErrors.has(chat)){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=manualErrors.get(chat);h.append(err);}
     const tabs=document.createElement('div');tabs.className='ctl-hook-tabs';tabs.setAttribute('role','tablist');
