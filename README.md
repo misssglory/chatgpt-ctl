@@ -1974,3 +1974,12 @@ Right-click a recognized run output attachment in the composer. The custom menu 
 - **Copy exact output** and the Bash/SQL/Python wrapping options continue to act on the clicked attachment stream.
 
 Insertion never sends the message, removes an attachment, or re-executes the command. Existing capture and 1,000,000-character inline insertion limits remain; larger captured output can still be copied or attached. No database migration or wcc upgrade is required. Regression: `node tests/output-attachment-menu.mjs`.
+
+
+### Code execution and shells without a chat hook
+
+A controlled conversation with no configured chat hook uses the watcher process user's home directory (`~`, resolved via `os.homedir()`) as its execution root. Independent Bash/Python/SQL Run, persistent Session Run, the header Terminal, and wcc SQL connection discovery/selection use that same target. Home execution uses host wcc/Bash/Python and never wraps commands in `nix develop`. SQL still requires a saved wcc connection for that directory; use the SQL selector/refresh or configure a wcc connection from `~`. No synthetic hook is created, and ZIP/PR Play and automatic hooks remain unconfigured.
+
+The shell toggle and Session Run are available in hookless chats. To avoid launching shells just by opening unrelated chats, home sessions start on explicit use; configured project sessions retain their existing automatic startup. Ctrl+Enter uses the independent runner in a hookless chat until a persistent session is active/starting. The popup shows the home fallback path. A configured hook (even if its automatic hook execution is disabled) retains its configured folder/child folder and build-stage Nix override. Invalid configured directories report errors rather than silently falling back to home.
+
+If the hook is added, removed, or its execution directory/Nix mode changes, the next explicit session execution replaces an idle shell with one rooted at the new target. Busy sessions are not killed automatically; finish/stop the queue before requesting a new session. Queued work refuses to execute in a stale shell environment. A deliberate `cd` within an unchanged persistent Bash session still persists, and SQL remains rooted in the resolved execution directory. Existing explicit execution, FIFO, cancellation and output-history behavior is preserved. No new configuration, dependencies or database migrations. Regression: `node tests/execution-target.mjs`.
