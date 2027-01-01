@@ -8,7 +8,7 @@ import { GENERATION_SCHEMA, generationEvidence, generationTransition, idleGenera
 import { createStreamRetryTracker, terminalStreamErrorEvidence } from "./stream-error-retry.mjs";
 import { PersistentShell } from "./persistent-shell.mjs";
 import { waitForShellHook } from "./shell-hook-gate.mjs";
-import { codeExecution, sqlSessionCommand } from "./code-execution.mjs";
+import { codeExecution, sqlSessionCommand, wccOutputTranscript } from "./code-execution.mjs";
 import { parseWccConnections, wccConnectionChoice, wccSqlCommand, createWccConnectionQueue, type WccConnection } from "./wcc-connections.mjs";
 /**
  * chatgpt-history-watcher
@@ -4592,10 +4592,16 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
 
   // Full captured output (never the 160 KB preview). Validate ownership before reading.
   const codeOutputText=async(chatId:string,runId:string,stream:string):Promise<string>=>{
-    if(!/^[a-zA-Z0-9_-]{1,100}$/.test(runId)||!['stdout','stderr','output'].includes(stream))
+    if(!/^[a-zA-Z0-9_-]{1,100}$/.test(runId)||!['stdout','stderr','output','wcc'].includes(stream))
       throw new Error('Invalid code output');
     const run=await loadCodeRun(chatId,runId);
     if(!run||run.chatId!==chatId)throw new Error('Unknown code output');
+    if(stream==='wcc'){
+      const [stdout,stderr]=await Promise.all([
+        readCodeStream(chatId,runId,'stdout'),readCodeStream(chatId,runId,'stderr'),
+      ]);
+      return wccOutputTranscript(run.code,stdout.toString('utf8'),stderr.toString('utf8'),run.exitCode,run.stdout.truncated,run.stderr.truncated);
+    }
     if(stream!=='output')return (await readCodeStream(chatId,runId,stream as 'stdout'|'stderr')).toString('utf8');
     const streams=(['stdout','stderr'] as const).filter(s=>run[s].bytes>0);
     const chunks:Buffer[]=[Buffer.from(run.language.toUpperCase()+' '+streams.join(' + ')+' (run '+run.finishedAt+', exit '+run.exitCode+', cwd '+run.cwd+'):\nCommand:\n'+run.code+'\n')];
