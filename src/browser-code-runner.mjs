@@ -9,7 +9,7 @@ export function installCodeRunnerButtons(theme = {}) {
   w.__chatgptCtlCodeRunnerInstalled = true;
 
   const shellState=()=>w.__ctlShellState?.url===location.href?w.__ctlShellState:null;
-  const refreshShellButton=root=>{const b=root.querySelector('[data-ctl-session-run]');if(!b)return;const state=shellState();b.hidden=!(state?.configured||state?.active||state?.starting)&&!b.dataset.ctlRunning;if(!b.dataset.ctlRunning){const glyph=state?.nix?'❄':'$_';if(b.textContent!==glyph)b.textContent=glyph;b.title=`Run in persistent ${state?.nix?'Nix':'Bash'} session (wait for hook and FIFO; Ctrl+Enter)`;}};
+  const refreshShellButton=root=>{const b=root.querySelector('[data-ctl-session-run]');if(!b)return;const state=shellState();b.hidden=!((state?.available??state?.configured)||state?.active||state?.starting)&&!b.dataset.ctlRunning;if(!b.dataset.ctlRunning){const nix=state?.targetNix??state?.nix;const glyph=nix?'❄':'$_';if(b.textContent!==glyph)b.textContent=glyph;b.title=`Run in persistent ${state?.targetChanged?'new ':''}${nix?'Nix':'Bash'} session${state?.targetCwd?' · '+state.targetCwd:''} (wait for answer/hook and FIFO)`;}};
   const originalCodeOf = root => root.querySelector('pre code, [data-code-block-source] code, [data-code-block-content] code, .chatgpt-code-scrollport code, :scope > code, code[class*="language-"]');
   const canonicalLanguage = raw => /^(bash|sh|shell|zsh)$/i.test(raw) ? 'bash' : /^sql$/i.test(raw) ? 'sql' : /^(python|py|python3)$/i.test(raw) ? 'python' : null;
   const languageLabel = root => {
@@ -63,7 +63,7 @@ export function installCodeRunnerButtons(theme = {}) {
     if(row.dataset.signature!==signature){row.dataset.signature=signature;field.replaceChildren();if(!entries.length||state?.error){const option=new Option(state?.error?'Unavailable':state?.busy?'Loading…':'No saved databases','');field.add(option);}else for(const c of entries)field.add(new Option(`${c.user} / ${c.database}`,connectionValue(c)));}
     if(entries.length&&!state?.error)field.value=connectionValue(entries[0]);
     field.disabled=!!state?.busy||!!state?.error||!entries.length;row.querySelector('button').disabled=!!state?.busy;
-    row.title=state?.error|| (state?.busy?'Loading / saving wcc connection…':state?.folder)||'Wcc connections for the hook working directory';
+    row.title=state?.error|| (state?.busy?'Loading / saving wcc connection…':state?.folder)||'Wcc connections for the execution directory (chat hook or home)';
     if(!state||(!state.busy&&document.visibilityState==='visible'&&document.hasFocus()&&Date.now()-state.at>30000))void loadSqlConnections(key);
   };
 
@@ -1182,7 +1182,7 @@ export function installCodeRunnerButtons(theme = {}) {
       btn.type = 'button';
       btn.dataset.chatgptCtlRun = lang;
       btn.setAttribute('aria-label', `Run ${lang.toUpperCase()} with wcc`);
-      btn.title = `Execute ${lang.toUpperCase()} via wcc -t ${lang === 'python' ? 'bash (Python wrapper)' : lang} -o using this chat hook; append output to draft (Ctrl+Enter when no persistent shell is active)`;
+      btn.title = `Execute ${lang.toUpperCase()} via wcc -t ${lang === 'python' ? 'bash (Python wrapper)' : lang} -o in the chat hook directory or watcher home (~); append output to draft (Ctrl+Enter when no persistent shell is active)`;
       btn.textContent = '▶';
       edit.dataset.chatgptCtlLocalUi='true';btn.dataset.chatgptCtlLocalUi='true';
       const status = document.createElement('span');
@@ -1211,7 +1211,7 @@ export function installCodeRunnerButtons(theme = {}) {
           const state=sqlStates.get(sqlKey());const choice=state?.connections[0];
           if(!state||state.busy||state.error||!choice||!state.folder){
             status.textContent=state?.error?'SQL connections unavailable':state?.busy?'Wait for SQL connection selection':'Select a saved wcc database';
-            status.title=state?.error||'Refresh the selector or configure a connection using wcc in the hook folder';return;
+            status.title=state?.error||'Refresh the selector or configure a connection using wcc in the execution directory (chat hook or home)';return;
           }
           sqlConnection={user:choice.user,database:choice.database};sqlFolder=state.folder;
         }
