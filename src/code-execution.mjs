@@ -14,3 +14,16 @@ export function sqlSessionCommand(command, source, marker) {
   const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
   return command.map(quote).join(' ') + " <<'" + marker + "'\n" + source + (source.endsWith('\n')?'':'\n') + marker + '\n';
 }
+
+/** A WCC-style transcript of the saved command and both captured streams.
+ * Keep raw text intact; only add delimiters and explicit capture-limit notices.
+ */
+export function wccOutputTranscript(command, stdout, stderr, exitCode, stdoutTruncated=false, stderrTruncated=false) {
+  const section=(name,value,truncated)=>'['+name+']\n'+value+
+    (value&&!value.endsWith('\n')?'\n':'')+
+    (truncated?'[output truncated by capture limit]\n':'');
+  return '$ '+command+(command.endsWith('\n')?'':'\n')+'\n'+
+    section('stdout',stdout,stdoutTruncated)+'\n'+
+    section('stderr',stderr,stderrTruncated)+'\n'+
+    'exit ['+exitCode+']\n';
+}
