@@ -43,6 +43,7 @@ import { snapshotBrowserDownloads, recoverBrowserDownload } from "./download-fal
 import { zipFollowupDecision, zipProvidedForMessages } from "./zip-followup-policy.mjs";
 import { monacoBrowserScript } from "./monaco-loader";
 import { installCodeRunnerButtons } from "./browser-code-runner.mjs";
+import { installComposerResize } from "./browser-composer-resize.mjs";
 import { installBrowserHookHeader } from "./browser-hook-header.mjs";
 import { normalizedNavigation, installChatNavigation } from "./browser-navigation.mjs";
 import { normalizedChatTheme, chatThemeCss, installChatTheme } from "./browser-theme.mjs";
@@ -5028,6 +5029,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     }
   }
   await runtime.context.addInitScript(installCodeRunnerButtons, codeTheme);
+  await runtime.context.addInitScript(installComposerResize, new URL(cfg.chatgpt.url).origin);
   await runtime.context.addInitScript(installBrowserHookHeader, headerTheme);
   const appearanceCss = chatThemeCss(cfg.appearance);
   if (appearanceCss) await runtime.context.addInitScript(installChatTheme, appearanceCss);
@@ -5075,6 +5077,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     void page.evaluate(installListeners, shortcutOptions).catch(() => undefined);
     if (monacoScript) void page.evaluate(monacoScript).catch(error=>log.debug(`[monaco] ${String(error)}`));
     void page.evaluate(installCodeRunnerButtons, codeTheme).catch(() => undefined);
+    void page.evaluate(installComposerResize, new URL(cfg.chatgpt.url).origin).catch(() => undefined);
     void page.evaluate(installBrowserHookHeader, headerTheme).catch(() => undefined);
     if (appearanceCss) void page.evaluate(installChatTheme, appearanceCss).catch(() => undefined);
     const markWhenActuallyFocused = async () => {
