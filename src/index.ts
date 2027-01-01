@@ -9,6 +9,7 @@ import { createStreamRetryTracker, terminalStreamErrorEvidence } from "./stream-
 import { PersistentShell } from "./persistent-shell.mjs";
 import { waitForShellHook } from "./shell-hook-gate.mjs";
 import { codeExecution, sqlSessionCommand, wccOutputTranscript } from "./code-execution.mjs";
+import { checkedExecutionTarget, shellMatchesExecutionTarget, type ExecutionTarget } from "./execution-target.mjs";
 import { parseWccConnections, wccConnectionChoice, wccSqlCommand, createWccConnectionQueue, type WccConnection } from "./wcc-connections.mjs";
 /**
  * chatgpt-history-watcher
@@ -4360,6 +4361,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   if (hotkeyEnabled && (!/^[a-z0-9]$/.test(hotkeyKey) || keys.slice(0, -1).some(key => !allowedModifiers.has(key)))) {
     throw new Error(`Invalid snapshots.hotkey '${snapshotShortcut}' (example: Alt+Shift+H)`);
   }
+  const resolveExecutionTarget = async (chatId:string) => checkedExecutionTarget(await loadChatHook(sql,chatId),configPath);
   const shells = new Map<string, PersistentShell>();
   const shellQueues = new WeakMap<PersistentShell, Promise<unknown>>();
   const shellCounts = new WeakMap<PersistentShell, number>();
@@ -4395,19 +4397,19 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   let shellContextClosed = false;
   runtime.context.once("close",()=>{shellContextClosed=true;});
   const ensureShell = async (chatId: string): Promise<PersistentShell> => {
-    const existing = shells.get(chatId);
-    if(existing?.alive) return existing;
     const pending = shellStarting.get(chatId);
     if(pending) return pending;
     const startup = (async()=>{
-      const hook = await loadChatHook(sql,chatId);
-      if(!hook) throw new Error("No hook configured");
-      const nix=hook.stages.find(stage=>stage.type==="build")?.nix_flake ?? hook.nix_flake ?? false;
-      const project=path.resolve(resolveFromConfig(configPath,hook.folder)), cwd=path.resolve(project,hook.child_folder||".");
-      const relative=path.relative(project,cwd);
-      if(relative.startsWith("..")||path.isAbsolute(relative)||!(await stat(cwd)).isDirectory())throw new Error("Invalid hook directory");
+      const target=await resolveExecutionTarget(chatId);
       if(shellContextClosed)throw new Error("Browser context closed");
-      const shell=new PersistentShell(cwd,nix);shells.set(chatId,shell);
+      const existing=shells.get(chatId);
+      if(existing?.alive){
+        if(shellMatchesExecutionTarget(existing,target)){shellErrors.delete(chatId);return existing;}
+        // Preserve busy sessions; rotate only an idle changed target.
+        if((shellCounts.get(existing)??0)>0)throw new Error("Execution directory changed; wait for the existing shell queue to finish or stop the shell");
+        existing.close();shells.delete(chatId);
+      }
+      const shell=new PersistentShell(target.cwd,target.nix);shells.set(chatId,shell);
       shellErrors.delete(chatId);
       void shell.ready.catch(error=>{if(shells.get(chatId)===shell){shellErrors.set(chatId,String(error));shellRetryAfter.set(chatId,Date.now()+15000);}});
       return shell;
@@ -4431,22 +4433,32 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if(!chatId || page.isClosed() || source.frame!==page.mainFrame() || new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin) throw new Error("Invalid shell target");
     if(shellPollChat.get(page)!==chatId){shellManualStops.delete(page);shellPollChat.set(page,chatId);}
     const hook=await loadChatHook(sql,chatId);
-    const nix=hook?.stages.find(stage=>stage.type==="build")?.nix_flake ?? hook?.nix_flake ?? false;
+    let target:ExecutionTarget|undefined,targetError="";
+    try{target=await checkedExecutionTarget(hook,configPath);}catch(error){targetError=String(error);}
+    if(page.isClosed()||normalizeUuid(page.url())!==chatId)throw new Error("Shell target changed");
     if(action==="toggle") {
       const existing=shells.get(chatId);
-      if(existing?.alive || shellStarting.has(chatId)){
+      const startup=shellStarting.get(chatId);
+      if(existing?.alive || startup){
         shellManualStops.set(page,chatId);
-        const shell=existing??await shellStarting.get(chatId);
-        shell?.close();shells.delete(chatId);
+        const pendingShell=await startup?.catch(()=>undefined);
+        pendingShell?.close();if(existing!==pendingShell)existing?.close();shells.delete(chatId);
       } else {
+        if(!target)throw new Error(targetError||"Execution directory unavailable");
         shellManualStops.delete(page);shellRetryAfter.delete(chatId);
         await ensureShell(chatId);
       }
-    } else if(action==="status" && hook && !shells.get(chatId)?.alive && shellManualStops.get(page)!==chatId && Date.now()>=(shellRetryAfter.get(chatId)??0)) {
+    } else if(action==="status" && hook && target && !shells.get(chatId)?.alive && shellManualStops.get(page)!==chatId && Date.now()>=(shellRetryAfter.get(chatId)??0)) {
+      // Keep project auto-start unchanged. Home sessions start on explicit
+      // shell/terminal/Session Run requests, not just opening a random chat.
       void ensureShell(chatId).catch(()=>undefined);
     }
     const shell=shells.get(chatId);
-    return {active:!!shell?.alive && shell.initialized,starting:shellStarting.has(chatId)||!!shell?.alive&&!shell.initialized,nix:shell?.alive?shell.nix:nix,pending:shell? shellCounts.get(shell)??0 : 0,configured:!!hook,error:shellErrors.get(chatId)??'',runs:[...codeStops.entries()].filter(([,r])=>r.chatId===chatId&&r.page===page).map(([id,r])=>({id,startedMs:r.startedMs,reason:r.reason}))};
+    return {active:!!shell?.alive && shell.initialized,starting:shellStarting.has(chatId)||!!shell?.alive&&!shell.initialized,
+      nix:shell?.alive?shell.nix:target?.nix??false,pending:shell? shellCounts.get(shell)??0 : 0,
+      configured:!!hook,available:!!target,fallback:target?.source==="home",cwd:shell?.alive?shell.cwd:target?.cwd??null,targetCwd:target?.cwd??null,targetNix:target?.nix??false,
+      targetChanged:!!shell?.alive&&!!target&&!shellMatchesExecutionTarget(shell,target),
+      error:targetError||shellErrors.get(chatId)||'',runs:[...codeStops.entries()].filter(([,r])=>r.chatId===chatId&&r.page===page).map(([id,r])=>({id,startedMs:r.startedMs,reason:r.reason}))};
   });
   // Explicit terminal submissions share the code-block FIFO and shell environment.
   await runtime.context.exposeBinding("__chatgptCtlShellCommand", async (source, request: {pageUrl:string;code:string}) => {
@@ -4459,6 +4471,9 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const task=(shellQueues.get(shell)??Promise.resolve()).then(async()=>{
       if(!shell.alive || page.isClosed() || page.url()!==request.pageUrl) throw new Error("Terminal target changed before execution");
       await waitShellReady(page,chatId,request.pageUrl,shell);
+      const target=await resolveExecutionTarget(chatId);
+      if(!shellMatchesExecutionTarget(shell,target))throw new Error("Execution directory changed while queued; start a new shell");
+      if(!shell.alive||page.isClosed()||page.url()!==request.pageUrl)throw new Error("Terminal target changed before execution");
       const result=await shell.run(request.code);
       const preview=(data:Buffer)=>data.subarray(0,160000).toString("utf8")+(data.length>160000?"\n[terminal preview truncated]":"");
       return {code:result.code,cwd:result.cwd,stdout:preview(result.stdout),stderr:preview(result.stderr)};
@@ -4739,7 +4754,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     });
   });
 
-  // The SQL selector and both runners use the same validated hook directory.
+  // The SQL selector and both runners use the same validated execution target (hook or home).
   const queueWccSql = createWccConnectionQueue();
   const invokeWccConnection = async (cwd:string,nix:boolean|undefined,args:string[],signal?:AbortSignal) => {
     if(signal?.aborted)throw new Error("SQL connection operation cancelled");
@@ -4775,14 +4790,15 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     log.debug(`[sql-connections] request chat=${chatId??"unknown"} operation=${request?.selection===undefined?"list":"set"} main_frame=${source.frame===page.mainFrame()} route_matches=${request?.pageUrl===page.url()}`);
     try {
     if(!chatId||page.isClosed()||source.frame!==page.mainFrame()||!page.url().startsWith("https://chatgpt.com/")||request?.pageUrl!==page.url())throw new Error("SQL connections require an active conversation");
-    const hook=await loadChatHook(sql,chatId);if(!hook)throw new Error("No chat hook configured");
-    const project=path.resolve(resolveFromConfig(configPath,hook.folder)), cwd=path.resolve(project,hook.child_folder||".");
-    const relative=path.relative(project,cwd);if(relative.startsWith("..")||path.isAbsolute(relative)||!(await stat(cwd)).isDirectory())throw new Error("Invalid hook directory");
-    const nix=hook.stages.find(stage=>stage.type==="build")?.nix_flake??hook.nix_flake;
-    log.debug(`[sql-connections] hook chat=${chatId} project=${project} cwd=${cwd} hook_nix=${!!nix} discovery_nix=false`);
+    const target=await resolveExecutionTarget(chatId);
+    const {cwd,nix,projectDir}=target;
+    log.debug(`[sql-connections] target=${target.source} chat=${chatId} project=${projectDir} cwd=${cwd} hook_nix=${!!nix} discovery_nix=false`);
+    if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed");
     if(request.selection===undefined)return await listWccConnections(cwd);
     return await queueWccSql(async()=>{
       if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed");
+      const latest=await resolveExecutionTarget(chatId);
+      if(latest.cwd!==cwd||latest.nix!==nix)throw new Error("Execution directory changed; refresh the SQL connection selector");
       const choice=wccConnectionChoice(await listWccConnections(cwd),request.selection);
       if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed");
       await invokeWccConnection(cwd,nix,["set",choice.user,choice.database]);
@@ -4822,25 +4838,21 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const executeUnlocked = async () => {
     if(abort.signal.aborted)throw new Error("Queued execution cancelled");
     if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed before queued execution");
-    const hook = await loadChatHook(sql, chatId);
-    if (!hook) throw new Error(`No chat hook configured for ${chatId}`);
-    const projectDir = path.resolve(resolveFromConfig(configPath, hook.folder));
-    let cwd = path.resolve(projectDir, hook.child_folder || ".");
-    const relative = path.relative(projectDir, cwd);
-    if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("Hook child_folder escapes project folder");
-    if (!(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error(`Hook working directory not found: ${cwd}`);
-    const buildStage = hook.stages.find(stage => stage.type === "build");
-    const useNixFlake = buildStage?.nix_flake ?? hook.nix_flake;
+    const target=await resolveExecutionTarget(chatId);
+    let cwd=target.cwd;
+    const useNixFlake=target.nix;
+    if(selectedShell&&!shellMatchesExecutionTarget(selectedShell,target))
+      throw new Error("Execution directory changed while queued; start a new shell");
     const execution = codeExecution(request.language, request.code);
     let choice:WccConnection|undefined;
     if(request.language==="sql"){
       const listed=await listWccConnections(cwd,abort.signal);
-      if(request.sqlFolder!==listed.folder)throw new Error("Hook SQL folder changed; refresh the connection selector");
+      if(request.sqlFolder!==listed.folder)throw new Error("Execution SQL folder changed; refresh the connection selector");
       choice=wccConnectionChoice(listed,request.sqlConnection);
     }
     const command = choice?wccSqlCommand(choice):["wcc", "-t", execution.language, "-o", "--stream"];
     const args = useNixFlake ? ["nix", "develop", cwd, "-c", ...command] : command;
-    log.info(`[code-runner] START chat=${chatId} lang=${request.language} cwd=${cwd} nix_flake=${useNixFlake} bytes=${Buffer.byteLength(request.code)}`);
+    log.info(`[code-runner] START chat=${chatId} lang=${request.language} target=${target.source} cwd=${cwd} nix_flake=${useNixFlake} bytes=${Buffer.byteLength(request.code)}`);
     if (typeof request.blockKey !== "string" || request.blockKey.length > 512 || !request.blockKey) throw new Error("Invalid block key");
     if (activeCodeRunIds.has(request.runId) || await loadCodeRun(chatId, request.runId)) throw new Error("Duplicate code-run identifier");
     if(abort.signal.aborted)throw new Error("Execution cancelled before start");
