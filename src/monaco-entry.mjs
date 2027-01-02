@@ -26,6 +26,6 @@ for (const [id, definition] of Object.entries({shell,sql,python,javascript,types
 for (const id of ['json','toml']) if(!monaco.languages.getLanguages().some(l=>l.id===id))monaco.languages.register({id});
 monaco.languages.setMonarchTokensProvider('json',{tokenizer:{root:[[/"(?:[^"\\]|\\.)*"(?=\s*:)/,'key'],[/"(?:[^"\\]|\\.)*"/,'string'],[/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/,'number'],[/\b(?:true|false|null)\b/,'keyword'],[/[{}\[\],:]/,'delimiter']]}});
 monaco.languages.setMonarchTokensProvider('toml',{tokenizer:{root:[[/#.*$/,'comment'],[/^\s*\[.*\]\s*$/,'keyword'],[/"(?:[^"\\]|\\.)*"|'[^']*'/,'string'],[/[\w.-]+(?=\s*=)/,'key'],[/\b(?:true|false)\b/,'keyword'],[/[+-]?\d+(?:\.\d+)?/,'number'],[/[=,\[\]{}]/,'delimiter']]}});
-monaco.editor.defineTheme('ctl-black', {base:'vs-dark',inherit:true,rules:[],colors:{'editor.background':'#00000000','editorGutter.background':'#00000000','editorLineNumber.foreground':'#777777'}});
+monaco.editor.defineTheme('ctl-black', {base:'vs-dark',inherit:true,rules:[],colors:{'focusBorder':'#00000000','editor.lineHighlightBorder':'#00000000','editor.background':'#00000000','editorGutter.background':'#00000000','editorLineNumber.foreground':'#777777'}});
 window.__ctlJsonTree={parseJsonTree,projectJsonTree,jsonFoldSet};
 window.__ctlMonaco = monaco;

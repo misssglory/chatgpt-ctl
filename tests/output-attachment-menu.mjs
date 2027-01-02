@@ -12,7 +12,7 @@ assert.ok(wccOutputTranscript('echo hi','\x1b[31mred\x1b[0m\r\n','',0).includes(
 const browserSource=readFileSync(new URL('../src/browser-code-runner.mjs',import.meta.url),'utf8');
 const statsStart=browserSource.indexOf('  const outputStatsCache=');
 const statsEnd=browserSource.indexOf('  const outputFence=',statsStart);
-const menuStart=browserSource.indexOf('  let outputMenu=null,outputMenuRevision=0;');
+const menuStart=browserSource.indexOf('  let outputMenu=null,outputMenuRevision=0,outputMenuBusy=false;');
 const menuEnd=browserSource.indexOf("  window.addEventListener('contextmenu'",menuStart);
 assert.ok(statsStart>=0&&statsEnd>statsStart&&menuStart>=0&&menuEnd>menuStart);
 const installMenu=new Function('w','document','location','navigator','insertExactOutput','innerWidth','innerHeight',
@@ -83,5 +83,5 @@ menu=open('output');
 await click(menu,'Insert Google Drive link');
 assert.deepEqual(insertions.pop(),['run_test-output.txt: https://drive.google.com/file/d/test/view','']);
 assert.match(browserSource,/const sent=sentAttachment\(event\.target\)/);
-assert.match(browserSource,/if\(info\)showOutputMenu\(event,info\);else showSentFileMenu\(event,sent\)/);
+assert.match(browserSource,/if\(info\)showOutputMenu\(event,info\);else showSentFileMenu\(event,sent\|\|general\)/);
 console.log('output attachment context menu regression tests passed');
