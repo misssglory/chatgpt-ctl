@@ -4690,7 +4690,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   });
 
   // Bounded raw excerpts of exact message-owned native files, independent of Drive.
-  await runtime.context.exposeBinding("__chatgptCtlReadSentFileExcerpt",async(source,request:{pageUrl:string;messageId:string;label:string;mode:"head"|"tail"})=>{
+  await runtime.context.exposeBinding("__chatgptCtlReadSentFileExcerpt",async(source,request:{pageUrl:string;messageId:string;label:string;mode:"head"|"tail";includeMetadata?:boolean})=>{
     const page=source.page,chatId=normalizeUuid(page.url());
     const validate=()=>{if(!chatId||page.isClosed()||source.frame!==page.mainFrame()||page.url()!==request.pageUrl||new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin)throw new Error("Attachment target changed");};
     validate();
@@ -4713,7 +4713,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
           if(request.mode==="tail"&&offset>0){let start=0;while(start<data.length&&(data[start]!&0xc0)===0x80)start++;data=data.subarray(start);}
           const text=new TextDecoder("utf-8",{fatal:true}).decode(data,{stream:request.mode==="head"&&size>limit});
           if(text.includes("\0"))throw new Error("Binary file: raw text excerpt is unavailable");
-          validate();return text;
+          validate();return request.includeMetadata===true?{text,size}:text;
         }finally{await handle.close();}
       }finally{await rm(dir,{recursive:true,force:true}).catch(()=>{});}
     }finally{pagesReadingAttachmentHistory.delete(page);}

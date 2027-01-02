@@ -67,5 +67,24 @@ with sync_playwright() as p:
     assert page.evaluate('window.jsonlRequest.label')=='Pasted text(20270102-132846).txt'
     assert not page.evaluate('Boolean(window.nativeJsonlPreview)')
     page.get_by_role('button',name='Close',exact=True).click()
+    # Replacing the complete native card must retain its classification and preview.
+    page.evaluate("""() => {
+      const old=document.querySelector('#old-jsonl');
+      const card=document.createElement('span');card.id=old.id;card.className='group/resource-card';
+      card.style.cssText='display:inline-block;width:180px;height:120px';
+      card.innerHTML='<button aria-label="Open preview of Pasted text(20270102-132846).txt">Open</button>';
+      old.replaceWith(card);
+    }""")
+    page.wait_for_function('(raw)=>document.querySelector("#old-jsonl .ctl-attachment-command")?.textContent===raw',arg=records)
+    assert page.locator('#old-jsonl').evaluate('(e)=>getComputedStyle(e).borderColor')=='rgb(183, 140, 255)'
+    page.evaluate("""() => {
+      const card=document.createElement('span');card.id='regular-file';card.className='group/composer-attachment';
+      card.innerHTML='<span class="composer-attachment-surface"><button aria-label="report.txt"></button><button aria-label="Remove report.txt">x</button></span>';
+      document.querySelector('[data-composer-markdown]').after(card);
+      window.__ctlRememberJsonFiles([new File(['ordinary file contents'],'report.txt',{type:'text/plain'})]);
+    }""")
+    page.wait_for_function('document.querySelector("#regular-file .ctl-attachment-command")?.textContent==="ordinary file contents"')
+    assert page.locator('#regular-file [data-ctl-regular-attachment]').evaluate('(e)=>getComputedStyle(e).borderColor')=='rgb(119, 119, 119)'
+    assert page.locator('#regular-file').evaluate('(e)=>[e.offsetWidth,e.offsetHeight]')==page.locator('#old-jsonl').evaluate('(e)=>[e.offsetWidth,e.offsetHeight]')
     browser.close()
 print('JSON attachment shape, raw preview, exact sent-file identity and native Remove passed')

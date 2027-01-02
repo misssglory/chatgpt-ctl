@@ -15,7 +15,7 @@ function fixture({draft=true,labels=['payload.json','Remove payload.json'],known
   let controls=makeControls(labels);
   const document={querySelectorAll:()=>controls};
   const scope={contains:el=>draft&&el===card};
-  const api=new Function('location','document','draftScope','words','lines','theme',source.slice(start,end)+'\nreturn {jsonCardOf,collectJsonCards,uniqueJsonDraft,jsonCounts,validPastedJson,captureJsonPaste,resolvePendingJsonPaste,jsonStats,draftFileBytes,jsonContentFormat};')({href:'https://chatgpt.com/c/test'},document,()=>scope,text=>(text.match(/\S+/g)||[]).length,text=>text.split('\n').length,{drive_share_enabled:false});
+  const api=new Function('location','document','draftScope','words','lines','theme',source.slice(start,end)+'\nreturn {jsonCardOf,collectJsonCards,uniqueJsonDraft,jsonCounts,validPastedJson,captureJsonPaste,resolvePendingJsonPaste,jsonStats,regularStats,draftFileBytes,jsonContentFormat,rememberFilePreview};')({href:'https://chatgpt.com/c/test'},document,()=>scope,text=>(text.match(/\S+/g)||[]).length,text=>text.split('\n').length,{drive_share_enabled:false});
   return {api,get controls(){return controls;},setLabels(labels){controls=makeControls(labels);}};
 }
 const normal=fixture();
@@ -94,3 +94,13 @@ assert.equal(pastedSequence.api.validPastedJson('{"a":1}\ninvalid text'),false);
 assert.match(source,/openJsonInspector\(file,!!probe\)/);
 assert.match(source,/projection\.insertText\?\?projection\.text/);
 console.log('NDJSON native attachment detection and inspector dispatch passed');
+
+assert.equal(plain.api.regularStats.get('draft|'+pastedLabel).preview,'ordinary large text '.repeat(500).slice(0,4096));
+const remount=fixture({draft:false,labels:['Open preview of '+pastedLabel]});
+const first=remount.api.collectJsonCards(true,true)[0];
+remount.api.rememberFilePreview(first,remount.api.jsonCounts(ndjson),true);
+remount.setLabels(['Open preview of '+pastedLabel]);
+assert.equal(remount.api.collectJsonCards()[0].label,pastedLabel,'JSON identity survives replacing native control');
+assert.match(source,/\[data-ctl-file-card\]\{[^}]*width:180px!important;[^}]*height:110px!important/);
+assert.match(source,/\[data-ctl-regular-attachment\]\{border:1px solid #777777/);
+console.log('unified file metadata and sent remount regression passed');
