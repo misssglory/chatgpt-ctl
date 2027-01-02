@@ -117,6 +117,8 @@ export function installCodeRunnerButtons(theme = {}) {
     if (document.getElementById(cssId)) return;
     const style = document.createElement('style');
     style.id = cssId;
+    const surfaceOpacity=Math.max(0,Math.min(1,theme.opacity??.3))*100;
+    const surface=color=>`color-mix(in srgb, ${color} ${surfaceOpacity}%, transparent)`;
     style.textContent = `
       [data-ctl-sql-label] {flex:0 0 auto!important;}
       [data-ctl-sql-target] {display:inline-flex;align-items:center;gap:4px;flex:0 1 auto;min-width:0;margin-inline:6px;color:var(--ctl-code-border);font:11px ${uiMono};vertical-align:middle;}
@@ -266,6 +268,33 @@ export function installCodeRunnerButtons(theme = {}) {
       .chatgpt-ctl-editor .ctl-monaco-host {border:1px solid #444;border-radius:5px;}
       .chatgpt-ctl-editor-hint { color:#999;font:11px monospace;margin:0 0 8px; }
 
+    
+      /* One background alpha per surface; children must not stack opaque fills. */
+      [data-ctl-code-language]{background:${surface(theme.background??'#000000')}!important;}
+      [data-ctl-code-language] :is(pre,[data-code-block-source],[data-code-block-content],[data-code-block-controls],.ctl-run-history,.ctl-run-history details,.ctl-run-history summary,.ctl-run-history .stream-tabs,.ctl-run-history .ctl-run-history-nav,.ctl-run-history button,.chatgpt-ctl-stream,.stream-share,.chatgpt-ctl-editor,.ctl-monaco-host,.ctl-fallback-toolbar){background:transparent!important;}
+      [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::after{background:transparent!important;}
+      .ctl-zip-slider,#ctl-output-context-menu,.chatgpt-ctl-editor,.chatgpt-ctl-stream{background:${surface('#000000')}!important;}
+      .ctl-zip-slider,#ctl-output-context-menu{backdrop-filter:blur(16px);}
+      .chatgpt-ctl-editor textarea,.ctl-monaco-host,.chatgpt-ctl-stream .stream-tabs,.chatgpt-ctl-stream .stream-share,.ctl-attachment-meta,.chatgpt-ctl-editor-actions button,[data-ctl-sql-target] select,[data-ctl-sql-target] button{background:transparent!important;}
+      [data-ctl-output-attachment],[data-ctl-json-attachment]{background:${surface('#000000')}!important;}
+      [data-ctl-output-stream="output"]{border-color:#b1ad78!important;}
+      [data-ctl-json-attachment]{border:1px solid #665479;border-radius:8px;box-sizing:border-box;}
+      .ctl-json-meta{padding:3px 7px;color:#c5b7df;font:11px/1.3 ${uiMono};pointer-events:none;overflow-wrap:anywhere;}
+      .ctl-json-overlay{position:fixed;inset:0;margin:auto;width:min(94vw,1500px);height:min(88vh,1000px);max-width:94vw;max-height:88vh;box-sizing:border-box;padding:12px;display:flex;flex-direction:column;gap:8px;color:#eee;background:${surface('#000000')};backdrop-filter:blur(18px);border:1px solid #665479;border-radius:10px;font:12px/1.4 ${uiMono};}
+      .ctl-json-overlay:not([open]){display:none;}
+      .ctl-json-overlay::backdrop{background:${surface('#000000')};}
+      .ctl-json-header,.ctl-json-controls{display:flex;align-items:center;gap:9px;flex-wrap:wrap;}
+      .ctl-json-header strong{flex:1;min-width:0;overflow-wrap:anywhere;}
+      .ctl-json-overlay button{border:1px solid #777;border-radius:5px;padding:5px 9px;background:transparent;color:inherit;cursor:pointer;font:inherit;}
+      .ctl-json-overlay button:hover{border-color:#b9a2ff;}
+      .ctl-json-overlay button:disabled{opacity:.5;cursor:not-allowed;}
+      .ctl-json-status{color:#c5b7df;}
+      .ctl-json-monaco{flex:1;min-height:0;min-width:0;background:transparent;border:1px solid #665479;border-radius:5px;overflow:hidden;}
+      .ctl-json-bar{position:relative;cursor:pointer;}
+      .ctl-json-bar::after{content:'';position:absolute;left:2px;top:6px;max-width:100%;width:var(--ctl-json-bar-width);height:7px;border-radius:2px;background:#56d48b;}
+      .ctl-json-expanded,.ctl-json-folded{cursor:pointer;color:#c5b7df;text-align:center;}
+      .ctl-json-expanded::after{content:'▾';}.ctl-json-folded::after{content:'▸';}
+      ${Array.from({length:10},(_,i)=>'.ctl-json-bin-'+(i+1)+'{--ctl-json-bar-width:'+((i+1)*6.5)+'px;}').join('')}
     `;
     (document.head || document.documentElement).appendChild(style);
   };
@@ -539,13 +568,15 @@ export function installCodeRunnerButtons(theme = {}) {
     driveFlush=task;return task;
   };
   const forgetDriveAfterSend=(url,names,initial)=>{
-    if(!theme.drive_share_enabled||!names.length||typeof w.__chatgptCtlDriveForgetFiles!=='function')return;
+    if(!names.length)return;
     void (async()=>{
       for(let i=0;i<120&&location.href===url;i++){
         await new Promise(r=>setTimeout(r,250));
         if([...userIds()].some(id=>!initial.has(id))){
           const present=draftFiles().map(driveName);
-          await w.__chatgptCtlDriveForgetFiles({pageUrl:url,names:names.filter(name=>!present.includes(name))});return;
+          const removed=names.filter(name=>!present.includes(name));
+          for(const name of removed){jsonDrafts.delete(name);jsonStats.delete('draft|'+name);}
+          if(theme.drive_share_enabled&&typeof w.__chatgptCtlDriveForgetFiles==='function')await w.__chatgptCtlDriveForgetFiles({pageUrl:url,names:removed});return;
         }
       }
     })().catch(()=>{});
@@ -780,6 +811,151 @@ export function installCodeRunnerButtons(theme = {}) {
     if(!document.execCommand('insertText',false,'\n\n'+text))
       throw new Error('ChatGPT editor rejected insertion; existing draft preserved');
   };
+  // JSON attachments use the same local-only file controls as run outputs.
+  const isJsonFile=name=>/\.json$/i.test(name);
+  const jsonLimit=8*1024*1024;
+  let jsonDraftUrl=location.href;
+  const jsonDrafts=new Map(),jsonStats=new Map(),jsonSeen=new WeakSet();
+  const syncJsonDraft=()=>{if(jsonDraftUrl!==location.href){jsonDraftUrl=location.href;jsonDrafts.clear();jsonStats.clear();}};
+  const jsonKey=file=>(file.messageId||'draft')+'|'+file.label;
+  const jsonCounts=text=>({bytes:new TextEncoder().encode(text).length,characters:text.length,words:words(text),lines:lines(text)});
+  const jsonSize=stats=>stats.bytes.toLocaleString()+' B ['+stats.characters+'C '+stats.words+'W '+stats.lines+'L]';
+  const rememberJsonFiles=files=>{
+    syncJsonDraft();
+    for(const file of files){
+      if(!isJsonFile(file.name)||jsonSeen.has(file))continue;jsonSeen.add(file);
+      if(jsonDrafts.has(file.name)){const old=jsonDrafts.get(file.name);if(w.__ctlJsonNativeTransfer&&old&&old.size===file.size&&old.lastModified===file.lastModified)continue;jsonDrafts.set(file.name,null);jsonStats.delete('draft|'+file.name);continue;}
+      jsonDrafts.set(file.name,file);
+      if(file.size<=jsonLimit){const url=location.href;void file.arrayBuffer().then(data=>new TextDecoder('utf-8',{fatal:true}).decode(data)).then(text=>{
+        if(url===location.href&&jsonDrafts.get(file.name)===file)jsonStats.set('draft|'+file.name,jsonCounts(text));
+      }).catch(()=>{});}
+    }
+  };
+  w.__ctlRememberJsonFiles=rememberJsonFiles;
+  let jsonAttachIntent=0;
+  document.addEventListener('click',event=>{
+    if(event.isTrusted&&event.target?.closest?.('button[aria-label*="Attach" i],button[data-testid*="attach" i],button[data-testid*="upload" i]')&&composer())jsonAttachIntent=Date.now();
+    const remove=event.target?.closest?.('button[aria-label^="Remove "]');
+    if(remove&&draftScope()?.contains(remove)){syncJsonDraft();const name=attachmentLabel(remove);jsonDrafts.delete(name);jsonStats.delete('draft|'+name);}
+  },true);
+  document.addEventListener('change',event=>{
+    const input=event.target;
+    if(input?.matches?.('input[type="file"]')&&(w.__ctlJsonNativeTransfer||event.isTrusted&&(draftScope()?.contains(input)||(input.matches('input[aria-label="Attach files" i]')||Date.now()-jsonAttachIntent<120000)&&composer())))rememberJsonFiles(Array.from(input.files||[]));
+  },true);
+  for(const type of ['drop','paste'])document.addEventListener(type,event=>{
+    if((event.isTrusted||w.__ctlJsonNativeTransfer)&&draftScope()?.contains(event.target))rememberJsonFiles(Array.from((event.dataTransfer||event.clipboardData)?.files||[]));
+  },true);
+  const jsonAttachment=target=>{
+    if(!target?.closest||target.closest('[data-chatgpt-ctl-local-ui],pre,code,[inert],[hidden]'))return null;
+    const control=target.closest('button[aria-label],a[href],[role="link"]');
+    if(control&&draftScope()?.contains(control)&&!/^Remove |^Uploading /i.test(control.getAttribute('aria-label')||'')){
+      const label=attachmentLabel(control);
+      if(isJsonFile(label)&&draftFiles().filter(name=>name===label).length===1)return {control,label,messageId:null};
+    }
+    const sent=sentAttachment(target);
+    return sent&&isJsonFile(sent.label)?sent:null;
+  };
+  const readJsonAttachment=async(file,url)=>{
+    syncJsonDraft();
+    if(url!==location.href)throw new Error('Conversation changed');
+    if(file.messageId){
+      if(typeof w.__chatgptCtlReadJsonFile!=='function')throw new Error('JSON attachment reader unavailable');
+      return w.__chatgptCtlReadJsonFile({pageUrl:url,messageId:file.messageId,label:file.label});
+    }
+    const local=jsonDrafts.get(file.label);
+    if(!local||draftFiles().filter(name=>name===file.label).length!==1)throw new Error('JSON draft bytes unavailable or ambiguous. Reattach the original file, or use its native preview.');
+    if(local.size>jsonLimit)throw new Error('JSON exceeds 8 MiB inspector limit');
+    return new TextDecoder('utf-8',{fatal:true}).decode(await local.arrayBuffer());
+  };
+  let jsonOverlay=null,jsonOpenRevision=0,jsonReadBusy=false;
+  const closeJsonOverlay=()=>{jsonOpenRevision++;if(jsonOverlay?.open)jsonOverlay.close();else {jsonOverlay?.remove();jsonOverlay=null;}};
+  const openJsonInspector=async file=>{
+    if(jsonReadBusy)return;
+    closeJsonOverlay();
+    const revision=jsonOpenRevision,url=location.href,dialog=document.createElement('dialog');dialog.className='ctl-json-overlay';dialog.dataset.chatgptCtlLocalUi='';dialog.setAttribute('aria-label','JSON attachment inspector');
+    const header=document.createElement('div');header.className='ctl-json-header';
+    const title=document.createElement('strong');title.textContent=file.label;
+    const size=document.createElement('span');size.textContent='Reading exact JSON…';
+    const close=document.createElement('button');close.type='button';close.textContent='Close';close.onclick=()=>dialog.close();
+    const controls=document.createElement('div');controls.className='ctl-json-controls';
+    const status=document.createElement('div');status.className='ctl-json-status';
+    const host=document.createElement('div');host.className='ctl-json-monaco';
+    header.append(title,size,close);dialog.append(header,controls,status,host);document.body.append(dialog);jsonOverlay=dialog;
+    let editor,model,decorations=[],disposed=false;
+    const cleanup=()=>{if(disposed)return;disposed=true;editor?.dispose();model?.dispose();dialog.remove();if(jsonOverlay===dialog)jsonOverlay=null;};
+    dialog.addEventListener('close',cleanup,{once:true});
+    try{
+      jsonReadBusy=true;
+      let raw;try{raw=await readJsonAttachment(file,url);}finally{jsonReadBusy=false;}
+      if(disposed||location.href!==url||revision!==jsonOpenRevision){cleanup();return;}
+      dialog.showModal();
+      if(new TextEncoder().encode(raw).length>jsonLimit)throw new Error('JSON exceeds 8 MiB inspector limit');
+      const stats=jsonCounts(raw);jsonStats.set(jsonKey(file),stats);size.textContent=jsonSize(stats);
+      w.__ctlLoadMonaco?.();
+      const api=w.__ctlMonaco,treeApi=w.__ctlJsonTree;
+      if(!api?.editor||!treeApi)throw new Error('Local Monaco bundle unavailable. Use the native preview.');
+      const tree=treeApi.parseJsonTree(raw);
+      let folded=tree.count>5000?treeApi.jsonFoldSet(tree,2):new Set(),projection;
+      try{projection=treeApi.projectJsonTree(tree,folded);}catch{folded=treeApi.jsonFoldSet(tree,1);projection=treeApi.projectJsonTree(tree,folded);}
+      model=api.editor.createModel(projection.text,'json');
+      editor=api.editor.create(host,{model,theme:'ctl-black',readOnly:true,domReadOnly:true,automaticLayout:true,minimap:{enabled:false},scrollBeyondLastLine:false,wordWrap:'off',fontFamily:theme.font_family||'JetBrainsMono Nerd Font, monospace',fontSize:12,lineHeight:19,lineNumbers:'on',glyphMargin:true,lineDecorationsWidth:72,folding:false,overviewRulerLanes:0,renderLineHighlight:'none',ariaLabel:'JSON tree; click the left size bar to collapse or expand a branch'});
+      const button=(label,action)=>{const el=document.createElement('button');el.type='button';el.textContent=label;el.onclick=action;controls.append(el);return el;};
+      const apply=next=>{
+        try{
+          const view=treeApi.projectJsonTree(tree,next);
+          folded=next;projection=view;const top=editor.getScrollTop();model.setValue(view.text);editor.setScrollTop(top);paint();
+        }catch(error){status.textContent=String(error?.message||error);}
+      };
+      button('Expand all',()=>apply(new Set()));
+      button('Collapse branches',()=>apply(treeApi.jsonFoldSet(tree,1)));
+      const insert=button('Insert raw JSON',()=>{
+        if(location.href!==url||disposed)return;
+        // A modal blocks focus outside itself. Close before inserting the exact
+        // projected text through the normal ProseMirror insertion pipeline.
+        const text=projection.text;dialog.close();try{insertExactOutput(text,'');}
+        catch(error){console.warn('[ctl JSON insert]',error);showRestoreProgress(String(error?.message||error),0,0,true);}
+      });
+      const paint=()=>{
+        decorations=editor.deltaDecorations(decorations,projection.rows.map(row=>{
+          const fraction=row.bytes/Math.max(1,tree.bytes),bin=Math.max(1,Math.min(10,Math.ceil(fraction*10)));
+          return {range:new api.Range(row.line,1,row.line,1),options:{
+            linesDecorationsClassName:'ctl-json-bar ctl-json-bin-'+bin,
+            glyphMarginClassName:row.expandable?(row.collapsed?'ctl-json-folded':'ctl-json-expanded'):undefined,
+            glyphMarginHoverMessage:{value:row.bytes.toLocaleString()+' B · '+(fraction*100).toFixed(2)+'%'+(row.expandable?' · click to toggle':'')},
+            hoverMessage:{value:row.bytes.toLocaleString()+' original bytes'}
+          }};
+        }));
+        insert.textContent='Insert raw · '+jsonSize(projection);
+        insert.disabled=projection.characters>1000000;
+        insert.title=insert.disabled?'Collapse more branches to fit the 1,000,000-character composer limit':'Insert the displayed JSON without a code fence';
+        status.textContent='Click a left gutter arrow or size bar to fold · Original subtree sizes · Folded values become explicit [collapsed …] strings';
+      };
+      const toggle=line=>{const row=projection.rows.find(row=>row.line===line&&row.expandable);if(!row)return;const next=new Set(folded);if(next.has(row.id))next.delete(row.id);else next.add(row.id);apply(next);};
+      editor.onMouseDown(event=>{const type=event.target.type,types=api.editor.MouseTargetType;if([types.GUTTER_GLYPH_MARGIN,types.GUTTER_LINE_DECORATIONS,types.GUTTER_LINE_NUMBERS].includes(type))toggle(event.target.position?.lineNumber);});
+      editor.onKeyDown(event=>{if(event.altKey&&event.keyCode===api.KeyCode.Enter){event.preventDefault();toggle(editor.getPosition()?.lineNumber);}});
+      paint();
+    }catch(error){if(!disposed&&location.href===url&&revision===jsonOpenRevision){if(!dialog.open)dialog.showModal();status.textContent=String(error?.message||error);}else cleanup();}
+  };
+  const decorateJsonAttachments=()=>{
+    syncJsonDraft();
+    // Do not download all past files merely to calculate their card stats.
+    for(const control of document.querySelectorAll('button[aria-label$=".json" i],a[download$=".json" i]')){
+      const file=jsonAttachment(control);if(!file)continue;
+      const card=control.closest('.group\\/composer-attachment')||control.closest('[data-testid*="attachment"],[data-testid*="file-card"]')||control.parentElement;
+      const surface=card?.querySelector('span.composer-attachment-surface')||card;
+      if(!surface||surface.closest('[data-chatgpt-ctl-local-ui]')||surface.querySelectorAll('button[aria-label$=".json" i],a[download$=".json" i]').length>1)continue;
+      surface.dataset.ctlJsonAttachment='';let meta=surface.querySelector(':scope > .ctl-json-meta');
+      if(!meta){meta=document.createElement('div');meta.className='ctl-json-meta';meta.dataset.chatgptCtlLocalUi='';surface.append(meta);}
+      const stats=jsonStats.get(jsonKey(file)),local=!file.messageId&&jsonDrafts.get(file.label);
+      const value=stats?jsonSize(stats):local?local.size.toLocaleString()+' B · JSON':'JSON · inspect';
+      if(meta.textContent!==value)meta.textContent=value;
+    }
+  };
+  window.addEventListener('click',event=>{
+    if(jsonReadBusy||w.__ctlNativeFileRetrieval||event.altKey||event.ctrlKey||event.metaKey)return;
+    const file=jsonAttachment(event.target);if(!file)return;
+    event.preventDefault();event.stopImmediatePropagation();void openJsonInspector(file);
+  },true);
   let outputMenu=null,outputMenuRevision=0;
   const hideOutputMenu=()=>{outputMenuRevision++;if(outputMenu)outputMenu.hidden=true;};
   const showOutputMenu=(event,info)=>{
@@ -854,7 +1030,7 @@ export function installCodeRunnerButtons(theme = {}) {
     const label=attachmentLabel(control);
     const aria=control.getAttribute('aria-label')||'';
     const explicit=/^(?:Open\s+(?:preview of|Download|file|attachment)|Preview|Download)\s+/i.test(aria)||control.hasAttribute('download')||/file|attachment|resource/i.test(control.getAttribute('data-testid')||'');
-    if(!messageId||!label||(!explicit&&!filePattern.test(label))||/^(?:file|download|preview)$/i.test(label))return null;
+    if(!messageId||!label||(!explicit&&!filePattern.test(label)&&!isJsonFile(label))||/^(?:file|download|preview)$/i.test(label))return null;
     return {control,messageId,label};
   };
   const showSentFileMenu=(event,file)=>{
@@ -865,7 +1041,10 @@ export function installCodeRunnerButtons(theme = {}) {
     outputMenu.replaceChildren();
     const label=document.createElement('div');label.className='ctl-output-context-count';label.textContent=file.label;outputMenu.append(label);
     let pending=false;
-    for(const [title,copy] of [['Copy Google Drive link',true],['Insert Google Drive link',false]]){
+    if(isJsonFile(file.label)){
+      const inspect=document.createElement('button');inspect.type='button';inspect.setAttribute('role','menuitem');inspect.textContent='Inspect JSON tree';inspect.onclick=()=>{hideOutputMenu();void openJsonInspector(file);};outputMenu.append(inspect);
+    }
+    for(const [title,copy] of (file.messageId&&typeof w.__chatgptCtlShareSentFile==='function'?[['Copy Google Drive link',true],['Insert Google Drive link',false]]:[])){
       const button=document.createElement('button');button.type='button';button.setAttribute('role','menuitem');button.textContent=title;outputMenu.append(button);
       button.addEventListener('click',async e=>{
         e.preventDefault();e.stopPropagation();if(pending||!current())return;pending=true;button.disabled=true;button.textContent='Retrieving file and creating Drive link…';
@@ -883,7 +1062,9 @@ export function installCodeRunnerButtons(theme = {}) {
   };
   window.addEventListener('contextmenu',event=>{
     const surface=event.target?.closest?.('[data-ctl-output-attachment="true"]');
+    const json=jsonAttachment(event.target);
     const sent=sentAttachment(event.target);
+    if(json){event.preventDefault();event.stopImmediatePropagation();showSentFileMenu(event,json);return;}
     if(surface&&surface.dataset.ctlAttachmentReady!=='true')return;
     const button=surface?[...surface.querySelectorAll('button[aria-label]')].find(el=>attachmentInfo(el)&&!attachmentInfo(el).remove):sent?.control;
     const info=button&&attachmentInfo(button);
@@ -1558,7 +1739,7 @@ export function installCodeRunnerButtons(theme = {}) {
   const schedule = () => {
     if (scheduled) return;
     scheduled = true;
-    setTimeout(() => { scheduled = false; if(lastUrl!==location.href){lastUrl=location.href;sqlStates.delete(sqlKey());lastRestore=0;metadataAt=0;pendingPreviews.clear();draftSignature='';preparedSelection=null;draftExpected=[];draftError='';jumpRevision++;w.__ctlOutputNavigationActive=false;w.__ctlOutputNavigationSearching=false;showRestoreProgress('');} decorate();decorateAttachments();renderRestoreProgress();if(w.__ctlOutputNavigationActive&&!w.__ctlOutputNavigationSearching){const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'))||document.scrollingElement;if(thread&&thread.scrollHeight-thread.clientHeight-thread.scrollTop<250)w.__ctlOutputNavigationActive=false;} if(Date.now()-lastRestore>(activeRuns.size?5000:1000)){lastRestore=Date.now();void restorePending();} },80);
+    setTimeout(() => { scheduled = false; if(lastUrl!==location.href){closeJsonOverlay();lastUrl=location.href;sqlStates.delete(sqlKey());lastRestore=0;metadataAt=0;pendingPreviews.clear();draftSignature='';preparedSelection=null;draftExpected=[];draftError='';jumpRevision++;w.__ctlOutputNavigationActive=false;w.__ctlOutputNavigationSearching=false;showRestoreProgress('');} decorate();decorateAttachments();decorateJsonAttachments();renderRestoreProgress();if(w.__ctlOutputNavigationActive&&!w.__ctlOutputNavigationSearching){const thread=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'))||document.scrollingElement;if(thread&&thread.scrollHeight-thread.clientHeight-thread.scrollTop<250)w.__ctlOutputNavigationActive=false;} if(Date.now()-lastRestore>(activeRuns.size?5000:1000)){lastRestore=Date.now();void restorePending();} },80);
   };
   const observer = new MutationObserver(records=>{if(records.some(r=>!r.target.closest?.('head,[data-chatgpt-ctl-local-ui]')&&[...r.addedNodes,...r.removedNodes].some(n=>!(n instanceof Element&&n.matches('[data-chatgpt-ctl-local-ui]')))))schedule();});
   // Capture before Monaco/native editor keybindings. A live visible glow can
