@@ -78,9 +78,12 @@ with sync_playwright() as p:
     page.wait_for_function("document.querySelector('[data-composer-surface-variant]').getBoundingClientRect().height <= 320*.70+2")
     page.set_viewport_size({"width":1000,"height":800})
     near_height(saved)
+    # A new edit unlocks the drag height and grows naturally to the viewport cap.
+    editor.fill(draft)
+    page.wait_for_function("document.querySelector('#prompt-textarea').getBoundingClientRect().height > "+str(saved))
     grip.dblclick()
     page.wait_for_function("!document.querySelector('#prompt-textarea').hasAttribute('data-ctl-composer-resized')")
-    assert page.evaluate("localStorage.getItem('chatgpt-ctl:composer-height')") is None
+    assert page.evaluate("localStorage.getItem('chatgpt-ctl:composer-height-v2')") is None
     assert not text_view.evaluate("e=>e.hasAttribute('data-ctl-composer-resize-wrapper')")
     grip.focus()
     grip.press("ArrowUp")

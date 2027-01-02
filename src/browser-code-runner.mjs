@@ -131,6 +131,13 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::before,
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls])::after {background:${theme.background ?? "#000000"}!important;}
       [data-ctl-code-language] [data-markdown-copy="exclude"]:has([data-code-block-controls]) {box-shadow:none!important;}
+      /* Suppress Monaco/native command focus rings; keep the outer language border
+         and the keyboard focus indicator on action buttons. */
+      [data-ctl-code-language]:focus,[data-ctl-code-language]:focus-within,
+      [data-ctl-code-language] :is(pre,code,[data-code-block-source],[data-code-block-content],.ctl-monaco-host,.monaco-editor,.overflow-guard,.view-lines,.inputarea,.chatgpt-ctl-editor textarea):is(:focus,:focus-within,:focus-visible) {outline:none!important;box-shadow:none!important;}
+      [data-ctl-code-language] :is(.monaco-editor,.overflow-guard,.view-lines,.inputarea) {outline:none!important;box-shadow:none!important;border-color:transparent!important;}
+      [data-ctl-code-language] :is([data-code-block-source],[data-code-block-content],pre,pre code,.ctl-monaco-host) {outline:none!important;box-shadow:none!important;border-color:transparent!important;}
+      [data-ctl-code-language] [data-code-block-controls] button:focus-visible {outline:1px solid var(--ctl-code-border)!important;outline-offset:2px;}
       [data-ctl-code-language] {--ctl-code-border:${theme.other_border ?? "#666666"};}
       [data-ctl-code-language="bash"] {--ctl-code-border:${theme.bash_border ?? "#56d48b"};}
       [data-ctl-code-language="sql"] {--ctl-code-border:${theme.sql_border ?? "#b78cff"};}
@@ -186,13 +193,13 @@ export function installCodeRunnerButtons(theme = {}) {
       [data-code-block-controls] [data-ctl-session-run] {height:var(--ctl-native-button-size,36px);min-width:var(--ctl-native-button-size,36px);padding:0 6px;border:0;border-radius:999px;background:transparent;align-self:center;box-sizing:border-box;font-size:16px;flex-shrink:0;}
       [data-code-block-controls] [data-ctl-session-run][hidden] {display:none!important;}
       .chatgpt-ctl-stream button:hover:not(:disabled), .ctl-run-history-nav button:hover:not(:disabled) {color:#fff;border-color:${theme.active ?? '#84bfff'};}
-      [data-ctl-output-attachment] > .ctl-attachment-native-hidden {visibility:hidden!important;}
-      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] > .ctl-attachment-native-hidden {display:none!important;}
-      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] {min-height:110px;}
-      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] > .ctl-attachment-meta {visibility:visible!important;}
-      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] > button[aria-label]:not([aria-label^="Remove "]) {color:transparent!important;}
-      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] > button[aria-label]:not([aria-label^="Remove "]) > * {visibility:hidden!important;}
-      [data-ctl-output-attachment][data-ctl-attachment-ready="true"] svg.text-file-document {display:none!important;}
+      :is([data-ctl-output-attachment],[data-ctl-json-attachment]) > .ctl-attachment-native-hidden {visibility:hidden!important;}
+      :is([data-ctl-output-attachment],[data-ctl-json-attachment])[data-ctl-attachment-ready="true"] > .ctl-attachment-native-hidden {display:none!important;}
+      :is([data-ctl-output-attachment],[data-ctl-json-attachment])[data-ctl-attachment-ready="true"] {min-height:110px;}
+      :is([data-ctl-output-attachment],[data-ctl-json-attachment])[data-ctl-attachment-ready="true"] > .ctl-attachment-meta {visibility:visible!important;}
+      :is([data-ctl-output-attachment],[data-ctl-json-attachment])[data-ctl-attachment-ready="true"] > button[aria-label]:not([aria-label^="Remove "]) {color:transparent!important;}
+      :is([data-ctl-output-attachment],[data-ctl-json-attachment])[data-ctl-attachment-ready="true"] > button[aria-label]:not([aria-label^="Remove "]) > * {visibility:hidden!important;}
+      :is([data-ctl-output-attachment],[data-ctl-json-attachment])[data-ctl-attachment-ready="true"] svg.text-file-document {display:none!important;}
       [data-ctl-code-language] .ctl-run-history-nav button {font-family:${uiMono}!important;}
       [data-ctl-code-language] [data-chatgpt-ctl-run-status] {font-family:${uiMono}!important;color:var(--ctl-code-border)!important;}
       .ctl-attachment-meta {position:absolute;inset:1px;display:flex;flex-direction:column;gap:4px;padding:8px 7px 5px;overflow:hidden;border-radius:inherit;background:#000;pointer-events:none;z-index:1;font:11px/1.3 ${uiMono};color:#ddd;box-sizing:border-box;}
@@ -208,7 +215,7 @@ export function installCodeRunnerButtons(theme = {}) {
       .ctl-attachment-time {flex:none;white-space:nowrap;font-size:10px;padding-right:10px;color:var(--ctl-attachment-language-color,#666666);font-family:${uiMono}!important;}
       .ctl-attachment-command {flex:1;min-height:0;overflow:auto;scrollbar-width:none;white-space:pre-wrap;overflow-wrap:anywhere;}
       .ctl-attachment-command::-webkit-scrollbar {display:none;}
-      [data-ctl-output-attachment] > button[aria-label]:not([aria-label^="Remove "]) {z-index:2;background:transparent!important;}
+      :is([data-ctl-output-attachment],[data-ctl-json-attachment]) > button[aria-label]:not([aria-label^="Remove "]) {z-index:2;background:transparent!important;}
       .ctl-attachment-remove {z-index:5!important;pointer-events:auto!important;opacity:1!important;}
       @keyframes chatgpt-ctl-run-spin { to { transform: rotate(360deg); } }
       @keyframes chatgpt-ctl-share-selected { 0% { transform:scale(.88); } 70% { transform:scale(1.09); } 100% { transform:scale(1); } }
@@ -278,8 +285,8 @@ export function installCodeRunnerButtons(theme = {}) {
       .chatgpt-ctl-editor textarea,.ctl-monaco-host,.chatgpt-ctl-stream .stream-tabs,.chatgpt-ctl-stream .stream-share,.ctl-attachment-meta,.chatgpt-ctl-editor-actions button,[data-ctl-sql-target] select,[data-ctl-sql-target] button{background:transparent!important;}
       [data-ctl-output-attachment],[data-ctl-json-attachment]{background:${surface('#000000')}!important;}
       [data-ctl-output-stream="output"]{border-color:#b1ad78!important;}
-      [data-ctl-json-attachment]{border:1px solid #665479;border-radius:8px;box-sizing:border-box;}
-      .ctl-json-meta{padding:3px 7px;color:#c5b7df;font:11px/1.3 ${uiMono};pointer-events:none;overflow-wrap:anywhere;}
+      [data-ctl-regular-attachment]{background:${surface("#000000")}!important;border:1px solid #777777!important;box-sizing:border-box;}\n      [data-ctl-json-attachment]{position:relative!important;isolation:isolate;border:1px solid #b78cff!important;box-sizing:border-box;cursor:pointer;min-width:120px;}
+      [data-ctl-json-attachment] .ctl-attachment-time{overflow:hidden;text-overflow:ellipsis;}\n      [data-ctl-json-attachment][data-ctl-attachment-ready="true"] :is(button,a,[role="link"],[role="button"]):not(.ctl-attachment-remove):not([aria-label^="Remove " i]){color:transparent!important;background:transparent!important;}\n      [data-ctl-json-attachment][data-ctl-attachment-ready="true"] :is(button,a,[role="link"],[role="button"]):not(.ctl-attachment-remove):not([aria-label^="Remove " i])>*:not(.ctl-attachment-meta){visibility:hidden!important;}
       .ctl-json-overlay{position:fixed;inset:0;margin:auto;width:min(94vw,1500px);height:min(88vh,1000px);max-width:94vw;max-height:88vh;box-sizing:border-box;padding:12px;display:flex;flex-direction:column;gap:8px;color:#eee;background:${surface('#000000')};backdrop-filter:blur(18px);border:1px solid #665479;border-radius:10px;font:12px/1.4 ${uiMono};}
       .ctl-json-overlay:not([open]){display:none;}
       .ctl-json-overlay::backdrop{background:${surface('#000000')};}
@@ -366,7 +373,7 @@ export function installCodeRunnerButtons(theme = {}) {
     const runs=[...activeRuns.entries()].filter(([,r])=>r.pageUrl===location.href&&r.startedMs&&(!shellOnly||r.session));
     if(!runs.length)return;
     const [id,run]=runs[(runs.findIndex(([id])=>id===lastRunningJump)+1)%runs.length];lastRunningJump=id;
-    if(run.root?.isConnected){w.__ctlQuestionNavigationHistory=true;w.__ctlOutputNavigationActive=true;run.root.scrollIntoView({block:"center",behavior:"instant"});run.historyTab.click();run.root.animate?.([{outline:"2px solid currentColor"},{outline:"2px solid transparent"}],{duration:900});}
+    if(run.root?.isConnected){w.__ctlQuestionNavigationHistory=true;w.__ctlOutputNavigationActive=true;run.root.scrollIntoView({block:"center",behavior:"instant"});run.historyTab.click();}
     else void jumpOutput(run,"stdout");
   }
   function renderStreamRetryStatus(form,picker) {
@@ -499,11 +506,11 @@ export function installCodeRunnerButtons(theme = {}) {
   const driveCaptures=new Set();
   const driveSeen=new WeakSet();
   const driveName=name=>filePattern.test(name)?canonicalFile(name):name;
-  const captureDriveFiles=files=>{
-    if(!theme.drive_share_enabled||w.__ctlDriveNativeTransfer||typeof w.__chatgptCtlDriveCapture!=='function')return;
+  const captureDriveFiles=(files,force=false)=>{
+    if(!theme.drive_share_enabled||!force&&w.__ctlDriveNativeTransfer||typeof w.__chatgptCtlDriveCapture!=='function')return;
     const url=location.href;
     for(const file of files){
-      if(driveSeen.has(file))continue;driveSeen.add(file);
+      if(!force&&driveSeen.has(file))continue;driveSeen.add(file);
       if(file.size>theme.drive_share_max_bytes){console.warn('[ctl drive] browser file exceeds configured limit:',file.name);continue;}
       const token=crypto.randomUUID();
       const send=(action,extra={})=>w.__chatgptCtlDriveCapture({action,pageUrl:url,token,...extra});
@@ -575,7 +582,7 @@ export function installCodeRunnerButtons(theme = {}) {
         if([...userIds()].some(id=>!initial.has(id))){
           const present=draftFiles().map(driveName);
           const removed=names.filter(name=>!present.includes(name));
-          for(const name of removed){jsonDrafts.delete(name);jsonStats.delete('draft|'+name);}
+          for(const name of removed){draftFileBytes.delete(name);jsonDrafts.delete(name);jsonStats.delete('draft|'+name);}
           if(theme.drive_share_enabled&&typeof w.__chatgptCtlDriveForgetFiles==='function')await w.__chatgptCtlDriveForgetFiles({pageUrl:url,names:removed});return;
         }
       }
@@ -721,7 +728,8 @@ export function installCodeRunnerButtons(theme = {}) {
   document.addEventListener('click',e=>{if(!w.__ctlBackendSend&&!replaying&&e.target?.closest?.(sendSelector)&&draftScope()?.contains(e.target)&&!delayed?.suspended){delayed=null;idleSince=0;}},true);
   document.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.isComposing&&composer()?.contains(e.target)&&!delayed?.suspended){delayed=null;idleSince=0;}},true);
   let replaying=false;
-  const userIds=()=>new Set([...document.querySelectorAll('[data-conversation-role="user"], [data-message-author-role="user"]')].map(e=>e.closest('[data-turn-key],[data-message-id],[data-chatgpt-search-unit-key]')?.getAttribute('data-turn-key')||e.closest('[data-message-id]')?.getAttribute('data-message-id')||e.getAttribute('data-chatgpt-search-unit-key')||e.closest('[data-chatgpt-search-message-ids]')?.getAttribute('data-chatgpt-search-message-ids')).filter(Boolean));
+  const userTurnId=e=>e.closest('[data-turn-key],[data-message-id],[data-chatgpt-search-unit-key]')?.getAttribute('data-turn-key')||e.closest('[data-message-id]')?.getAttribute('data-message-id')||e.getAttribute('data-chatgpt-search-unit-key')||e.closest('[data-chatgpt-search-message-ids]')?.getAttribute('data-chatgpt-search-message-ids');
+  const userIds=()=>new Set([...document.querySelectorAll('[data-conversation-role="user"], [data-message-author-role="user"]')].map(userTurnId).filter(Boolean));
   async function submitWithOutputs(deferredItem=null){
     if(sending)return;sending=true;const backendSend=!!w.__ctlBackendSend;
     try{
@@ -743,7 +751,7 @@ export function installCodeRunnerButtons(theme = {}) {
         if(!button)return;
         delayed=null;idleSince=0;readySince=0;
       }
-      const initial=userIds(),driveNames=draftFiles().map(driveName);replaying=true;button.click();replaying=false;forgetDriveAfterSend(url,driveNames,initial);
+      const initial=userIds(),driveNames=draftFiles().map(driveName),jsonBeforeSend=snapshotJsonSend();replaying=true;button.click();replaying=false;forgetDriveAfterSend(url,driveNames,initial);void cacheSentJson(url,initial,jsonBeforeSend);
       if(zip){zipStatusRevision++;zipStatusPending=false;zipBusy=true;zipRemaining=retries;zipActiveForce=forceRetries;setZipValue(0);await w.__chatgptCtlBrowserZip({action:'start',previous:zip.previous,retries,forceRetries});zipPollAt=0;}
       // Acknowledge only after a new user turn is observed and native draft files disappear.
       if(prepared?.selection.length){for(let i=0;i<120&&location.href===url;i++){await new Promise(r=>setTimeout(r,250));if([...userIds()].some(id=>!initial.has(id))&&!draftFiles().some(n=>filePattern.test(n))){await Promise.all([...selectionSaves.values()]);if(prepared.revision!==draftRevision)break;await w.__chatgptCtlConsumeCodeOutputs(prepared);invalidateHistory();for(const item of prepared.selection){const view=runViews.get(item.runId);if(view)for(const stream of ['stdout','stderr'])setShareSelected(view[stream].share,false,stream);}break;}}}
@@ -758,7 +766,7 @@ export function installCodeRunnerButtons(theme = {}) {
     try{let direction=-1,stagnant=0,reversed=false;
       for(let i=0;i<240&&token===jumpRevision&&url===location.href;i++){
         const root=activeRoots().find(r=>{const lang=language(r);return lang&&(run.blockKey?blockKey(r,lang)===run.blockKey:lang===run.language&&(originalCodeOf(r)?.textContent||'').trim()===run.code?.trim());});
-        if(root){root.scrollIntoView({block:'center',behavior:'instant'});await restorePending();const view=runViews.get(run.runId);view?.historyTab.click();view?.[stream==='output'?'stdout':stream]?.tab.click();root.animate?.([{outline:'2px solid currentColor'},{outline:'2px solid transparent'}],{duration:900});return;}
+        if(root){root.scrollIntoView({block:'center',behavior:'instant'});await restorePending();const view=runViews.get(run.runId);view?.historyTab.click();view?.[stream==='output'?'stdout':stream]?.tab.click();return;}
         const candidates=[...document.querySelectorAll('main .thread-scroll-container,main [data-mcp-app-scroll-host],main [data-rail-chat-transcript],main [data-thread-user-message-navigation-content]')].filter(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
         let scroller=candidates.find(e=>e.scrollHeight>e.clientHeight+5&&/auto|scroll/.test(getComputedStyle(e).overflowY));
         if(!scroller){let e=candidates[0];while(e){if(e.scrollHeight>e.clientHeight+5&&/auto|scroll/.test(getComputedStyle(e).overflowY)){scroller=e;break;}e=e.parentElement;}}
@@ -767,7 +775,7 @@ export function installCodeRunnerButtons(theme = {}) {
       showRestoreProgress('Source code block not found',0,0,true);
     }finally{if(token===jumpRevision)w.__ctlOutputNavigationSearching=false;}
   }
-  const attachmentLabel=el=>{const raw=el.getAttribute('download')||el.getAttribute('aria-label')||el.getAttribute('title')||el.textContent||'';return raw.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Preview |Download |Open )/i,'').trim();};
+  const attachmentLabel=el=>{const normalize=raw=>String(raw||'').replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,'').trim();const values=[el.getAttribute('download'),el.getAttribute('title'),el.getAttribute('aria-label'),el.textContent].map(normalize);return values.find(v=>/\.[\w-]{1,16}$/i.test(v))||values.find(Boolean)||'';};
   const attachmentInfo=button=>{const label=button.getAttribute('aria-label')||'';const m=filePattern.exec(attachmentLabel(button));if(!m||metadataUrl!==location.href)return null;const run=metadataCache?.find(r=>r.runId===m[1]);return run?{run,stream:m[2],remove:label.startsWith('Remove ')}:null;};
 
   // Retrieve exact text on demand; 160 KB preview APIs are intentionally NOT used for copy/insert.
@@ -813,47 +821,170 @@ export function installCodeRunnerButtons(theme = {}) {
   };
   // JSON attachments use the same local-only file controls as run outputs.
   const isJsonFile=name=>/\.json$/i.test(name);
-  const jsonLimit=8*1024*1024;
-  let jsonDraftUrl=location.href;
-  const jsonDrafts=new Map(),jsonStats=new Map(),jsonSeen=new WeakSet();
-  const syncJsonDraft=()=>{if(jsonDraftUrl!==location.href){jsonDraftUrl=location.href;jsonDrafts.clear();jsonStats.clear();}};
+  const isPastedTextFile=name=>/^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$/i.test(name);
+  const isJsonCandidate=name=>isJsonFile(name)||isPastedTextFile(name);
+  const jsonLimit=8*1024*1024,jsonPreviewLimit=4096;
+  const validPastedJson=text=>{if(typeof text!=='string'||text.length>jsonLimit||!/^\s*[\[{]/.test(text)||new TextEncoder().encode(text).length>jsonLimit)return false;try{JSON.parse(text.replace(/^\uFEFF/,''));return true;}catch{return false;}};
+  const jsonCardSelector='.group\\/composer-attachment,.group\\/resource-card,[data-testid*="attachment-card"],[data-testid*="file-card"],[data-testid="file-attachment"]';
+  const jsonControlSelector='button[aria-label],button[title],button[data-testid*="file"],button[data-testid*="attachment"],button:has([title$=".json" i]),button:has([title*="pasted text" i]),button:has([title]),a[href],a[download],[role="link"],[role="button"][aria-label],[role="button"][title],[role="button"]:has([title$=".json" i]),[role="button"]:has([title*="pasted text" i]),[role="button"]:has([title])';
+  const jsonCandidateSelector='[aria-label$=".json" i],[title$=".json" i],[download$=".json" i],[aria-label*="pasted text" i],[title*="pasted text" i],[download*="pasted text" i],'+jsonCardSelector;
+  let jsonDraftUrl=location.href,pendingJsonPaste=null;
+  const jsonDrafts=new Map(),jsonStats=new Map(),draftFileBytes=new Map(),jsonSeen=new WeakSet(),jsonCards=new WeakMap();
+  const syncJsonDraft=()=>{if(jsonDraftUrl!==location.href){jsonDraftUrl=location.href;jsonDrafts.clear();jsonStats.clear();draftFileBytes.clear();pendingJsonPaste=null;}};
   const jsonKey=file=>(file.messageId||'draft')+'|'+file.label;
-  const jsonCounts=text=>({bytes:new TextEncoder().encode(text).length,characters:text.length,words:words(text),lines:lines(text)});
+  const jsonCounts=text=>({bytes:new TextEncoder().encode(text).length,characters:text.length,words:words(text),lines:lines(text),preview:text.slice(0,jsonPreviewLimit)});
   const jsonSize=stats=>stats.bytes.toLocaleString()+' B ['+stats.characters+'C '+stats.words+'W '+stats.lines+'L]';
+  const jsonLabel=(el,includeAll=false)=>{
+    if(!el)return '';
+    for(const raw of [el.getAttribute('download'),el.getAttribute('title'),el.getAttribute('aria-label'),el.querySelector?.(includeAll?'[title]':'[title$=".json" i],[title*="pasted text" i]')?.getAttribute('title'),el.matches(jsonControlSelector)?el.textContent:null]){
+      const label=String(raw||'').trim().replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,'').trim();
+      if((isJsonCandidate(label)||includeAll&&(/\.[\w-]{1,16}$/i.test(label)||el.hasAttribute?.('download')||/^(?:Remove |Open preview of |Open Download |Open file |Open attachment )/i.test(String(raw||''))))&&!label.includes('\n')&&label.length<=300)return label;
+    }
+    return '';
+  };
+  const jsonRemove=el=>!!el?.matches('button[aria-label^="Remove " i],button[aria-label^="Uploading " i]');
+  const jsonOwner=control=>{
+    for(let node=control;node;node=node.parentElement){
+      const raw=node.getAttribute('data-chatgpt-search-message-ids')||node.getAttribute('data-dil-message-id')||node.getAttribute('data-dil-source-message-id')||node.getAttribute('data-chatgpt-selection-message-id')||node.getAttribute('data-message-id')||'';
+      const id=raw.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i)?.[0];
+      if(id)return id.toLowerCase();
+    }
+    return null;
+  };
+  const jsonCardOf=(target,includePasted=false,includeAll=false)=>{
+    if(!target?.closest||target.closest('[data-chatgpt-ctl-local-ui],pre,code,[inert],[hidden]'))return null;
+    const direct=target.closest(jsonControlSelector);
+    const knownCard=target.closest(jsonCardSelector)||direct?.closest(jsonCardSelector)||target.closest('.composer-attachment-surface');
+    if(!knownCard&&direct&&!direct.matches('button,[role="button"],a[download],[data-testid*="file"],[data-testid*="attachment"]')&&!/^(?:Open Download |Open preview of |Open file |Open attachment |Preview |Download )/i.test(direct.getAttribute('aria-label')||''))return null;
+    const card=knownCard||direct?.parentElement;
+    if(!card||card.matches('main,form,article,body')||!card.getClientRects().length)return null;
+    const controls=[...card.querySelectorAll(jsonControlSelector)];if(card.matches(jsonControlSelector))controls.unshift(card);
+    // The Remove button is a second control for the same attachment, not a second file.
+    // Prefer a labelled native preview control; a draft can be identified by its Remove button alone.
+    const named=controls.filter(el=>!jsonRemove(el)&&jsonLabel(el,includeAll));
+    const removals=controls.filter(el=>jsonRemove(el)&&jsonLabel(el,includeAll));
+    const labels=new Set([...named,...removals].map(el=>jsonLabel(el,includeAll)));
+    if(labels.size!==1||!knownCard&&named.length>1)return null;
+    const label=[...labels][0];
+    const draft=!!draftScope()?.contains(card);
+    const control=named.find(el=>jsonLabel(el,includeAll)===label)||(!draft?null:card);
+    if(!control||(!draft&&!jsonOwner(control)))return null;
+    const surface=card.querySelector('.composer-attachment-surface')||card;
+    const file={control,card,surface,label,messageId:draft?null:jsonOwner(control)};
+    if(!isJsonFile(label)&&!jsonStats.has(jsonKey(file))&&!(includePasted&&isPastedTextFile(label))&&!includeAll)return null;
+    return file;
+  };
+  const collectJsonCards=(includePasted=false,includeAll=false)=>{
+    const seen=new Set(),files=[];
+    for(const candidate of document.querySelectorAll(jsonCandidateSelector+(includeAll?',button[aria-label^="Remove " i],button[aria-label^="Open preview of " i],a[download],[data-testid*="attachment"],[data-testid*="file-card"]':''))){
+      const file=jsonCardOf(candidate,includePasted,includeAll);if(!file||seen.has(file.surface))continue;seen.add(file.surface);files.push(file);
+    }
+    return files;
+  };
+  const uniqueJsonDraft=label=>collectJsonCards(true,true).filter(file=>!file.messageId&&file.label===label).length===1;
+  // ChatGPT converts long clipboard text into a native "Pasted text(...).txt"
+  // without dispatching a File input change. Capture only valid structured
+  // JSON in the actual composer paste event, then correlate with one new card.
+  // Never rename the native file or alter the original paste/send operation.
+  const resolvePendingJsonPaste=()=>{
+    if(!pendingJsonPaste)return;
+    const pending=pendingJsonPaste;
+    if(pending.url!==location.href||Date.now()>pending.expires){pendingJsonPaste=null;return;}
+    const fresh=collectJsonCards(true).filter(file=>!file.messageId&&isPastedTextFile(file.label)&&!pending.before.has(file.label));
+    if(fresh.length>1){pendingJsonPaste=null;return;}
+    if(fresh.length!==1||!uniqueJsonDraft(fresh[0].label))return;
+    const {label}=fresh[0];pendingJsonPaste=null;
+    // A real captured File is authoritative, never overwrite it with clipboard bytes.
+    if(draftFileBytes.has(label))return;
+    const file=new File([pending.text],label,{type:'text/plain'});
+    draftFileBytes.set(label,file);
+    if(validPastedJson(pending.text)){jsonDrafts.set(label,file);jsonStats.set('draft|'+label,jsonCounts(pending.text));}
+    if(theme.drive_share_enabled)captureDriveFiles([file]);
+  };
+  const captureJsonPaste=text=>{
+    syncJsonDraft();resolvePendingJsonPaste();
+    // Two unresolved paste operations make the association ambiguous.
+    if(pendingJsonPaste){pendingJsonPaste=null;return;}
+    if(typeof text!=='string'||text.length<1||text.length>jsonLimit||new TextEncoder().encode(text).length>jsonLimit)return;
+    pendingJsonPaste={url:location.href,text,expires:Date.now()+15000,before:new Set(collectJsonCards(true).filter(file=>!file.messageId&&isPastedTextFile(file.label)).map(file=>file.label))};
+  };
   const rememberJsonFiles=files=>{
     syncJsonDraft();
     for(const file of files){
-      if(!isJsonFile(file.name)||jsonSeen.has(file))continue;jsonSeen.add(file);
+      if(jsonSeen.has(file))continue;jsonSeen.add(file);
+      if(draftFileBytes.has(file.name)){const old=draftFileBytes.get(file.name);if(old&&old.size===file.size&&old.lastModified===file.lastModified&&w.__ctlJsonNativeTransfer)continue;draftFileBytes.set(file.name,null);}else draftFileBytes.set(file.name,file);
+      if(!isJsonCandidate(file.name))continue;
+      if(isPastedTextFile(file.name)){
+        if(file.size>jsonLimit)continue;const url=location.href;
+        void file.arrayBuffer().then(data=>new TextDecoder('utf-8',{fatal:true}).decode(data)).then(text=>{
+          if(url!==location.href)return;
+          if(validPastedJson(text)){jsonDrafts.set(file.name,file);jsonStats.set('draft|'+file.name,jsonCounts(text));schedule();}
+          else if(jsonDrafts.has(file.name)){jsonDrafts.delete(file.name);jsonStats.delete('draft|'+file.name);schedule();}
+        }).catch(()=>{});continue;
+      }
       if(jsonDrafts.has(file.name)){const old=jsonDrafts.get(file.name);if(w.__ctlJsonNativeTransfer&&old&&old.size===file.size&&old.lastModified===file.lastModified)continue;jsonDrafts.set(file.name,null);jsonStats.delete('draft|'+file.name);continue;}
       jsonDrafts.set(file.name,file);
       if(file.size<=jsonLimit){const url=location.href;void file.arrayBuffer().then(data=>new TextDecoder('utf-8',{fatal:true}).decode(data)).then(text=>{
-        if(url===location.href&&jsonDrafts.get(file.name)===file)jsonStats.set('draft|'+file.name,jsonCounts(text));
+        if(url===location.href&&jsonDrafts.get(file.name)===file){jsonStats.set('draft|'+file.name,jsonCounts(text));schedule();}
       }).catch(()=>{});}
     }
   };
   w.__ctlRememberJsonFiles=rememberJsonFiles;
-  let jsonAttachIntent=0;
   document.addEventListener('click',event=>{
-    if(event.isTrusted&&event.target?.closest?.('button[aria-label*="Attach" i],button[data-testid*="attach" i],button[data-testid*="upload" i]')&&composer())jsonAttachIntent=Date.now();
-    const remove=event.target?.closest?.('button[aria-label^="Remove "]');
-    if(remove&&draftScope()?.contains(remove)){syncJsonDraft();const name=attachmentLabel(remove);jsonDrafts.delete(name);jsonStats.delete('draft|'+name);}
+    const remove=event.target?.closest?.('button[aria-label^="Remove " i]');
+    if(remove&&draftScope()?.contains(remove)){syncJsonDraft();const name=jsonLabel(remove,true);draftFileBytes.delete(name);jsonDrafts.delete(name);jsonStats.delete('draft|'+name);}
   },true);
+  // Capture native file input changes even when the file picker is mounted in a portal.
+  // Never read arbitrary local paths; only File objects supplied by the page's picker/drop/paste.
   document.addEventListener('change',event=>{
     const input=event.target;
-    if(input?.matches?.('input[type="file"]')&&(w.__ctlJsonNativeTransfer||event.isTrusted&&(draftScope()?.contains(input)||(input.matches('input[aria-label="Attach files" i]')||Date.now()-jsonAttachIntent<120000)&&composer())))rememberJsonFiles(Array.from(input.files||[]));
+    if(input?.matches?.('input[type="file"]')&&(w.__ctlJsonNativeTransfer||event.isTrusted&&composer()))rememberJsonFiles(Array.from(input.files||[]));
   },true);
   for(const type of ['drop','paste'])document.addEventListener(type,event=>{
-    if((event.isTrusted||w.__ctlJsonNativeTransfer)&&draftScope()?.contains(event.target))rememberJsonFiles(Array.from((event.dataTransfer||event.clipboardData)?.files||[]));
+    if((event.isTrusted||w.__ctlJsonNativeTransfer)&&draftScope()?.contains(event.target)){
+      if(type==='paste')captureJsonPaste(event.clipboardData?.getData('text/plain')||'');
+      rememberJsonFiles(Array.from((event.dataTransfer||event.clipboardData)?.files||[]));schedule();
+    }
   },true);
   const jsonAttachment=target=>{
-    if(!target?.closest||target.closest('[data-chatgpt-ctl-local-ui],pre,code,[inert],[hidden]'))return null;
-    const control=target.closest('button[aria-label],a[href],[role="link"]');
-    if(control&&draftScope()?.contains(control)&&!/^Remove |^Uploading /i.test(control.getAttribute('aria-label')||'')){
-      const label=attachmentLabel(control);
-      if(isJsonFile(label)&&draftFiles().filter(name=>name===label).length===1)return {control,label,messageId:null};
+    if(!target?.closest||jsonRemove(target.closest('button'))||target.closest('[data-chatgpt-ctl-local-ui],pre,code,[inert],[hidden]'))return null;
+    const surface=target.closest('[data-ctl-json-attachment]');
+    return (surface&&jsonCards.get(surface))||jsonCardOf(target);
+  };
+  // Bind a locally captured preview to the newly observed user turn, never to
+  // a historical file with the same name. The exact full file is still read
+  // from its native attachment when the inspector opens.
+  const snapshotJsonSend=()=>{
+    const result=new Map();
+    for(const file of collectJsonCards(true,true)){
+      if(file.messageId||!uniqueJsonDraft(file.label)||!isJsonFile(file.label)&&!jsonStats.has(jsonKey(file)))continue;
+      const local=jsonDrafts.get(file.label),stats=jsonStats.get(jsonKey(file));
+      if(stats||local&&local.size<=jsonLimit)result.set(file.label,{local,stats});
     }
-    const sent=sentAttachment(target);
-    return sent&&isJsonFile(sent.label)?sent:null;
+    return result;
+  };
+  const cacheSentJson=async(url,initial,snapshot)=>{
+    if(!snapshot.size)return;
+    const pending=new Map(snapshot);
+    for(let i=0;i<120&&location.href===url&&pending.size;i++){
+      await new Promise(resolve=>setTimeout(resolve,250));
+      if(location.href!==url)break;
+      const newIds=new Set([...userIds()].filter(id=>!initial.has(id)));
+      if(newIds.size!==1)continue;
+      const candidates=collectJsonCards(true,true).filter(file=>{
+        const user=file.control.closest('[data-conversation-role="user"],[data-message-author-role="user"]');
+        return file.messageId&&user&&newIds.has(userTurnId(user));
+      });
+      for(const [label,entry] of pending){
+        const matches=candidates.filter(file=>file.label===label);
+        if(matches.length!==1)continue;
+        pending.delete(label);
+        try{
+          const stats=entry.stats??jsonCounts(new TextDecoder('utf-8',{fatal:true}).decode(await entry.local.arrayBuffer()));
+          if(location.href===url){jsonStats.set(jsonKey(matches[0]),stats);schedule();}
+        }catch{}
+      }
+    }
   };
   const readJsonAttachment=async(file,url)=>{
     syncJsonDraft();
@@ -862,8 +993,8 @@ export function installCodeRunnerButtons(theme = {}) {
       if(typeof w.__chatgptCtlReadJsonFile!=='function')throw new Error('JSON attachment reader unavailable');
       return w.__chatgptCtlReadJsonFile({pageUrl:url,messageId:file.messageId,label:file.label});
     }
-    const local=jsonDrafts.get(file.label);
-    if(!local||draftFiles().filter(name=>name===file.label).length!==1)throw new Error('JSON draft bytes unavailable or ambiguous. Reattach the original file, or use its native preview.');
+    const local=jsonDrafts.get(file.label)||draftFileBytes.get(file.label);
+    if(!local||!uniqueJsonDraft(file.label))throw new Error('JSON draft bytes unavailable or ambiguous. Reattach the original file, or use its native preview.');
     if(local.size>jsonLimit)throw new Error('JSON exceeds 8 MiB inspector limit');
     return new TextDecoder('utf-8',{fatal:true}).decode(await local.arrayBuffer());
   };
@@ -890,7 +1021,8 @@ export function installCodeRunnerButtons(theme = {}) {
       if(disposed||location.href!==url||revision!==jsonOpenRevision){cleanup();return;}
       dialog.showModal();
       if(new TextEncoder().encode(raw).length>jsonLimit)throw new Error('JSON exceeds 8 MiB inspector limit');
-      const stats=jsonCounts(raw);jsonStats.set(jsonKey(file),stats);size.textContent=jsonSize(stats);
+      if(!isJsonFile(file.label)&&!validPastedJson(raw))throw new Error('File is not a valid JSON object or array');
+      const stats=jsonCounts(raw);jsonStats.set(jsonKey(file),stats);size.textContent=jsonSize(stats);schedule();
       w.__ctlLoadMonaco?.();
       const api=w.__ctlMonaco,treeApi=w.__ctlJsonTree;
       if(!api?.editor||!treeApi)throw new Error('Local Monaco bundle unavailable. Use the native preview.');
@@ -937,26 +1069,46 @@ export function installCodeRunnerButtons(theme = {}) {
     }catch(error){if(!disposed&&location.href===url&&revision===jsonOpenRevision){if(!dialog.open)dialog.showModal();status.textContent=String(error?.message||error);}else cleanup();}
   };
   const decorateJsonAttachments=()=>{
-    syncJsonDraft();
-    // Do not download all past files merely to calculate their card stats.
-    for(const control of document.querySelectorAll('button[aria-label$=".json" i],a[download$=".json" i]')){
-      const file=jsonAttachment(control);if(!file)continue;
-      const card=control.closest('.group\\/composer-attachment')||control.closest('[data-testid*="attachment"],[data-testid*="file-card"]')||control.parentElement;
-      const surface=card?.querySelector('span.composer-attachment-surface')||card;
-      if(!surface||surface.closest('[data-chatgpt-ctl-local-ui]')||surface.querySelectorAll('button[aria-label$=".json" i],a[download$=".json" i]').length>1)continue;
-      surface.dataset.ctlJsonAttachment='';let meta=surface.querySelector(':scope > .ctl-json-meta');
-      if(!meta){meta=document.createElement('div');meta.className='ctl-json-meta';meta.dataset.chatgptCtlLocalUi='';surface.append(meta);}
+    syncJsonDraft();resolvePendingJsonPaste();
+    // Historical files use exact on-demand retrieval (no background viewer clicks).
+    const all=collectJsonCards(true,true),files=all.filter(file=>isJsonFile(file.label)||jsonStats.has(jsonKey(file))),active=new Set(files.map(file=>file.surface)),regular=new Set();
+    for(const surface of document.querySelectorAll('[data-ctl-json-attachment]')){if(active.has(surface))continue;delete surface.dataset.ctlJsonAttachment;delete surface.dataset.ctlAttachmentReady;jsonCards.delete(surface);surface.querySelector(':scope > .ctl-attachment-meta')?.remove();for(const child of surface.children)child.classList.remove('ctl-attachment-native-hidden');surface.style.removeProperty('--ctl-attachment-language-color');}
+    for(const file of all){if(active.has(file.surface)||file.surface.dataset.ctlOutputAttachment)continue;regular.add(file.surface);file.surface.dataset.ctlRegularAttachment='true';}
+    for(const surface of document.querySelectorAll('[data-ctl-regular-attachment]'))if(!regular.has(surface))delete surface.dataset.ctlRegularAttachment;
+    for(const file of files){
+      const {card,surface}=file;
+      if(surface.dataset.ctlOutputAttachment)continue;
+      jsonCards.set(surface,file);surface.dataset.ctlJsonAttachment='true';
+      surface.style.setProperty('--ctl-attachment-language-color',theme.other_border??'#666666');
+      const busy=!!surface.querySelector('[role="progressbar"],[aria-busy="true"],[role="alert"]');
+      surface.dataset.ctlAttachmentReady=String(!busy);
+      for(const child of surface.children){
+        const preserve=child.matches('button,a,[role="button"],[role="link"],.ctl-attachment-meta,[role="progressbar"],[role="alert"]')||child.querySelector('button,a,[role="button"],[role="link"],[role="progressbar"],[role="alert"]');
+        child.classList.toggle('ctl-attachment-native-hidden',!busy&&!preserve);
+      }
+      let meta=surface.querySelector(':scope > .ctl-attachment-meta');
+      if(!meta){meta=document.createElement('span');meta.className='ctl-attachment-meta';meta.dataset.chatgptCtlLocalUi='';surface.append(meta);}
       const stats=jsonStats.get(jsonKey(file)),local=!file.messageId&&jsonDrafts.get(file.label);
-      const value=stats?jsonSize(stats):local?local.size.toLocaleString()+' B · JSON':'JSON · inspect';
-      if(meta.textContent!==value)meta.textContent=value;
+      const sizes=stats?jsonSize(stats):local?local.size.toLocaleString()+' B · …C …W …L':'…C …W …L';
+      const preview=stats?.preview??(local?(local.size>jsonLimit?'File exceeds 8 MiB inspector limit':'Reading JSON…'):file.messageId?'Click to inspect and load preview':'Reattach to load JSON preview');
+      const key=JSON.stringify([file.label,sizes,preview]);
+      if(meta.dataset.key!==key){
+        meta.dataset.key=key;meta.replaceChildren();
+        const title=document.createElement('span');title.className='ctl-attachment-time';title.textContent=file.label;title.title=file.label;
+        const size=document.createElement('span');size.className='ctl-attachment-size';size.textContent=sizes;
+        const body=document.createElement('span');body.className='ctl-attachment-command';body.textContent=preview;
+        meta.append(title,size,body);
+      }
+      meta.style.visibility=busy?'hidden':'visible';
+      for(const remove of card.querySelectorAll('button[aria-label^="Remove " i]'))remove.classList.add('ctl-attachment-remove');
     }
   };
   window.addEventListener('click',event=>{
     if(jsonReadBusy||w.__ctlNativeFileRetrieval||event.altKey||event.ctrlKey||event.metaKey)return;
-    const file=jsonAttachment(event.target);if(!file)return;
+    const file=jsonAttachment(event.target);if(!file||file.surface?.dataset.ctlAttachmentReady==='false')return;
     event.preventDefault();event.stopImmediatePropagation();void openJsonInspector(file);
   },true);
-  let outputMenu=null,outputMenuRevision=0;
+  let outputMenu=null,outputMenuRevision=0,outputMenuBusy=false;
   const hideOutputMenu=()=>{outputMenuRevision++;if(outputMenu)outputMenu.hidden=true;};
   const showOutputMenu=(event,info)=>{
     hideOutputMenu();
@@ -982,6 +1134,8 @@ export function installCodeRunnerButtons(theme = {}) {
       ['Insert raw stdout','plain','stdout'],
       ['Insert raw stderr','plain','stderr'],
       ['Insert WCC output (full run)','plain','wcc'],
+      ['Insert head (8 KiB) as raw text','head',stream],
+      ['Insert tail (8 KiB) as raw text','tail',stream],
       ['Insert attachment as Bash','bash',stream],
       ['Insert attachment as SQL','sql',stream],
       ['Insert attachment as Python','python',stream],
@@ -1004,6 +1158,7 @@ export function installCodeRunnerButtons(theme = {}) {
           const text=await exactOutput(runId,channel);
           if(!current())return;
           if(mode==='copy')await navigator.clipboard.writeText(text);
+          else if(mode==='head'||mode==='tail'){const bytes=new TextEncoder().encode(text),part=mode==='head'?bytes.slice(0,8192):bytes.slice(-8192);insertExactOutput(decodeFileExcerpt(part,mode,bytes.length>8192),'');}
           else if(text||mode!=='plain')insertExactOutput(text,mode==='plain'?'':mode);
           if(current())hideOutputMenu();
         }catch(error){if(current()){button.textContent=String(error?.message||error).slice(0,190);console.error('[ctl output menu]',error);}}
@@ -1018,6 +1173,7 @@ export function installCodeRunnerButtons(theme = {}) {
   // Sent attachments are not composer cards. Use the actual message-owned
   // controls, leaving ordinary text, URLs and native menus untouched.
   const sentAttachment=target=>{
+    const card=jsonCardOf(target,true,true);if(card?.messageId)return card;
     if(!target?.closest||target.closest('[data-chatgpt-ctl-local-ui],pre,code,[inert],[hidden]'))return null;
     const control=target.closest('button[aria-label],a[href],[role="link"],[data-testid*="file"][role="button"]')||
       target.closest('[data-testid*="attachment"],[data-testid*="file"]')?.querySelector('button[aria-label],a[href],[role="link"]');
@@ -1033,6 +1189,40 @@ export function installCodeRunnerButtons(theme = {}) {
     if(!messageId||!label||(!explicit&&!filePattern.test(label)&&!isJsonFile(label))||/^(?:file|download|preview)$/i.test(label))return null;
     return {control,messageId,label};
   };
+  const excerptLimit=8192;
+  const decodeFileExcerpt=(data,mode,truncated)=>{
+    let bytes=new Uint8Array(data);
+    if(mode==='tail'&&truncated){let start=0;while(start<bytes.length&&(bytes[start]&0xc0)===0x80)start++;bytes=bytes.subarray(start);}
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes,{stream:mode==='head'&&truncated});
+    if(text.includes('\0'))throw new Error('Binary file: raw text excerpt is unavailable');
+    return text;
+  };
+  const draftFileFor=file=>{
+    const local=draftFileBytes.get(file.label)||jsonDrafts.get(file.label);
+    if(!local||!uniqueJsonDraft(file.label))throw new Error('Draft bytes unavailable or ambiguous. Reattach the original file.');
+    return local;
+  };
+  const readFileExcerpt=async(file,url,mode)=>{
+    if(file.messageId){
+      if(typeof w.__chatgptCtlReadSentFileExcerpt!=='function')throw new Error('Sent file reader unavailable');
+      return w.__chatgptCtlReadSentFileExcerpt({pageUrl:url,messageId:file.messageId,label:file.label,mode});
+    }
+    const local=draftFileFor(file),start=mode==='tail'?Math.max(0,local.size-excerptLimit):0;
+    return decodeFileExcerpt(await local.slice(start,mode==='head'?excerptLimit:local.size).arrayBuffer(),mode,local.size>excerptLimit);
+  };
+  const shareFileAttachment=async(file,url)=>{
+    if(file.messageId){
+      if(typeof w.__chatgptCtlShareSentFile!=='function')throw new Error('Google Drive sharing is disabled');
+      return w.__chatgptCtlShareSentFile({pageUrl:url,messageId:file.messageId,label:file.label});
+    }
+    if(typeof w.__chatgptCtlDriveDraftLinks!=='function')throw new Error('Google Drive sharing is disabled');
+    if(!uniqueJsonDraft(file.label))throw new Error('Draft attachment is ambiguous');
+    const resolve=async()=>{await Promise.all([...driveCaptures].filter(job=>job.url===url&&job.name===file.label).map(job=>job.pending));if(location.href!==url)throw new Error('Conversation changed');const result=await w.__chatgptCtlDriveDraftLinks({pageUrl:url,names:[file.label]});return result.links?.find(link=>link.name===file.label);};
+    let result=await resolve();
+    if(!result){captureDriveFiles([draftFileFor(file)],true);result=await resolve();}
+    if(!result)throw new Error('Drive link unavailable; check gshare configuration');
+    return result;
+  };
   const showSentFileMenu=(event,file)=>{
     hideOutputMenu();
     if(!outputMenu){outputMenu=document.createElement('div');outputMenu.id='ctl-output-context-menu';outputMenu.dataset.chatgptCtlLocalUi='';outputMenu.setAttribute('role','menu');document.body.append(outputMenu);}
@@ -1041,20 +1231,25 @@ export function installCodeRunnerButtons(theme = {}) {
     outputMenu.replaceChildren();
     const label=document.createElement('div');label.className='ctl-output-context-count';label.textContent=file.label;outputMenu.append(label);
     let pending=false;
-    if(isJsonFile(file.label)){
-      const inspect=document.createElement('button');inspect.type='button';inspect.setAttribute('role','menuitem');inspect.textContent='Inspect JSON tree';inspect.onclick=()=>{hideOutputMenu();void openJsonInspector(file);};outputMenu.append(inspect);
+    if(isJsonCandidate(file.label)||file.messageId||draftFileBytes.has(file.label)){
+      const inspect=document.createElement('button');inspect.type='button';inspect.setAttribute('role','menuitem');inspect.textContent=!isJsonFile(file.label)&&!jsonStats.has(jsonKey(file))?'Inspect as JSON':'Inspect JSON tree';inspect.onclick=()=>{hideOutputMenu();void openJsonInspector(file);};outputMenu.append(inspect);
     }
-    for(const [title,copy] of (file.messageId&&typeof w.__chatgptCtlShareSentFile==='function'?[['Copy Google Drive link',true],['Insert Google Drive link',false]]:[])){
+    const actions=[['Insert head (8 KiB) as raw text','head'],['Insert tail (8 KiB) as raw text','tail']];
+    if(typeof w.__chatgptCtlShareSentFile==='function'||typeof w.__chatgptCtlDriveDraftLinks==='function')actions.push(['Copy Google Drive link','drive-copy'],['Insert Google Drive link','drive-insert']);
+    for(const [title,mode] of actions){
       const button=document.createElement('button');button.type='button';button.setAttribute('role','menuitem');button.textContent=title;outputMenu.append(button);
       button.addEventListener('click',async e=>{
-        e.preventDefault();e.stopPropagation();if(pending||!current())return;pending=true;button.disabled=true;button.textContent='Retrieving file and creating Drive link…';
+        e.preventDefault();e.stopPropagation();if(pending||!current())return;pending=true;outputMenuBusy=true;button.disabled=true;button.textContent=mode.startsWith('drive-')?'Retrieving file and creating Drive link…':'Reading raw '+mode+'…';
         try{
-          const result=await w.__chatgptCtlShareSentFile({pageUrl:url,messageId:file.messageId,label:file.label});
-          if(!current())return;
-          if(copy)await navigator.clipboard.writeText(result.url);else insertExactOutput(file.label+': '+result.url,'');
+          if(mode.startsWith('drive-')){
+            const result=await shareFileAttachment(file,url);if(!current())return;
+            if(mode==='drive-copy')await navigator.clipboard.writeText(result.url);else insertExactOutput(file.label+': '+result.url,'');
+          }else{
+            const text=await readFileExcerpt(file,url,mode);if(!current())return;insertExactOutput(text,'');
+          }
           hideOutputMenu();
         }catch(error){if(current())button.textContent=String(error?.message||error).slice(0,190);}
-        finally{pending=false;button.disabled=false;}
+        finally{pending=false;outputMenuBusy=false;button.disabled=false;}
       });
     }
     outputMenu.hidden=false;const rect=outputMenu.getBoundingClientRect();
@@ -1062,19 +1257,21 @@ export function installCodeRunnerButtons(theme = {}) {
   };
   window.addEventListener('contextmenu',event=>{
     const surface=event.target?.closest?.('[data-ctl-output-attachment="true"]');
-    const json=jsonAttachment(event.target);
+    const possible=jsonRemove(event.target?.closest?.('button'))?null:jsonCardOf(event.target,true);
+    const json=jsonAttachment(event.target)||(possible?.messageId&&isPastedTextFile(possible.label)?possible:null);
+    const general=jsonRemove(event.target?.closest?.('button'))?null:jsonCardOf(event.target,true,true);
     const sent=sentAttachment(event.target);
     if(json){event.preventDefault();event.stopImmediatePropagation();showSentFileMenu(event,json);return;}
     if(surface&&surface.dataset.ctlAttachmentReady!=='true')return;
     const button=surface?[...surface.querySelectorAll('button[aria-label]')].find(el=>attachmentInfo(el)&&!attachmentInfo(el).remove):sent?.control;
     const info=button&&attachmentInfo(button);
-    if(!info&&(!sent||typeof w.__chatgptCtlShareSentFile!=='function'))return;
+    if(!info&&!sent&&!general)return;
     event.preventDefault();event.stopImmediatePropagation();
-    if(info)showOutputMenu(event,info);else showSentFileMenu(event,sent);
+    if(info)showOutputMenu(event,info);else showSentFileMenu(event,sent||general);
   },true);
-  window.addEventListener('pointerdown',event=>{if(outputMenu&&!outputMenu.contains(event.target))hideOutputMenu();},true);
+  window.addEventListener('pointerdown',event=>{if(!outputMenuBusy&&outputMenu&&!outputMenu.contains(event.target))hideOutputMenu();},true);
   window.addEventListener('keydown',event=>{if(event.key==='Escape')hideOutputMenu();},true);
-  window.addEventListener('scroll',event=>{if(!(event.target instanceof Node&&outputMenu?.contains(event.target)))hideOutputMenu();},true);
+  window.addEventListener('scroll',event=>{if(!outputMenuBusy&&!(event.target instanceof Node&&outputMenu?.contains(event.target)))hideOutputMenu();},true);
   function decorateAttachments(){
     const seen=new Set();
     for(const button of document.querySelectorAll('button[aria-label*="run_"][aria-label$=".txt"]')){
@@ -1106,7 +1303,7 @@ export function installCodeRunnerButtons(theme = {}) {
       for(const remove of card.querySelectorAll('button[aria-label^="Remove "]'))remove.classList.add('ctl-attachment-remove');
     }
   }
-  window.addEventListener("wheel",event=>{const surface=event.target?.closest?.('[data-ctl-output-attachment][data-ctl-attachment-ready="true"]');const preview=surface?.querySelector(".ctl-attachment-command");if(!preview||preview.scrollHeight<=preview.clientHeight||event.ctrlKey)return;const delta=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?preview.clientHeight:1);if(!delta)return;event.preventDefault();event.stopPropagation();preview.scrollTop+=delta;},{capture:true,passive:false});
+  window.addEventListener("wheel",event=>{const surface=event.target?.closest?.(':is([data-ctl-output-attachment],[data-ctl-json-attachment])[data-ctl-attachment-ready="true"]');const preview=surface?.querySelector(".ctl-attachment-command");if(!preview||preview.scrollHeight<=preview.clientHeight||event.ctrlKey)return;const delta=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?preview.clientHeight:1);if(!delta)return;event.preventDefault();event.stopPropagation();preview.scrollTop+=delta;},{capture:true,passive:false});
   window.addEventListener('click',event=>{const button=event.target?.closest?.('button[aria-label]');if(!button)return;const info=attachmentInfo(button);if(!info)return;if(info.remove){if(!draftBusy&&!sending&&draftScope()?.contains(button)){saveSelection(info.run.runId,info.stream==='output'?'both':info.stream,false,null);scheduleDraft();}return;}
     if(theme.open_previews!==false&&(event.altKey||event.ctrlKey))return;event.preventDefault();event.stopImmediatePropagation();void jumpOutput(info.run,info.stream);
   },true);

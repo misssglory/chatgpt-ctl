@@ -5,7 +5,7 @@ import {installComposerResize} from '../src/browser-composer-resize.mjs';
 // resize scheduling and storage/remount lifecycle without an active ChatGPT tab.
 function harness(storage = new Map(), viewport = 800, naturalHeight = 80) {
   let draft, wrapper, surface, grip, mutation, next = 0;
-  const frames = new Map(), windowEvents = new Map();
+  const frames = new Map(), windowEvents = new Map(), documentEvents=new Map();
   class Element {
     constructor(kind) {
       this.kind=kind;this.attrs=new Map();this.events=new Map();this.dataset={};
@@ -22,7 +22,8 @@ function harness(storage = new Map(), viewport = 800, naturalHeight = 80) {
     hasAttribute(k){return this.attrs.has(k);}
     getClientRects(){return this.isConnected&&!this.hidden?[{}]:[];}
     getBoundingClientRect(){
-      const height=this.kind==='draft'?parseFloat(this.style.getPropertyValue('--ctl-composer-draft-height')||String(naturalHeight)):
+      const min=parseFloat(this.style.getPropertyValue('--ctl-composer-draft-height')||String(naturalHeight)),max=parseFloat(this.style.getPropertyValue('--ctl-composer-draft-max')||String(naturalHeight));
+      const height=this.kind==='draft'?(this.hasAttribute('data-ctl-composer-resized')?(this.hasAttribute('data-ctl-composer-drag-height')?min:Math.min(max,Math.max(min,naturalHeight))):naturalHeight):
         this.kind==='surface'?wrapper.getBoundingClientRect().height+90:
         this.kind==='wrapper'?(this.hasAttribute('data-ctl-composer-resize-wrapper')?draft.getBoundingClientRect().height:Math.min(100,draft.getBoundingClientRect().height)):20;
       return {height,top:viewport-height-20,bottom:viewport-20,left:50,right:950};
@@ -49,7 +50,7 @@ function harness(storage = new Map(), viewport = 800, naturalHeight = 80) {
   }
   mount();
   const document={
-    readyState:'complete',
+    readyState:'complete',addEventListener:(name,fn)=>documentEvents.set(name,fn),
     head:{append(){}},body:{append(el){grip=el;}},documentElement:{},
     querySelectorAll:()=>draft?[draft]:[],
     createElement:tag=>new Element(tag==='button'?'grip':'style'),
@@ -70,9 +71,9 @@ function harness(storage = new Map(), viewport = 800, naturalHeight = 80) {
   const up=()=>grip.dispatch('pointerup');
   const height=()=>draft.getBoundingClientRect().height;
   return {storage,get draft(){return draft;},get wrapper(){return wrapper;},get grip(){return grip;},
-    tick,move,press,up,height,remount(){mount();mutation([{target:surface}]);tick();},windowEvents};
+    tick,move,press,up,height,edit(newHeight){naturalHeight=newHeight;documentEvents.get('input')?.({target:draft});tick();},remount(){mount();mutation([{target:surface}]);tick();},windowEvents};
 }
-const key='chatgpt-ctl:composer-height';
+const key='chatgpt-ctl:composer-height-v2';
 const h=harness();
 assert.equal(h.grip.hidden,false);
 assert.equal(h.height(),80);
@@ -107,3 +108,11 @@ assert.equal(long.height(),80,'long native draft starts at visible scrollport he
 long.up();long.tick();
 assert.equal(long.storage.get(key),'80');
 console.log('composer resize drag, bounds, cancellation, remount, persistence, keyboard and reset passed');
+
+const growing=harness();
+growing.press(500);growing.move(480);growing.tick();growing.up();growing.tick();
+assert.equal(growing.height(),100);
+growing.edit(240);assert.equal(growing.height(),240,'typing restores natural growth above manual baseline');
+growing.edit(900);assert.equal(growing.height(),470,'natural growth capped by viewport');
+growing.edit(80);assert.equal(growing.height(),100,'manual size is a minimum after editing');
+console.log('natural composer growth after resize passed');
