@@ -2433,7 +2433,7 @@ function fileNameForDownload(raw: string): string {
 
 /** Index assistant download links and user-owned upload cards, never chat navigation. */
 async function findChatFiles(page: Page, messages: ScrapedMessage[]): Promise<ChatFile[]> {
-  const selector = 'a[href], [role="link"], button[aria-label], button[data-testid*="file"], button[data-testid*="attachment"], [data-testid*="file"][role="button"], button[title$=".json" i], [role="button"][title$=".json" i], [role="button"][aria-label$=".json" i], a[download$=".json" i], button:has([title$=".json" i]), [role="button"]:has([title$=".json" i])';
+  const selector = 'a[href], [role="link"], button[aria-label], button[data-testid*="file"], button[data-testid*="attachment"], [data-testid*="file"][role="button"], button[title$=".json" i], [role="button"][title$=".json" i], [role="button"][aria-label$=".json" i], a[download$=".json" i], button:has([title$=".json" i]), [role="button"]:has([title$=".json" i]), button[title*="pasted text" i], [role="button"][title*="pasted text" i], [role="button"][aria-label*="pasted text" i], button:has([title*="pasted text" i]), [role="button"]:has([title*="pasted text" i])';
   const observed = await page.locator(selector).evaluateAll((elements, selector) => elements.map((element, index) => {
     const el = element as HTMLElement;
     const aria = el.getAttribute("aria-label") || "";
@@ -2447,6 +2447,7 @@ async function findChatFiles(page: Page, messages: ScrapedMessage[]): Promise<Ch
       /(?:^|\s)Download\s+.+/i.test(text) ||
       /\.(?:zip|patch|diff|txt|md|pdf|png|jpe?g|webp|mp4|mov|csv|json|py|rs|ts|js|sh|bash|zsh|fish|nix|yaml|yml|toml|html|css|sql|log|xml|ini|conf|cfg|env|xlsx?|docx?|pptx?)(?:$|[?#\s])/i.test(`${aria} ${title} ${text} ${href}`);
     const isCard = /file|attachment|resource/i.test(testId) ||
+      (/^pasted[ _-]+text/i.test(`${aria || title || text}`.replace(/^(?:Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,"").trim()) && !!el.closest('.group\\/composer-attachment,.group\\/resource-card,[data-testid*="attachment"],[data-testid*="file-card"]')) ||
       /^(?:Open\s+preview\s+of|Preview|Download|Open\s+(?:file|attachment))\b/i.test(aria);
     if ((!isDownload && !isCard) || !el.getClientRects().length || getComputedStyle(el).visibility === "hidden") return null;
     const ancestor = el.closest('[data-chatgpt-search-message-ids], [data-content-search-unit-key], [data-chatgpt-search-unit-key], [data-message-author-role]');
@@ -2467,7 +2468,7 @@ async function findChatFiles(page: Page, messages: ScrapedMessage[]): Promise<Ch
       }
       node = node.parentElement;
     }
-    const jsonLabel = [download,title,aria,text].map(value=>value.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,"").trim()).find(value=>/\.json$/i.test(value));
+    const jsonLabel = [download,title,aria,text].map(value=>value.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,"").trim()).find(value=>/(?:\.json$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(value));
     if (/^(?:Remove|Uploading)\s/i.test(aria)) return null;
     const label = jsonLabel || [download, aria, title, text].find((value) => /\.[A-Za-z\d]{1,10}(?:$|\s)/.test(value)) ||
       [aria, title, text, download].find(Boolean) || href || "file";
@@ -2894,7 +2895,7 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
         const same=await locator.evaluate((el,{id,label})=>{
           let owner="";for(let node:Element|null=el;node&&!owner;node=node.parentElement){const raw=node.getAttribute("data-chatgpt-search-message-ids")||node.getAttribute("data-dil-message-id")||node.getAttribute("data-dil-source-message-id")||node.getAttribute("data-chatgpt-selection-message-id")||node.getAttribute("data-message-id")||"";owner=raw.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i)?.[0]||"";}
           const normalize=(value:string)=>value.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,"").trim();
-          const name=/\.json$/i.test(label)?[el.getAttribute("download"),el.getAttribute("title"),el.getAttribute("aria-label"),el.querySelector('[title$=".json" i]')?.getAttribute("title"),el.textContent].map(value=>normalize(value||"")).find(value=>/\.json$/i.test(value)):normalize(el.getAttribute("download")||el.getAttribute("aria-label")||el.getAttribute("title")||el.textContent||"");
+          const name=/(?:\.json$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(label)?[el.getAttribute("download"),el.getAttribute("title"),el.getAttribute("aria-label"),el.querySelector('[title$=".json" i],[title*="pasted text" i]')?.getAttribute("title"),el.textContent].map(value=>normalize(value||"")).find(value=>/(?:\.json$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(value)):normalize(el.getAttribute("download")||el.getAttribute("aria-label")||el.getAttribute("title")||el.textContent||"");
           return owner.toLowerCase()===id&&name===label;
         },{id:file.messageId,label:file.label}).catch(()=>false);
         if(!same)throw new Error("Sent attachment changed before download");
@@ -4666,7 +4667,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const page=source.page,chatId=normalizeUuid(page.url());
     const validate=()=>{if(!chatId||page.isClosed()||source.frame!==page.mainFrame()||page.url()!==request.pageUrl||new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin)throw new Error("JSON attachment target changed");};
     validate();
-    if(!normalizeUuid(request.messageId)||typeof request.label!=="string"||request.label.length>300||!/\.json$/i.test(request.label))throw new Error("Invalid JSON attachment");
+    if(!normalizeUuid(request.messageId)||typeof request.label!=="string"||request.label.length>300||!/(?:\.json$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(request.label))throw new Error("Invalid JSON attachment");
     if(pagesReadingAttachmentHistory.has(page))throw new Error("Another attachment is being retrieved");
     pagesReadingAttachmentHistory.add(page);
     try{
@@ -4679,7 +4680,12 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       try{
         const saved=await retrieveFileFromControl(page,matches[0]!,dir,true);validate();
         if((await stat(saved)).size>8*1024*1024)throw new Error("JSON exceeds 8 MiB inspector limit");
-        return new TextDecoder("utf-8",{fatal:true}).decode(await readFile(saved));
+        const text=new TextDecoder("utf-8",{fatal:true}).decode(await readFile(saved));
+        if(/^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$/i.test(request.label)){
+          if(!/^\s*[\[{]/.test(text))throw new Error("Pasted text is not a JSON object or array");
+          try{JSON.parse(text.replace(/^\uFEFF/,""));}catch{throw new Error("Pasted text is not valid JSON");}
+        }
+        return text;
       }finally{await rm(dir,{recursive:true,force:true}).catch(()=>{});}
     }finally{pagesReadingAttachmentHistory.delete(page);}
   });

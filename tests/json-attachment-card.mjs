@@ -8,14 +8,15 @@ function fixture({draft=true,labels=['payload.json','Remove payload.json'],known
   const root={getAttribute:key=>!draft&&key==='data-message-id'?owner:null,parentElement:null};
   const card={parentElement:root,getAttribute:()=>null,getClientRects:()=>[{}],matches:()=>false,querySelector:()=>null,
     closest:sel=>sel.includes('composer-attachment')&&known?card:null,querySelectorAll:()=>controls};
-  const controls=labels.map(label=>({parentElement:card,textContent:label,
+  const makeControls=labels=>labels.map(label=>({parentElement:card,textContent:label,
     getAttribute:key=>key==='aria-label'?label:null,
     matches:sel=>sel.includes('Remove ') ? label.startsWith('Remove '):sel.includes('button'),
     closest:sel=>sel.includes('local-ui')?null:sel.includes('composer-attachment')?(known?card:null):sel.includes('button')?controls.find(c=>c.getAttribute('aria-label')===label):null}));
+  let controls=makeControls(labels);
   const document={querySelectorAll:()=>controls};
   const scope={contains:el=>draft&&el===card};
-  const api=new Function('location','document','draftScope','words','lines',source.slice(start,end)+'\nreturn {jsonCardOf,collectJsonCards,uniqueJsonDraft,jsonCounts};')({href:'https://chatgpt.com/c/test'},document,()=>scope,text=>(text.match(/\S+/g)||[]).length,text=>text.split('\n').length);
-  return {api,controls};
+  const api=new Function('location','document','draftScope','words','lines',source.slice(start,end)+'\nreturn {jsonCardOf,collectJsonCards,uniqueJsonDraft,jsonCounts,validPastedJson,captureJsonPaste,resolvePendingJsonPaste,jsonStats};')({href:'https://chatgpt.com/c/test'},document,()=>scope,text=>(text.match(/\S+/g)||[]).length,text=>text.split('\n').length);
+  return {api,get controls(){return controls;},setLabels(labels){controls=makeControls(labels);}};
 }
 const normal=fixture();
 assert.equal(normal.api.collectJsonCards().length,1,'remove and open buttons represent one file');
@@ -35,3 +36,34 @@ assert.equal(normal.api.jsonCounts('x'.repeat(5000)).preview.length,4096);
 assert.match(source,/className='ctl-attachment-command';body.textContent=preview/);
 assert.match(source,/jsonRemove\(target.closest\('button'\)\)/);
 console.log('JSON attachment identity and raw-preview regression tests passed');
+
+const pastedLabel='Pasted text(20270102-125136).txt';
+const clipboard='{"items":['+Array(5000).fill('1').join(',')+']}';
+const paste=fixture({labels:[]});
+paste.api.captureJsonPaste(clipboard);
+paste.setLabels([pastedLabel,'Remove '+pastedLabel]);
+assert.equal(paste.api.collectJsonCards().length,0,'unverified text is not considered JSON');
+paste.api.resolvePendingJsonPaste();
+assert.equal(paste.api.collectJsonCards()[0].label,pastedLabel);
+assert.equal(paste.api.jsonStats.get('draft|'+pastedLabel).preview,clipboard.slice(0,4096));
+const plain=fixture({labels:[]});
+plain.api.captureJsonPaste('ordinary large text '.repeat(500));
+plain.setLabels([pastedLabel]);
+plain.api.resolvePendingJsonPaste();
+assert.equal(plain.api.collectJsonCards().length,0);
+const existing=fixture({labels:[pastedLabel]});
+existing.api.captureJsonPaste(clipboard);
+existing.api.resolvePendingJsonPaste();
+assert.equal(existing.api.collectJsonCards().length,0,'never associate clipboard text with pre-existing card');
+const ambiguous=fixture({labels:[]});
+ambiguous.api.captureJsonPaste(clipboard);
+ambiguous.api.captureJsonPaste('{"other":true}');
+ambiguous.setLabels([pastedLabel]);
+ambiguous.api.resolvePendingJsonPaste();
+assert.equal(ambiguous.api.collectJsonCards().length,0,'two unresolved pastes are ambiguous');
+assert.equal(paste.api.validPastedJson('{"bad":}'),false);
+assert.equal(paste.api.validPastedJson('[1,2,3]'),true);
+assert.equal(paste.api.validPastedJson('123'),false);
+assert.equal(paste.api.validPastedJson('{"text":"'+ 'x'.repeat(8*1024*1024)+'"}'),false);
+assert.match(source,/\.monaco-editor,\.overflow-guard,\.view-lines,\.inputarea\) \{outline:none!important;box-shadow:none!important;border-color:transparent!important/);
+console.log('Pasted JSON recognition and command focus-ring rule passed');

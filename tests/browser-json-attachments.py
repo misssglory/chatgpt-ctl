@@ -35,5 +35,20 @@ with sync_playwright() as p:
     page.get_by_role('button',name='Close',exact=True).click()
     page.locator('#draft-json button[aria-label="Remove data.json"]').click()
     assert page.locator('#draft-json').count()==0
+    # Simulate the native long-paste conversion after the composer receives clipboard text.
+    large='{"values":['+','.join(['1']*5000)+']}'
+    page.evaluate('''(raw)=>{
+      window.__ctlJsonNativeTransfer=true;
+      const editor=document.querySelector('[data-composer-markdown]');
+      const data=new DataTransfer();data.setData('text/plain',raw);
+      editor.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true}));
+      window.__ctlJsonNativeTransfer=false;
+      const card=document.createElement('span');card.id='pasted-json';card.className='group/composer-attachment';
+      card.style.cssText='display:inline-block;width:180px;height:120px';
+      card.innerHTML='<span class="composer-attachment-surface" style="display:block;width:100%;height:100%"><button type="button" aria-label="Pasted text(20270102-125136).txt"></button><button type="button" aria-label="Remove Pasted text(20270102-125136).txt">x</button></span>';
+      editor.after(card);
+    }''',large)
+    page.wait_for_function('(raw)=>document.querySelector("#pasted-json .ctl-attachment-command")?.textContent===raw.slice(0,4096)',arg=large)
+    assert page.locator('#pasted-json .ctl-attachment-size').inner_text().find(str(len(large)))>=0
     browser.close()
 print('JSON attachment shape, raw preview, exact sent-file identity and native Remove passed')
