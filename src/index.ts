@@ -44,6 +44,7 @@ import { conversationLengthLimitPattern } from "./conversation-length-limit.mjs"
 import { snapshotBrowserDownloads, recoverBrowserDownload } from "./download-fallback.mjs";
 import { zipFollowupDecision, zipProvidedForMessages } from "./zip-followup-policy.mjs";
 import { monacoBrowserScript } from "./monaco-loader";
+import { jsonTextFormat } from "./json-tree.mjs";
 import { installCodeRunnerButtons } from "./browser-code-runner.mjs";
 import { installComposerResize } from "./browser-composer-resize.mjs";
 import { installBrowserHookHeader } from "./browser-hook-header.mjs";
@@ -2445,7 +2446,7 @@ async function findChatFiles(page: Page, messages: ScrapedMessage[]): Promise<Ch
     // Exclude navigation and buttons which merely contain the word 'file'.
     const isDownload = /^Open\s+Download\b/i.test(aria) || Boolean(download) ||
       /(?:^|\s)Download\s+.+/i.test(text) ||
-      /\.(?:zip|patch|diff|txt|md|pdf|png|jpe?g|webp|mp4|mov|csv|json|py|rs|ts|js|sh|bash|zsh|fish|nix|yaml|yml|toml|html|css|sql|log|xml|ini|conf|cfg|env|xlsx?|docx?|pptx?)(?:$|[?#\s])/i.test(`${aria} ${title} ${text} ${href}`);
+      /\.(?:zip|patch|diff|txt|md|pdf|png|jpe?g|webp|mp4|mov|csv|json|jsonl|ndjson|py|rs|ts|js|sh|bash|zsh|fish|nix|yaml|yml|toml|html|css|sql|log|xml|ini|conf|cfg|env|xlsx?|docx?|pptx?)(?:$|[?#\s])/i.test(`${aria} ${title} ${text} ${href}`);
     const isCard = /file|attachment|resource/i.test(testId) ||
       (!!el.closest('.group\\/composer-attachment,.group\\/resource-card,[data-testid*="attachment-card"],[data-testid*="file-card"]') && /\.[\w-]{1,16}(?:$|\s)/.test(`${aria} ${title} ${text}`)) ||
       (/^pasted[ _-]+text/i.test(`${aria || title || text}`.replace(/^(?:Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,"").trim()) && !!el.closest('.group\\/composer-attachment,.group\\/resource-card,[data-testid*="attachment"],[data-testid*="file-card"]')) ||
@@ -2469,7 +2470,7 @@ async function findChatFiles(page: Page, messages: ScrapedMessage[]): Promise<Ch
       }
       node = node.parentElement;
     }
-    const jsonLabel = [download,title,aria,text].map(value=>value.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,"").trim()).find(value=>/(?:\.json$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(value));
+    const jsonLabel = [download,title,aria,text].map(value=>value.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,"").trim()).find(value=>/(?:\.(?:json|jsonl|ndjson)$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(value));
     if (/^(?:Remove|Uploading)\s/i.test(aria)) return null;
     const label = jsonLabel || [download, title, aria, text].find((value) => /\.[A-Za-z\d_-]{1,16}(?:$|\s)/.test(value)) ||
       [aria, title, text, download].find(Boolean) || href || "file";
@@ -2896,7 +2897,7 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
         const same=await locator.evaluate((el,{id,label})=>{
           let owner="";for(let node:Element|null=el;node&&!owner;node=node.parentElement){const raw=node.getAttribute("data-chatgpt-search-message-ids")||node.getAttribute("data-dil-message-id")||node.getAttribute("data-dil-source-message-id")||node.getAttribute("data-chatgpt-selection-message-id")||node.getAttribute("data-message-id")||"";owner=raw.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i)?.[0]||"";}
           const normalize=(value:string)=>value.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,"").trim();
-          const name=/(?:\.json$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(label)?[el.getAttribute("download"),el.getAttribute("title"),el.getAttribute("aria-label"),el.querySelector('[title$=".json" i],[title*="pasted text" i]')?.getAttribute("title"),el.textContent].map(value=>normalize(value||"")).find(value=>/(?:\.json$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(value)):([el.getAttribute("download"),el.getAttribute("title"),el.getAttribute("aria-label"),el.querySelector('[title]')?.getAttribute("title"),el.textContent].map(value=>normalize(value||"")).find(value=>/\.[\w-]{1,16}$/i.test(value))||normalize(el.getAttribute("download")||el.getAttribute("aria-label")||el.getAttribute("title")||el.textContent||""));
+          const name=/(?:\.(?:json|jsonl|ndjson)$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(label)?[el.getAttribute("download"),el.getAttribute("title"),el.getAttribute("aria-label"),el.querySelector('[title$=".json" i],[title$=".jsonl" i],[title$=".ndjson" i],[title*="pasted text" i]')?.getAttribute("title"),el.textContent].map(value=>normalize(value||"")).find(value=>/(?:\.(?:json|jsonl|ndjson)$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(value)):([el.getAttribute("download"),el.getAttribute("title"),el.getAttribute("aria-label"),el.querySelector('[title]')?.getAttribute("title"),el.textContent].map(value=>normalize(value||"")).find(value=>/\.[\w-]{1,16}$/i.test(value))||normalize(el.getAttribute("download")||el.getAttribute("aria-label")||el.getAttribute("title")||el.textContent||""));
           return owner.toLowerCase()===id&&name===label;
         },{id:file.messageId,label:file.label}).catch(()=>false);
         if(!same)throw new Error("Sent attachment changed before download");
@@ -4682,10 +4683,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         const saved=await retrieveFileFromControl(page,matches[0]!,dir,true);validate();
         if((await stat(saved)).size>8*1024*1024)throw new Error("JSON exceeds 8 MiB inspector limit");
         const text=new TextDecoder("utf-8",{fatal:true}).decode(await readFile(saved));
-        if(!/\.json$/i.test(request.label)){
-          if(!/^\s*[\[{]/.test(text))throw new Error("Pasted text is not a JSON object or array");
-          try{JSON.parse(text.replace(/^\uFEFF/,""));}catch{throw new Error("Pasted text is not valid JSON");}
-        }
+        if(!jsonTextFormat(text,!/\.(?:json|jsonl|ndjson)$/i.test(request.label)))throw new Error("File is not valid JSON or JSONL");
         return text;
       }finally{await rm(dir,{recursive:true,force:true}).catch(()=>{});}
     }finally{pagesReadingAttachmentHistory.delete(page);}
