@@ -2044,3 +2044,12 @@ Run history also provides a Drive link copy button when sharing is enabled.
 Click an attached `.json` file (draft or sent) or right-click → **Inspect JSON tree**. Alt-click retains the native file preview. The Monaco overlay displays original subtree sizes as left-gutter bars; click a branch arrow or bar to collapse/expand, or use Alt+Enter on the branch line. **Insert raw** inserts the displayed JSON (no code fence) and shows its exact byte/character/word/line counts. Folded branches are replaced with explicit JSON strings describing the omitted subtree, not silently deleted. Expand all restores the original values and numeric lexemes with pretty formatting. Sent-file counts are calculated on demand, not by downloading every attachment; draft files are captured locally on attachment. Reattach a draft if its bytes are unavailable after reload. The inspector accepts UTF-8 JSON up to 8 MiB, 100,000 values and 180 nesting levels; insert is limited to 1,000,000 characters.
 
 Set `[appearance] opacity = 0.3` (30% opaque surface background) to control the shared UI appearance. Existing composer and hook-log overrides remain supported for compatibility; the supplied config comments them out so both inherit the global default. Text and controls remain fully legible.
+
+
+### Resize the question composer
+
+Drag the small grip above the composer’s upper-right corner **up** to grow the draft or **down** to shrink it. Only the editable text area's height changes; the native attachment row, send/stop controls, and composer width are preserved. Long drafts scroll within the editor. The grip supports pointer capture and frame-coalesced updates. The height is bounded to leave room for the transcript and the existing composer controls.
+
+The chosen height is remembered in the browser's local storage (shared preference for its chats on this origin) and restored after reloading or replacing the composer. Narrower viewports temporarily clamp the displayed height without changing the saved preference. Double-click the grip, or focus it and press Home, to restore native auto-sizing. Up/Down increase/decrease the height by 24 px; Shift+Up/Down use 80 px. Escape cancels an active drag.
+
+No configuration or database migration is needed. Tests: `node tests/composer-resize.mjs`, `python tests/browser-composer-resize.py` (offline Chromium fixture).
