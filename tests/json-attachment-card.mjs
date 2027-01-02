@@ -15,7 +15,7 @@ function fixture({draft=true,labels=['payload.json','Remove payload.json'],known
   let controls=makeControls(labels);
   const document={querySelectorAll:()=>controls};
   const scope={contains:el=>draft&&el===card};
-  const api=new Function('location','document','draftScope','words','lines','theme',source.slice(start,end)+'\nreturn {jsonCardOf,collectJsonCards,uniqueJsonDraft,jsonCounts,validPastedJson,captureJsonPaste,resolvePendingJsonPaste,jsonStats,regularStats,draftFileBytes,jsonContentFormat,rememberFilePreview};')({href:'https://chatgpt.com/c/test'},document,()=>scope,text=>(text.match(/\S+/g)||[]).length,text=>text.split('\n').length,{drive_share_enabled:false});
+  const api=new Function('location','document','draftScope','words','lines','theme',source.slice(start,end)+'\nreturn {jsonCardOf,collectJsonCards,uniqueJsonDraft,jsonCounts,validPastedJson,captureJsonPaste,resolvePendingJsonPaste,jsonStats,regularStats,draftFileBytes,jsonContentFormat,rememberFilePreview,stageNativePastedFile,stagedFileFor};')({href:'https://chatgpt.com/c/test'},document,()=>scope,text=>(text.match(/\S+/g)||[]).length,text=>text.split('\n').length,{drive_share_enabled:false});
   return {api,get controls(){return controls;},setLabels(labels){controls=makeControls(labels);}};
 }
 const normal=fixture();
@@ -111,3 +111,20 @@ assert.match(source,/mode:'metadata',includeMetadata:true/);
 assert.match(source,/event.key==='Escape'&&!outputMenuBusy/);
 assert.match(source,/\[data-ctl-file-primary\]\{visibility:visible!important;opacity:0!important/);
 console.log('captured-file retention, metadata and overlay layering source regressions passed');
+
+const nativeStage=fixture({labels:[pastedLabel,'Remove '+pastedLabel]});
+const nativeFile=new File([ndjson],pastedLabel,{type:'text/plain'});
+nativeStage.api.stageNativePastedFile(nativeFile,1);
+assert.equal(nativeStage.api.stagedFileFor(pastedLabel),nativeFile,'native-generated File is staged under exact filename');
+const uploaded=new File([ndjson],pastedLabel,{type:'text/plain'});
+nativeStage.api.stageNativePastedFile(uploaded,2);
+assert.equal(nativeStage.api.stagedFileFor(pastedLabel),uploaded,'FormData source takes precedence over constructor capture');
+nativeStage.api.stageNativePastedFile(new File(['different'],pastedLabel),2);
+assert.equal(nativeStage.api.stagedFileFor(pastedLabel),null,'different equal-priority sources are ambiguous');
+const repeated=fixture({labels:[]});
+repeated.api.captureJsonPaste(ndjson);repeated.api.captureJsonPaste('');repeated.api.captureJsonPaste(ndjson);
+repeated.setLabels([pastedLabel]);repeated.api.resolvePendingJsonPaste();
+assert.equal(repeated.api.jsonStats.get('draft|'+pastedLabel).preview,ndjson,'empty beforeinput and duplicate paste do not discard clipboard bytes');
+assert.match(source,/const probe=possible&&isPastedTextFile/);
+assert.match(source,/w.File=new Proxy\(NativeAttachmentFile/);
+console.log('native composer generated-file capture and draft click regression passed');
