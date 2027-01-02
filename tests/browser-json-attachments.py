@@ -50,6 +50,37 @@ with sync_playwright() as p:
     }''',large)
     page.wait_for_function('(raw)=>document.querySelector("#pasted-json .ctl-attachment-command")?.textContent===raw.slice(0,4096)',arg=large)
     assert page.locator('#pasted-json .ctl-attachment-size').inner_text().find(str(len(large)))>=0
+    # Native app-generated File with no paste/input event: even a remove-only
+    # draft card must be classified and inspectable before it is sent.
+    generated='{"schema":"native-file"}\n{"row":1}\n{"row":2}'
+    page.evaluate("""raw=>{
+      const name='Pasted text(20270102-145241).txt';
+      const editor=document.querySelector('[data-composer-markdown]');editor.focus();
+      window.generated=new File([raw],name,{type:'text/plain'});
+      const card=document.createElement('span');card.id='generated-draft';card.className='group/composer-attachment';
+      card.style.cssText='display:inline-block;width:180px;height:120px;position:relative';
+      card.innerHTML='<span class="composer-attachment-surface" style="display:block;width:100%;height:100%"><span>native prefix</span><button type="button" aria-label="Remove '+name+'" style="position:absolute;top:0;right:0">x</button></span>';
+      editor.after(card);
+    }""",generated)
+    page.wait_for_function('(raw)=>document.querySelector("#generated-draft .ctl-attachment-command")?.textContent===raw',arg=generated)
+    assert page.locator('#generated-draft [data-ctl-json-attachment]').count()==1
+    assert 'C ' in page.locator('#generated-draft .ctl-attachment-size').inner_text()
+    page.locator('#generated-draft .composer-attachment-surface').click(position={'x':40,'y':55})
+    page.wait_for_selector('.ctl-json-overlay[open]')
+    assert 'C ' in page.locator('.ctl-json-overlay .ctl-json-header').inner_text()
+    page.get_by_role('button',name='Close',exact=True).click()
+    # FormData may carry a Blob with the native filename, without constructing
+    # a File in JavaScript. The same exact capture path must work.
+    page.evaluate("""raw=>{
+      const name='Pasted text(20270102-145242).txt';
+      document.querySelector('[data-composer-markdown]').focus();
+      const form=new FormData();form.append('file',new Blob([raw],{type:'text/plain'}),name);
+      const card=document.createElement('span');card.id='formdata-draft';card.className='group/composer-attachment';
+      card.innerHTML='<span class="composer-attachment-surface"><button aria-label="'+name+'" type="button"></button><button type="button" aria-label="Remove '+name+'">x</button></span>';
+      document.querySelector('[data-composer-markdown]').after(card);
+    }""",generated)
+    page.wait_for_function('(raw)=>document.querySelector("#formdata-draft .ctl-attachment-command")?.textContent===raw',arg=generated)
+    assert page.locator('#formdata-draft [data-ctl-json-attachment]').count()==1
     # Already-sent, previously unclassified JSONL pasted text: a normal left click
     # should probe the exact file and open the inspector, not the native preview.
     records='\n'.join(['{"schema":"hydra_pool_page_diagnostic_v1"}']+['{"row_number":'+str(i)+'}' for i in range(1,5)])
