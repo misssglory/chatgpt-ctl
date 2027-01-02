@@ -86,5 +86,36 @@ with sync_playwright() as p:
     page.wait_for_function('document.querySelector("#regular-file .ctl-attachment-command")?.textContent==="ordinary file contents"')
     assert page.locator('#regular-file [data-ctl-regular-attachment]').evaluate('(e)=>getComputedStyle(e).borderColor')=='rgb(119, 119, 119)'
     assert page.locator('#regular-file').evaluate('(e)=>[e.offsetWidth,e.offsetHeight]')==page.locator('#old-jsonl').evaluate('(e)=>[e.offsetWidth,e.offsetHeight]')
+    # A historical ordinary file is read once, automatically, then cached.
+    # Native icon and original text must not show above the common card UI.
+    page.evaluate("""() => {
+      const card=document.createElement('span');card.id='old-regular';card.className='group/resource-card';
+      card.style.cssText='display:inline-block;width:180px;height:120px';
+      card.innerHTML='<button aria-label="Open preview of log.txt" style="position:absolute;inset:0"><span id="native-icon" style="visibility:visible;z-index:99">icon</span><span id="native-text">old preview</span></button>';
+      document.querySelector('[data-message-id]').append(card);
+      window.metadataRequests=[];
+      window.__chatgptCtlReadSentFileExcerpt=async req=>{
+        window.metadataRequests.push(req.mode);
+        const text='exact historical log';
+        return {size:text.length,text,base64:btoa(text),format:null,characters:text.length,words:3,lines:1};
+      };
+      window.__chatgptCtlShareCapturedSentFile=async req=>{window.sharedBytes=atob(req.data);return {url:'https://drive.google.com/file/d/example/view'};};
+      window.__chatgptCtlShareSentFile=async()=>{throw Error('native retrieval should not be needed');};
+    }""")
+    page.wait_for_function('document.querySelector("#old-regular .ctl-attachment-command")?.textContent==="exact historical log"')
+    assert page.locator('#old-regular .ctl-attachment-size').inner_text().startswith('20 B')
+    assert page.locator('#old-regular button').evaluate('(e)=>getComputedStyle(e).opacity')=='0'
+    assert page.locator('#native-icon').evaluate('(e)=>getComputedStyle(e).visibility')=='hidden'
+    click=page.locator('#old-regular button')
+    click.click(button='right')
+    page.get_by_role('menuitem',name='Insert head (8 KiB) as raw text').click()
+    page.wait_for_function('document.querySelector("[data-composer-markdown]").textContent.includes("exact historical log")')
+    click.click(button='right')
+    page.get_by_role('menuitem',name='Insert tail (8 KiB) as raw text').click()
+    page.wait_for_function('document.querySelector("[data-composer-markdown]").textContent.split("exact historical log").length===3')
+    click.click(button='right')
+    page.get_by_role('menuitem',name='Insert Google Drive link').click()
+    page.wait_for_function('window.sharedBytes==="exact historical log" && document.querySelector("[data-composer-markdown]").textContent.includes("https://drive.google.com/file/d/example/view")')
+    assert page.evaluate('window.metadataRequests.filter(x=>x!=="metadata").length')==0
     browser.close()
 print('JSON attachment shape, raw preview, exact sent-file identity and native Remove passed')

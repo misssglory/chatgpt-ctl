@@ -83,5 +83,5 @@ menu=open('output');
 await click(menu,'Insert Google Drive link');
 assert.deepEqual(insertions.pop(),['run_test-output.txt: https://drive.google.com/file/d/test/view','']);
 assert.match(browserSource,/const sent=sentAttachment\(event\.target\)/);
-assert.match(browserSource,/if\(info\)showOutputMenu\(event,info\);else showSentFileMenu\(event,sent\|\|general\)/);
+assert.match(browserSource,/if\(info\)showOutputMenu\(event,info\);else showSentFileMenu\(event,general\|\|sent\)/);
 console.log('output attachment context menu regression tests passed');

@@ -104,3 +104,10 @@ assert.equal(remount.api.collectJsonCards()[0].label,pastedLabel,'JSON identity 
 assert.match(source,/\[data-ctl-file-card\]\{[^}]*width:180px!important;[^}]*height:110px!important/);
 assert.match(source,/\[data-ctl-regular-attachment\]\{border:1px solid #777777/);
 console.log('unified file metadata and sent remount regression passed');
+
+assert.match(source,/const sentFileBytes=new Map\(\)/);
+assert.match(source,/rememberSentBytes\(matches\[0\],entry.local\)/);
+assert.match(source,/mode:'metadata',includeMetadata:true/);
+assert.match(source,/event.key==='Escape'&&!outputMenuBusy/);
+assert.match(source,/\[data-ctl-file-primary\]\{visibility:visible!important;opacity:0!important/);
+console.log('captured-file retention, metadata and overlay layering source regressions passed');
