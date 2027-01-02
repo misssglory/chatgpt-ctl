@@ -37,6 +37,8 @@ selector_timeout_ms = 20000
 # Colors use #RRGGBB. Font family must be installed locally (fc-list | rg JetBrains).
 [appearance]
 enabled = true
+# Default background opacity for all CTL surfaces (0 = transparent, 1 = opaque).
+opacity = 0.3
 # Subtle mouse-following highlight on chat surfaces.
 cursor_glow = true
 global_cursor_glow = true
@@ -66,7 +68,7 @@ border_width = 1
 [appearance.composer]
 background = "#000000"
 # Omit border and border_width to inherit user_message settings.
-opacity = 0.78
+# opacity = 0.78 # Optional individual override; inherit appearance.opacity by default.
 blur = 18
 
 [appearance.code]
@@ -99,7 +101,7 @@ background = "#000000"
 
 [appearance.hook.log]
 background = "#000000"
-opacity = 0.78
+# opacity = 0.78 # Optional individual override; inherit appearance.opacity by default.
 blur = 18
 border_width = 1
 

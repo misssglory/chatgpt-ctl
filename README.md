@@ -2038,3 +2038,9 @@ Drive link. For other recognized sent file controls, the Drive menu can retrieve
 the exact message-owned attachment on explicit request. Already sent messages
 are never edited and historical files are not automatically republished.
 Run history also provides a Drive link copy button when sharing is enabled.
+
+## JSON attachment inspector and shared opacity
+
+Click an attached `.json` file (draft or sent) or right-click → **Inspect JSON tree**. Alt-click retains the native file preview. The Monaco overlay displays original subtree sizes as left-gutter bars; click a branch arrow or bar to collapse/expand, or use Alt+Enter on the branch line. **Insert raw** inserts the displayed JSON (no code fence) and shows its exact byte/character/word/line counts. Folded branches are replaced with explicit JSON strings describing the omitted subtree, not silently deleted. Expand all restores the original values and numeric lexemes with pretty formatting. Sent-file counts are calculated on demand, not by downloading every attachment; draft files are captured locally on attachment. Reattach a draft if its bytes are unavailable after reload. The inspector accepts UTF-8 JSON up to 8 MiB, 100,000 values and 180 nesting levels; insert is limited to 1,000,000 characters.
+
+Set `[appearance] opacity = 0.3` (30% opaque surface background) to control the shared UI appearance. Existing composer and hook-log overrides remain supported for compatibility; the supplied config comments them out so both inherit the global default. Text and controls remain fully legible.
