@@ -2258,7 +2258,7 @@ async function findZipTargets(page: Page): Promise<ZipTarget[]> {
       const el = element as HTMLElement;
       const aria = el.getAttribute("aria-label") || "";
       const downloadName = el.getAttribute("download") || "";
-      const title = el.getAttribute("title") || "";
+      const title = el.getAttribute("title") || el.querySelector('[title$=".json" i]')?.getAttribute("title") || "";
       const href = el instanceof HTMLAnchorElement ? el.href : "";
       const text = (el.innerText || "").replace(/\s+/g, " ").trim();
       const isLink = el instanceof HTMLAnchorElement || el.getAttribute("role") === "link";
@@ -2433,7 +2433,7 @@ function fileNameForDownload(raw: string): string {
 
 /** Index assistant download links and user-owned upload cards, never chat navigation. */
 async function findChatFiles(page: Page, messages: ScrapedMessage[]): Promise<ChatFile[]> {
-  const selector = 'a[href], [role="link"], button[aria-label], button[data-testid*="file"], button[data-testid*="attachment"], [data-testid*="file"][role="button"]';
+  const selector = 'a[href], [role="link"], button[aria-label], button[data-testid*="file"], button[data-testid*="attachment"], [data-testid*="file"][role="button"], button[title$=".json" i], [role="button"][title$=".json" i], [role="button"][aria-label$=".json" i], a[download$=".json" i], button:has([title$=".json" i]), [role="button"]:has([title$=".json" i])';
   const observed = await page.locator(selector).evaluateAll((elements, selector) => elements.map((element, index) => {
     const el = element as HTMLElement;
     const aria = el.getAttribute("aria-label") || "";
@@ -2467,7 +2467,9 @@ async function findChatFiles(page: Page, messages: ScrapedMessage[]): Promise<Ch
       }
       node = node.parentElement;
     }
-    const label = [download, aria, title, text].find((value) => /\.[A-Za-z\d]{1,10}(?:$|\s)/.test(value)) ||
+    const jsonLabel = [download,title,aria,text].map(value=>value.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,"").trim()).find(value=>/\.json$/i.test(value));
+    if (/^(?:Remove|Uploading)\s/i.test(aria)) return null;
+    const label = jsonLabel || [download, aria, title, text].find((value) => /\.[A-Za-z\d]{1,10}(?:$|\s)/.test(value)) ||
       [aria, title, text, download].find(Boolean) || href || "file";
     return { index, selector, aria, messageId: messageId.toLowerCase() || null,
       messageOrder, label: label.replace(/^Open\s+Download\s+/i, "").replace(/^Open\s+preview\s+of\s+/i, "").replace(/^Open\s+/i, "").trim().slice(0, 300),
@@ -2891,7 +2893,8 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
       if(exactOnly){
         const same=await locator.evaluate((el,{id,label})=>{
           let owner="";for(let node:Element|null=el;node&&!owner;node=node.parentElement){const raw=node.getAttribute("data-chatgpt-search-message-ids")||node.getAttribute("data-dil-message-id")||node.getAttribute("data-dil-source-message-id")||node.getAttribute("data-chatgpt-selection-message-id")||node.getAttribute("data-message-id")||"";owner=raw.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i)?.[0]||"";}
-          const name=(el.getAttribute("download")||el.getAttribute("aria-label")||el.getAttribute("title")||el.textContent||"").replace(/^(?:Open Download |Open preview of |Preview |Download |Open )/i,"").trim();
+          const normalize=(value:string)=>value.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,"").trim();
+          const name=/\.json$/i.test(label)?[el.getAttribute("download"),el.getAttribute("title"),el.getAttribute("aria-label"),el.querySelector('[title$=".json" i]')?.getAttribute("title"),el.textContent].map(value=>normalize(value||"")).find(value=>/\.json$/i.test(value)):normalize(el.getAttribute("download")||el.getAttribute("aria-label")||el.getAttribute("title")||el.textContent||"");
           return owner.toLowerCase()===id&&name===label;
         },{id:file.messageId,label:file.label}).catch(()=>false);
         if(!same)throw new Error("Sent attachment changed before download");
