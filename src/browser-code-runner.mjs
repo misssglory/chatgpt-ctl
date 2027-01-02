@@ -820,23 +820,32 @@ export function installCodeRunnerButtons(theme = {}) {
       throw new Error('ChatGPT editor rejected insertion; existing draft preserved');
   };
   // JSON attachments use the same local-only file controls as run outputs.
-  const isJsonFile=name=>/\.json$/i.test(name);
+  const isJsonFile=name=>/\.(?:json|jsonl|ndjson)$/i.test(name);
+  const isJsonLinesFile=name=>/\.(?:jsonl|ndjson)$/i.test(name);
   const isPastedTextFile=name=>/^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$/i.test(name);
   const isJsonCandidate=name=>isJsonFile(name)||isPastedTextFile(name);
   const jsonLimit=8*1024*1024,jsonPreviewLimit=4096;
-  const validPastedJson=text=>{if(typeof text!=='string'||text.length>jsonLimit||!/^\s*[\[{]/.test(text)||new TextEncoder().encode(text).length>jsonLimit)return false;try{JSON.parse(text.replace(/^\uFEFF/,''));return true;}catch{return false;}};
+  const jsonContentFormat=(text,structuredOnly=true)=>{
+    if(typeof text!=='string'||text.length>jsonLimit||new TextEncoder().encode(text).length>jsonLimit)return null;
+    text=text.replace(/^\uFEFF/,'');const structured=value=>value!==null&&typeof value==='object';
+    try{const value=JSON.parse(text);return !structuredOnly||structured(value)?'json':null;}catch{}
+    const records=text.split(/\r\n|\n|\r/).filter(line=>line.trim());if(records.length<2)return null;
+    let hasStructure=false;try{for(const line of records)hasStructure=structured(JSON.parse(line))||hasStructure;}catch{return null;}
+    return !structuredOnly||hasStructure?'jsonl':null;
+  };
+  const validPastedJson=text=>!!jsonContentFormat(text);
   const jsonCardSelector='.group\\/composer-attachment,.group\\/resource-card,[data-testid*="attachment-card"],[data-testid*="file-card"],[data-testid="file-attachment"]';
   const jsonControlSelector='button[aria-label],button[title],button[data-testid*="file"],button[data-testid*="attachment"],button:has([title$=".json" i]),button:has([title*="pasted text" i]),button:has([title]),a[href],a[download],[role="link"],[role="button"][aria-label],[role="button"][title],[role="button"]:has([title$=".json" i]),[role="button"]:has([title*="pasted text" i]),[role="button"]:has([title])';
-  const jsonCandidateSelector='[aria-label$=".json" i],[title$=".json" i],[download$=".json" i],[aria-label*="pasted text" i],[title*="pasted text" i],[download*="pasted text" i],'+jsonCardSelector;
+  const jsonCandidateSelector='[aria-label$=".json" i],[title$=".json" i],[download$=".json" i],[aria-label$=".jsonl" i],[title$=".jsonl" i],[download$=".jsonl" i],[aria-label$=".ndjson" i],[title$=".ndjson" i],[download$=".ndjson" i],[aria-label*="pasted text" i],[title*="pasted text" i],[download*="pasted text" i],'+jsonCardSelector;
   let jsonDraftUrl=location.href,pendingJsonPaste=null;
-  const jsonDrafts=new Map(),jsonStats=new Map(),draftFileBytes=new Map(),jsonSeen=new WeakSet(),jsonCards=new WeakMap();
-  const syncJsonDraft=()=>{if(jsonDraftUrl!==location.href){jsonDraftUrl=location.href;jsonDrafts.clear();jsonStats.clear();draftFileBytes.clear();pendingJsonPaste=null;}};
+  const jsonDrafts=new Map(),jsonStats=new Map(),nonJsonPasted=new Set(),draftFileBytes=new Map(),jsonSeen=new WeakSet(),jsonCards=new WeakMap();
+  const syncJsonDraft=()=>{if(jsonDraftUrl!==location.href){jsonDraftUrl=location.href;jsonDrafts.clear();jsonStats.clear();nonJsonPasted.clear();draftFileBytes.clear();pendingJsonPaste=null;}};
   const jsonKey=file=>(file.messageId||'draft')+'|'+file.label;
   const jsonCounts=text=>({bytes:new TextEncoder().encode(text).length,characters:text.length,words:words(text),lines:lines(text),preview:text.slice(0,jsonPreviewLimit)});
   const jsonSize=stats=>stats.bytes.toLocaleString()+' B ['+stats.characters+'C '+stats.words+'W '+stats.lines+'L]';
   const jsonLabel=(el,includeAll=false)=>{
     if(!el)return '';
-    for(const raw of [el.getAttribute('download'),el.getAttribute('title'),el.getAttribute('aria-label'),el.querySelector?.(includeAll?'[title]':'[title$=".json" i],[title*="pasted text" i]')?.getAttribute('title'),el.matches(jsonControlSelector)?el.textContent:null]){
+    for(const raw of [el.getAttribute('download'),el.getAttribute('title'),el.getAttribute('aria-label'),el.querySelector?.(includeAll?'[title]':'[title$=".json" i],[title$=".jsonl" i],[title$=".ndjson" i],[title*="pasted text" i]')?.getAttribute('title'),el.matches(jsonControlSelector)?el.textContent:null]){
       const label=String(raw||'').trim().replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,'').trim();
       if((isJsonCandidate(label)||includeAll&&(/\.[\w-]{1,16}$/i.test(label)||el.hasAttribute?.('download')||/^(?:Remove |Open preview of |Open Download |Open file |Open attachment )/i.test(String(raw||''))))&&!label.includes('\n')&&label.length<=300)return label;
     }
@@ -1000,7 +1009,7 @@ export function installCodeRunnerButtons(theme = {}) {
   };
   let jsonOverlay=null,jsonOpenRevision=0,jsonReadBusy=false;
   const closeJsonOverlay=()=>{jsonOpenRevision++;if(jsonOverlay?.open)jsonOverlay.close();else {jsonOverlay?.remove();jsonOverlay=null;}};
-  const openJsonInspector=async file=>{
+  const openJsonInspector=async (file,fallbackNative=false)=>{
     if(jsonReadBusy)return;
     closeJsonOverlay();
     const revision=jsonOpenRevision,url=location.href,dialog=document.createElement('dialog');dialog.className='ctl-json-overlay';dialog.dataset.chatgptCtlLocalUi='';dialog.setAttribute('aria-label','JSON attachment inspector');
@@ -1019,14 +1028,15 @@ export function installCodeRunnerButtons(theme = {}) {
       jsonReadBusy=true;
       let raw;try{raw=await readJsonAttachment(file,url);}finally{jsonReadBusy=false;}
       if(disposed||location.href!==url||revision!==jsonOpenRevision){cleanup();return;}
-      dialog.showModal();
       if(new TextEncoder().encode(raw).length>jsonLimit)throw new Error('JSON exceeds 8 MiB inspector limit');
-      if(!isJsonFile(file.label)&&!validPastedJson(raw))throw new Error('File is not a valid JSON object or array');
+      const format=jsonContentFormat(raw,!isJsonFile(file.label));if(!format)throw new Error('File is not valid JSON or JSONL');
+      dialog.showModal();
       const stats=jsonCounts(raw);jsonStats.set(jsonKey(file),stats);size.textContent=jsonSize(stats);schedule();
       w.__ctlLoadMonaco?.();
       const api=w.__ctlMonaco,treeApi=w.__ctlJsonTree;
       if(!api?.editor||!treeApi)throw new Error('Local Monaco bundle unavailable. Use the native preview.');
-      const tree=treeApi.parseJsonTree(raw);
+      const tree=treeApi.parseJsonTree(raw,{lineDelimited:isJsonLinesFile(file.label)});
+      if(tree.format==='jsonl')title.textContent=file.label+' · JSONL ('+tree.recordCount+' records)';
       let folded=tree.count>5000?treeApi.jsonFoldSet(tree,2):new Set(),projection;
       try{projection=treeApi.projectJsonTree(tree,folded);}catch{folded=treeApi.jsonFoldSet(tree,1);projection=treeApi.projectJsonTree(tree,folded);}
       model=api.editor.createModel(projection.text,'json');
@@ -1044,7 +1054,7 @@ export function installCodeRunnerButtons(theme = {}) {
         if(location.href!==url||disposed)return;
         // A modal blocks focus outside itself. Close before inserting the exact
         // projected text through the normal ProseMirror insertion pipeline.
-        const text=projection.text;dialog.close();try{insertExactOutput(text,'');}
+        const text=projection.insertText??projection.text;dialog.close();try{insertExactOutput(text,'');}
         catch(error){console.warn('[ctl JSON insert]',error);showRestoreProgress(String(error?.message||error),0,0,true);}
       });
       const paint=()=>{
@@ -1057,16 +1067,23 @@ export function installCodeRunnerButtons(theme = {}) {
             hoverMessage:{value:row.bytes.toLocaleString()+' original bytes'}
           }};
         }));
-        insert.textContent='Insert raw · '+jsonSize(projection);
+        insert.textContent=(tree.format==='jsonl'?'Insert raw JSONL · ':'Insert raw · ')+jsonSize(projection);
         insert.disabled=projection.characters>1000000;
         insert.title=insert.disabled?'Collapse more branches to fit the 1,000,000-character composer limit':'Insert the displayed JSON without a code fence';
-        status.textContent='Click a left gutter arrow or size bar to fold · Original subtree sizes · Folded values become explicit [collapsed …] strings';
+        status.textContent=(tree.format==='jsonl'?'Tree shows records as an array; insertion preserves one JSON record per line · ':'')+'Click a left gutter arrow or size bar to fold · Original subtree sizes · Folded values become explicit [collapsed …] strings';
       };
       const toggle=line=>{const row=projection.rows.find(row=>row.line===line&&row.expandable);if(!row)return;const next=new Set(folded);if(next.has(row.id))next.delete(row.id);else next.add(row.id);apply(next);};
       editor.onMouseDown(event=>{const type=event.target.type,types=api.editor.MouseTargetType;if([types.GUTTER_GLYPH_MARGIN,types.GUTTER_LINE_DECORATIONS,types.GUTTER_LINE_NUMBERS].includes(type))toggle(event.target.position?.lineNumber);});
       editor.onKeyDown(event=>{if(event.altKey&&event.keyCode===api.KeyCode.Enter){event.preventDefault();toggle(editor.getPosition()?.lineNumber);}});
       paint();
-    }catch(error){if(!disposed&&location.href===url&&revision===jsonOpenRevision){if(!dialog.open)dialog.showModal();status.textContent=String(error?.message||error);}else cleanup();}
+    }catch(error){if(!disposed&&location.href===url&&revision===jsonOpenRevision){
+      if(fallbackNative&&String(error?.message||error).includes('File is not valid JSON or JSONL')){
+        nonJsonPasted.add(jsonKey(file));if(dialog.open)dialog.close();cleanup();
+        jsonReadBusy=true;try{file.control.click();}finally{jsonReadBusy=false;}
+        return;
+      }
+      if(!dialog.open)dialog.showModal();status.textContent=String(error?.message||error);
+    }else cleanup();}
   };
   const decorateJsonAttachments=()=>{
     syncJsonDraft();resolvePendingJsonPaste();
@@ -1104,9 +1121,11 @@ export function installCodeRunnerButtons(theme = {}) {
     }
   };
   window.addEventListener('click',event=>{
-    if(jsonReadBusy||w.__ctlNativeFileRetrieval||event.altKey||event.ctrlKey||event.metaKey)return;
-    const file=jsonAttachment(event.target);if(!file||file.surface?.dataset.ctlAttachmentReady==='false')return;
-    event.preventDefault();event.stopImmediatePropagation();void openJsonInspector(file);
+    if(jsonReadBusy||w.__ctlNativeFileRetrieval||event.altKey||event.ctrlKey||event.metaKey||jsonRemove(event.target?.closest?.('button')))return;
+    const known=jsonAttachment(event.target),possible=known?null:jsonCardOf(event.target,true);
+    const probe=possible?.messageId&&isPastedTextFile(possible.label)&&!nonJsonPasted.has(jsonKey(possible))?possible:null;
+    const file=known||probe;if(!file||file.surface?.dataset.ctlAttachmentReady==='false')return;
+    event.preventDefault();event.stopImmediatePropagation();void openJsonInspector(file,!!probe);
   },true);
   let outputMenu=null,outputMenuRevision=0,outputMenuBusy=false;
   const hideOutputMenu=()=>{outputMenuRevision++;if(outputMenu)outputMenu.hidden=true;};

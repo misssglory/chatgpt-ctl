@@ -50,5 +50,22 @@ with sync_playwright() as p:
     }''',large)
     page.wait_for_function('(raw)=>document.querySelector("#pasted-json .ctl-attachment-command")?.textContent===raw.slice(0,4096)',arg=large)
     assert page.locator('#pasted-json .ctl-attachment-size').inner_text().find(str(len(large)))>=0
+    # Already-sent, previously unclassified JSONL pasted text: a normal left click
+    # should probe the exact file and open the inspector, not the native preview.
+    records='\n'.join(['{"schema":"hydra_pool_page_diagnostic_v1"}']+['{"row_number":'+str(i)+'}' for i in range(1,5)])
+    page.evaluate('''(raw)=>{
+      window.__chatgptCtlReadJsonFile=async(req)=>{window.jsonlRequest=req;return raw;};
+      const card=document.createElement('span');card.id='old-jsonl';card.className='group/resource-card';
+      card.style.cssText='display:inline-block;width:180px;height:120px';
+      card.innerHTML='<button type="button" aria-label="Open preview of Pasted text(20270102-132846).txt" style="width:100%;height:100%">Open</button>';
+      card.querySelector('button').onclick=()=>window.nativeJsonlPreview=true;
+      document.querySelector('[data-message-id]').append(card);
+    }''',records)
+    page.locator('#old-jsonl button').click()
+    page.wait_for_selector('.ctl-json-overlay[open]')
+    page.wait_for_function('(raw)=>document.querySelector("#old-jsonl .ctl-attachment-command")?.textContent===raw',arg=records)
+    assert page.evaluate('window.jsonlRequest.label')=='Pasted text(20270102-132846).txt'
+    assert not page.evaluate('Boolean(window.nativeJsonlPreview)')
+    page.get_by_role('button',name='Close',exact=True).click()
     browser.close()
 print('JSON attachment shape, raw preview, exact sent-file identity and native Remove passed')

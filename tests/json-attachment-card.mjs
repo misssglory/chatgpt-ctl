@@ -15,7 +15,7 @@ function fixture({draft=true,labels=['payload.json','Remove payload.json'],known
   let controls=makeControls(labels);
   const document={querySelectorAll:()=>controls};
   const scope={contains:el=>draft&&el===card};
-  const api=new Function('location','document','draftScope','words','lines','theme',source.slice(start,end)+'\nreturn {jsonCardOf,collectJsonCards,uniqueJsonDraft,jsonCounts,validPastedJson,captureJsonPaste,resolvePendingJsonPaste,jsonStats,draftFileBytes};')({href:'https://chatgpt.com/c/test'},document,()=>scope,text=>(text.match(/\S+/g)||[]).length,text=>text.split('\n').length,{drive_share_enabled:false});
+  const api=new Function('location','document','draftScope','words','lines','theme',source.slice(start,end)+'\nreturn {jsonCardOf,collectJsonCards,uniqueJsonDraft,jsonCounts,validPastedJson,captureJsonPaste,resolvePendingJsonPaste,jsonStats,draftFileBytes,jsonContentFormat};')({href:'https://chatgpt.com/c/test'},document,()=>scope,text=>(text.match(/\S+/g)||[]).length,text=>text.split('\n').length,{drive_share_enabled:false});
   return {api,get controls(){return controls;},setLabels(labels){controls=makeControls(labels);}};
 }
 const normal=fixture();
@@ -79,3 +79,18 @@ assert.equal(decode(utf8.slice(0,2),'head',true),'a');
 assert.equal(decode(utf8.slice(2),'tail',true),'z');
 assert.throws(()=>decode(new Uint8Array([0,1,2]),'head',false),/Binary file/);
 console.log('regular file identity and UTF-8 excerpt boundaries passed');
+
+const ndjson='{"schema":"hydra_pool_page_diagnostic_v1","exported_rows":4}\n'+[1,2,3,4].map(row_number=>JSON.stringify({row_number,row:{pool:'sample',swap_fee_stats:{86400:{gross_fee_usd:0}}}})).join('\n');
+const pastedSequence=fixture({labels:[]});
+pastedSequence.api.captureJsonPaste(ndjson);
+pastedSequence.setLabels([pastedLabel,'Remove '+pastedLabel]);
+pastedSequence.api.resolvePendingJsonPaste();
+assert.equal(pastedSequence.api.collectJsonCards().length,1,'newline-separated objects are recognized as pasted JSONL');
+assert.equal(pastedSequence.api.jsonContentFormat(ndjson),'jsonl');
+assert.equal(pastedSequence.api.jsonStats.get('draft|'+pastedLabel).preview,ndjson);
+assert.equal(fixture({labels:['records.jsonl','Remove records.jsonl']}).api.collectJsonCards().length,1);
+assert.equal(fixture({labels:['records.ndjson','Remove records.ndjson']}).api.collectJsonCards().length,1);
+assert.equal(pastedSequence.api.validPastedJson('{"a":1}\ninvalid text'),false);
+assert.match(source,/openJsonInspector\(file,!!probe\)/);
+assert.match(source,/projection\.insertText\?\?projection\.text/);
+console.log('NDJSON native attachment detection and inspector dispatch passed');
