@@ -513,7 +513,7 @@ export function installCodeRunnerButtons(theme = {}) {
   let draftRevision=0, preparedSelection=null, draftExpected=[];
   const filePattern=/^(run_[a-zA-Z0-9_-]+)-(stdout|stderr|output)(?:\(\d+(?:-\d+)?\))?\.txt$/;
   const canonicalFile=n=>n.replace(/\(\d+(?:-\d+)?\)(?=\.txt$)/, "");
-  const draftScope=()=>composer()?.closest('[data-chatgpt-composer],[data-codex-composer-root],form');
+  const draftScope=()=>{const editor=composer();return editor?.closest('[data-chatgpt-composer],[data-codex-composer-root]')||editor?.closest('form');};
   const draftFiles=()=>[...(draftScope()?.querySelectorAll('button[aria-label^="Remove "]')||[])].map(e=>e.getAttribute('aria-label').slice(7));
   // Capture the same File objects selected for native uploads, in small chunks.
   // Never delay the drop/change/paste event, and never accept a local path.
@@ -598,7 +598,7 @@ export function installCodeRunnerButtons(theme = {}) {
         if([...userIds()].some(id=>!initial.has(id))){
           const present=draftFiles().map(driveName);
           const removed=names.filter(name=>!present.includes(name));
-          for(const name of removed){draftFileBytes.delete(name);jsonDrafts.delete(name);jsonStats.delete('draft|'+name);regularStats.delete('draft|'+name);}
+          for(const name of removed){stagedNativeFiles.delete(name);nativeAdopted.delete(name);draftFileBytes.delete(name);jsonDrafts.delete(name);jsonStats.delete('draft|'+name);regularStats.delete('draft|'+name);}
           if(theme.drive_share_enabled&&typeof w.__chatgptCtlDriveForgetFiles==='function')await w.__chatgptCtlDriveForgetFiles({pageUrl:url,names:removed});return;
         }
       }
@@ -767,7 +767,7 @@ export function installCodeRunnerButtons(theme = {}) {
         if(!button)return;
         delayed=null;idleSince=0;readySince=0;
       }
-      resolvePendingJsonPaste();const initial=userIds(),driveNames=draftFiles().map(driveName),jsonBeforeSend=snapshotJsonSend();replaying=true;button.click();replaying=false;forgetDriveAfterSend(url,driveNames,initial);void cacheSentJson(url,initial,jsonBeforeSend);
+      resolveNativeDraftFiles();resolvePendingJsonPaste();const initial=userIds(),driveNames=draftFiles().map(driveName),jsonBeforeSend=snapshotJsonSend();replaying=true;button.click();replaying=false;forgetDriveAfterSend(url,driveNames,initial);void cacheSentJson(url,initial,jsonBeforeSend);
       if(zip){zipStatusRevision++;zipStatusPending=false;zipBusy=true;zipRemaining=retries;zipActiveForce=forceRetries;setZipValue(0);await w.__chatgptCtlBrowserZip({action:'start',previous:zip.previous,retries,forceRetries});zipPollAt=0;}
       // Acknowledge only after a new user turn is observed and native draft files disappear.
       if(prepared?.selection.length){for(let i=0;i<120&&location.href===url;i++){await new Promise(r=>setTimeout(r,250));if([...userIds()].some(id=>!initial.has(id))&&!draftFiles().some(n=>filePattern.test(n))){await Promise.all([...selectionSaves.values()]);if(prepared.revision!==draftRevision)break;await w.__chatgptCtlConsumeCodeOutputs(prepared);invalidateHistory();for(const item of prepared.selection){const view=runViews.get(item.runId);if(view)for(const stream of ['stdout','stderr'])setShareSelected(view[stream].share,false,stream);}break;}}}
@@ -854,6 +854,7 @@ export function installCodeRunnerButtons(theme = {}) {
   const jsonControlSelector='button[aria-label],button[title],button[data-testid*="file"],button[data-testid*="attachment"],button:has([title$=".json" i]),button:has([title*="pasted text" i]),button:has([title]),a[href],a[download],[role="link"],[role="button"][aria-label],[role="button"][title],[role="button"]:has([title$=".json" i]),[role="button"]:has([title*="pasted text" i]),[role="button"]:has([title])';
   const jsonCandidateSelector='[aria-label$=".json" i],[title$=".json" i],[download$=".json" i],[aria-label$=".jsonl" i],[title$=".jsonl" i],[download$=".jsonl" i],[aria-label$=".ndjson" i],[title$=".ndjson" i],[download$=".ndjson" i],[aria-label*="pasted text" i],[title*="pasted text" i],[download*="pasted text" i],'+jsonCardSelector;
   let jsonDraftUrl=location.href,pendingJsonPaste=null;
+  const NativeAttachmentFile=File,stagedNativeFiles=new Map(),nativeAdopted=new Map();let lastPasteAt=0,lastPasteText='';
   const jsonDrafts=new Map(),jsonStats=new Map(),regularStats=new Map(),nonJsonPasted=new Set(),draftFileBytes=new Map(),jsonSeen=new WeakSet(),jsonCards=new WeakMap(),syntheticPastes=new WeakSet();
   const sentFileBytes=new Map(),sentFileLinks=new Map();let sentBytesTotal=0;
   const sentCacheKey=file=>previewChatId(location.href)+'|'+jsonKey(file);
@@ -865,7 +866,7 @@ export function installCodeRunnerButtons(theme = {}) {
   };
   const draftDriveLinks=new Map();
   const attachmentCacheKey='chatgpt-ctl:sent-attachment-previews-v1';let restoredPreviewUrl='';
-  const syncJsonDraft=()=>{if(jsonDraftUrl!==location.href){jsonDraftUrl=location.href;jsonDrafts.clear();jsonStats.clear();regularStats.clear();nonJsonPasted.clear();draftFileBytes.clear();pendingJsonPaste=null;}restoreSentPreviews();};
+  const syncJsonDraft=()=>{if(jsonDraftUrl!==location.href){jsonDraftUrl=location.href;jsonDrafts.clear();jsonStats.clear();regularStats.clear();nonJsonPasted.clear();draftFileBytes.clear();stagedNativeFiles.clear();nativeAdopted.clear();lastPasteAt=0;lastPasteText='';pendingJsonPaste=null;}restoreSentPreviews();};
   const jsonKey=file=>(file.messageId||'draft')+'|'+file.label;
   // Persist only bounded, message-owned preview metadata in this tab. The
   // full attachment is always retrieved from its exact native file control.
@@ -946,6 +947,26 @@ export function installCodeRunnerButtons(theme = {}) {
   // without dispatching a File input change. Capture only valid structured
   // JSON in the actual composer paste event, then correlate with one new card.
   // Never rename the native file or alter the original paste/send operation.
+  // A native long-paste conversion may create/upload a File without emitting
+  // a file-input event. Stage only named Pasted text Files in the live composer;
+  // adopt one only after an exact, unique draft card appears.
+  const stageNativePastedFile=(file,priority=1,source=file)=>{
+    if(!file||!isPastedTextFile(file.name)||file.size>jsonLimit)return;
+    syncJsonDraft();
+    const now=Date.now(),entry=stagedNativeFiles.get(file.name)||{url:location.href,expires:now+120000,items:[]};
+    entry.expires=now+120000;
+    const previous=entry.items.find(item=>item.source===source);
+    if(previous){if(priority>previous.priority){previous.priority=priority;previous.file=file;}}
+    else entry.items.push({file,priority,source});
+    if(entry.items.length>8)entry.items.splice(0,entry.items.length-8);
+    stagedNativeFiles.set(file.name,entry);
+    while(stagedNativeFiles.size>32)stagedNativeFiles.delete(stagedNativeFiles.keys().next().value);
+  };
+  const stagedFileFor=label=>{
+    const entry=stagedNativeFiles.get(label);if(!entry||entry.url!==location.href||entry.expires<Date.now())return null;
+    const priority=Math.max(...entry.items.map(item=>item.priority)),best=entry.items.filter(item=>item.priority===priority);
+    return best.length===1?best[0].file:null;
+  };
   const resolvePendingJsonPaste=()=>{
     if(!pendingJsonPaste)return;
     const pending=pendingJsonPaste;
@@ -955,8 +976,8 @@ export function installCodeRunnerButtons(theme = {}) {
     if(fresh.length!==1||!uniqueJsonDraft(fresh[0].label))return;
     const {label}=fresh[0];pendingJsonPaste=null;
     // A real captured File is authoritative, never overwrite it with clipboard bytes.
-    if(draftFileBytes.has(label))return;
-    const file=new File([pending.text],label,{type:'text/plain'});
+    if(draftFileBytes.get(label))return;
+    const file=new NativeAttachmentFile([pending.text],label,{type:'text/plain'});
     draftFileBytes.set(label,file);syntheticPastes.add(file);
     const classified=validPastedJson(pending.text);if(classified)jsonDrafts.set(label,file);
     rememberFilePreview({label,messageId:null},jsonCounts(pending.text),classified);
@@ -964,18 +985,21 @@ export function installCodeRunnerButtons(theme = {}) {
   };
   const captureJsonPaste=text=>{
     syncJsonDraft();resolvePendingJsonPaste();
-    // Two unresolved paste operations make the association ambiguous.
-    if(pendingJsonPaste){pendingJsonPaste=null;return;}
     if(typeof text!=='string'||text.length<1||text.length>jsonLimit||new TextEncoder().encode(text).length>jsonLimit)return;
-    pendingJsonPaste={url:location.href,text,expires:Date.now()+15000,before:new Set(collectJsonCards(true).filter(file=>!file.messageId&&isPastedTextFile(file.label)).map(file=>file.label))};
+    if(lastPasteText===text&&Date.now()-lastPasteAt<300)return;
+    lastPasteAt=Date.now();lastPasteText=text;
+    // Two unresolved paste operations make the association ambiguous.
+    if(pendingJsonPaste){if(pendingJsonPaste.text===text)return;pendingJsonPaste=null;return;}
+    pendingJsonPaste={url:location.href,text,expires:Date.now()+120000,before:new Set(collectJsonCards(true).filter(file=>!file.messageId&&isPastedTextFile(file.label)).map(file=>file.label))};
   };
-  const rememberJsonFiles=files=>{
+  const rememberJsonFiles=(files,force=false)=>{
     syncJsonDraft();
     for(const file of files){
-      if(jsonSeen.has(file))continue;jsonSeen.add(file);
-      if(draftFileBytes.has(file.name)){
+      if(jsonSeen.has(file)&&!force)continue;jsonSeen.add(file);
+      if(!force&&draftFileBytes.has(file.name)){
         const old=draftFileBytes.get(file.name);
         if(old&&old.size===file.size&&old.lastModified===file.lastModified&&(w.__ctlJsonNativeTransfer||uniqueJsonDraft(file.name)))continue;
+        if(old&&nativeAdopted.get(file.name)===old&&uniqueJsonDraft(file.name))continue;
         if(!old||!syntheticPastes.has(old)){draftFileBytes.set(file.name,null);jsonDrafts.delete(file.name);jsonStats.delete('draft|'+file.name);regularStats.delete('draft|'+file.name);continue;}
       }
       draftFileBytes.set(file.name,file);
@@ -998,10 +1022,64 @@ export function installCodeRunnerButtons(theme = {}) {
       })();
     }
   };
+  const adoptNativeDraftFile=file=>{
+    if(file.messageId||!uniqueJsonDraft(file.label))return false;
+    const staged=stagedFileFor(file.label);if(!staged)return false;
+    const old=draftFileBytes.get(file.label);
+    // Native File bytes take precedence over a clipboard reconstruction.
+    if(old===staged)return true;
+    if(old&&!syntheticPastes.has(old)&&nativeAdopted.get(file.label)!==old)return false;
+    if(old){draftFileBytes.delete(file.label);jsonDrafts.delete(file.label);jsonStats.delete(jsonKey(file));regularStats.delete(jsonKey(file));}
+    rememberJsonFiles([staged],true);nativeAdopted.set(file.label,staged);
+    if(theme.drive_share_enabled)captureDriveFiles([staged]);
+    return draftFileBytes.get(file.label)===staged;
+  };
+  const resolveNativeDraftFiles=()=>{
+    for(const [name,entry] of stagedNativeFiles)if(entry.url!==location.href||entry.expires<Date.now())stagedNativeFiles.delete(name);
+    const files=collectJsonCards(true,true).filter(file=>!file.messageId);
+    const inputs=[...(draftScope()?.querySelectorAll('input[type="file"]')||[])];
+    const selected=inputs.flatMap(input=>Array.from(input.files||[]));
+    for(const file of files){
+      if(adoptNativeDraftFile(file)||draftFileBytes.get(file.label)||!uniqueJsonDraft(file.label))continue;
+      const matches=selected.filter(value=>value.name===file.label);
+      if(matches.length===1)rememberJsonFiles(matches,true);
+    }
+  };
+  // Preserve all browser File semantics via Reflect.construct. The only extra
+  // action is staging a locally generated Pasted text File while a composer
+  // exists. FormData covers applications that construct a Blob + filename.
+  const stageGenerated=(file,priority,source=file)=>{
+    const scope=draftScope();if(!scope||!isPastedTextFile(file?.name||''))return;
+    if(!scope.contains(document.activeElement)&&!pendingJsonPaste&&!uniqueJsonDraft(file.name))return;
+    stageNativePastedFile(file,priority,source);schedule();
+  };
+  try{
+    w.File=new Proxy(NativeAttachmentFile,{construct(target,args,newTarget){
+      const file=Reflect.construct(target,args,newTarget);
+      try{stageGenerated(file,1);}catch{}
+      return file;
+    }});
+    for(const method of ['append','set']){
+      const original=w.FormData?.prototype?.[method];if(typeof original!=='function')continue;
+      w.FormData.prototype[method]=function(...args){
+        const result=Reflect.apply(original,this,args);
+        try{
+          const [,value,filename]=args;
+          const name=typeof filename==='string'?filename:value instanceof NativeAttachmentFile?value.name:'';
+          if(composer()&&isPastedTextFile(name)&&value instanceof Blob&&value.size<=jsonLimit){
+            const file=value instanceof NativeAttachmentFile&&value.name===name?value:new NativeAttachmentFile([value],name,{type:value.type});
+            stageGenerated(file,2,value);
+          }
+        }catch{}
+        return result;
+      };
+    }
+  }catch{}
   w.__ctlRememberJsonFiles=rememberJsonFiles;
+  w.__ctlAttachmentDiagnostics=()=>collectJsonCards(true,true).map(file=>{const key=jsonKey(file),local=file.messageId?sentFileBytes.get(sentCacheKey(file)):draftFileBytes.get(file.label),stats=jsonStats.get(key)||regularStats.get(key);return {label:file.label,draft:!file.messageId,bytes:local?.size??stats?.bytes??null,classified:jsonStats.has(key)?'json':regularStats.has(key)?'regular':'unknown',source:local?(syntheticPastes.has(local)?'clipboard':nativeAdopted.get(file.label)===local?'native generated file':'captured file'):null,staged:!file.messageId&&!!stagedFileFor(file.label)};});
   document.addEventListener('click',event=>{
     const remove=event.target?.closest?.('button[aria-label^="Remove " i]');
-    if(remove&&draftScope()?.contains(remove)){syncJsonDraft();const name=jsonLabel(remove,true);draftFileBytes.delete(name);jsonDrafts.delete(name);jsonStats.delete('draft|'+name);regularStats.delete('draft|'+name);}
+    if(remove&&draftScope()?.contains(remove)){syncJsonDraft();const name=jsonLabel(remove,true);stagedNativeFiles.delete(name);nativeAdopted.delete(name);draftFileBytes.delete(name);jsonDrafts.delete(name);jsonStats.delete('draft|'+name);regularStats.delete('draft|'+name);}
   },true);
   // Capture native file input changes even when the file picker is mounted in a portal.
   // Never read arbitrary local paths; only File objects supplied by the page's picker/drop/paste.
@@ -1009,10 +1087,15 @@ export function installCodeRunnerButtons(theme = {}) {
     const input=event.target;
     if(input?.matches?.('input[type="file"]')&&(w.__ctlJsonNativeTransfer||event.isTrusted&&composer()))rememberJsonFiles(Array.from(input.files||[]));
   },true);
-  for(const type of ['drop','paste'])window.addEventListener(type,event=>{
-    if((event.isTrusted||w.__ctlJsonNativeTransfer)&&draftScope()?.contains(event.target)){
-      if(type==='paste')captureJsonPaste(event.clipboardData?.getData('text/plain')||'');
-      rememberJsonFiles(Array.from((event.dataTransfer||event.clipboardData)?.files||[]));schedule();
+  const composerTransfer=event=>{
+    const scope=draftScope(),editor=composer();if(!scope||!editor)return false;
+    return scope.contains(event.target)||event.composedPath?.().includes(editor)||event.type!=='drop'&&scope.contains(document.activeElement);
+  };
+  for(const type of ['drop','paste','beforeinput'])window.addEventListener(type,event=>{
+    if((event.isTrusted||w.__ctlJsonNativeTransfer)&&composerTransfer(event)&&(type!=='beforeinput'||event.inputType==='insertFromPaste')){
+      const transfer=event.clipboardData||event.dataTransfer;
+      if(type!=='drop')captureJsonPaste(transfer?.getData('text/plain')||event.data||'');
+      rememberJsonFiles(Array.from(transfer?.files||[]));schedule();
     }
   },true);
   const jsonAttachment=target=>{
@@ -1086,7 +1169,7 @@ export function installCodeRunnerButtons(theme = {}) {
     }
   };
   // The native send path is also used on a new chat or without output preparation.
-  const snapshotNativeSend=()=>{if(replaying||sending||w.__ctlBackendSend)return;resolvePendingJsonPaste();const snapshot=snapshotJsonSend();if(snapshot.size)void cacheSentJson(location.href,userIds(),snapshot);};
+  const snapshotNativeSend=()=>{if(replaying||sending||w.__ctlBackendSend)return;resolveNativeDraftFiles();resolvePendingJsonPaste();const snapshot=snapshotJsonSend();if(snapshot.size)void cacheSentJson(location.href,userIds(),snapshot);};
   window.addEventListener('click',event=>{const button=event.target?.closest?.(sendSelector);if(button&&!button.disabled&&button.getAttribute('aria-disabled')!=='true'&&draftScope()?.contains(button)&&!(typeof w.__chatgptCtlPrepareCodeOutputs==='function'&&(theme.drive_share_enabled||previewChatId(location.href))))snapshotNativeSend();},true);
   window.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.ctrlKey&&!event.altKey&&!event.metaKey&&!event.isComposing&&composer()?.contains(event.target)&&!(typeof w.__chatgptCtlPrepareCodeOutputs==='function'&&(theme.drive_share_enabled||previewChatId(location.href))))snapshotNativeSend();},true);
   const readJsonAttachment=async(file,url)=>{
@@ -1099,8 +1182,7 @@ export function installCodeRunnerButtons(theme = {}) {
       if(typeof w.__chatgptCtlReadJsonFile!=='function')throw new Error('JSON attachment reader unavailable');
       return w.__chatgptCtlReadJsonFile({pageUrl:url,messageId:file.messageId,label:file.label});
     }
-    const local=jsonDrafts.get(file.label)||draftFileBytes.get(file.label);
-    if(!local||!uniqueJsonDraft(file.label))throw new Error('JSON draft bytes unavailable or ambiguous. Reattach the original file, or use its native preview.');
+    const local=await draftFileFor(file);
     if(local.size>jsonLimit)throw new Error('JSON exceeds 8 MiB inspector limit');
     return new TextDecoder('utf-8',{fatal:true}).decode(await local.arrayBuffer());
   };
@@ -1204,7 +1286,7 @@ export function installCodeRunnerButtons(theme = {}) {
           if(!result||typeof result!=='object')throw new Error('Attachment metadata unavailable');
           if(typeof result.base64==='string'){
             const bytes=Uint8Array.from(atob(result.base64),c=>c.charCodeAt(0));
-            if(bytes.length===result.size)rememberSentBytes(file,new File([bytes],file.label));
+            if(bytes.length===result.size)rememberSentBytes(file,new NativeAttachmentFile([bytes],file.label));
           }
           if(jsonStats.has(jsonKey(file))||regularStats.has(jsonKey(file)))return;
           rememberFilePreview(file,{bytes:result.size,preview:result.text||nativePreviewText(file)||'Binary file · open native preview',characters:result.characters,words:result.words,lines:result.lines},Boolean(result.format)||isJsonFile(file.label));
@@ -1214,7 +1296,7 @@ export function installCodeRunnerButtons(theme = {}) {
     },900);
   };
   const decorateJsonAttachments=()=>{
-    syncJsonDraft();resolvePendingJsonPaste();
+    syncJsonDraft();resolveNativeDraftFiles();resolvePendingJsonPaste();
     // Discover native controls independently from our visual card, then apply
     // a single idempotent layout on every render. Recycled native DOM never
     // inherits a different attachment's preview.
@@ -1260,7 +1342,7 @@ export function installCodeRunnerButtons(theme = {}) {
       let meta=surface.querySelector(':scope > .ctl-attachment-meta');
       if(!meta){meta=document.createElement('span');meta.className='ctl-attachment-meta';meta.dataset.chatgptCtlLocalUi='';surface.append(meta);}
       const stats=jsonStats.get(key)||regularStats.get(key),local=file.messageId?sentFileBytes.get(sentCacheKey(file)):draftFileBytes.get(file.label);
-      const sizes=stats?jsonSize(stats):local?local.size.toLocaleString()+' B':metadataFailures.has(sentCacheKey(file))?'Size unavailable · retry via menu':file.messageId?'Reading file size…':'Waiting for native file bytes…';
+      const sizes=stats?jsonSize(stats):local?local.size.toLocaleString()+' B':metadataFailures.has(sentCacheKey(file))?'Size unavailable · retry via menu':file.messageId?'Reading file size…':pendingJsonPaste||stagedFileFor(file.label)?'Capturing pasted file…':'File bytes not captured · click to inspect';
       const preview=stats?.preview??(local?'Reading file…':nativePreviewText(file)|| (json?'Click to inspect and load preview':'Open native preview · right-click for head/tail'));
       const signature=JSON.stringify([file.label,sizes,preview,json]);
       if(meta.dataset.key!==signature){
@@ -1277,8 +1359,8 @@ export function installCodeRunnerButtons(theme = {}) {
   };
   window.addEventListener('click',event=>{
     if(jsonReadBusy||w.__ctlNativeFileRetrieval||event.altKey||event.ctrlKey||event.metaKey||jsonRemove(event.target?.closest?.('button')))return;
-    const known=jsonAttachment(event.target),possible=known?null:jsonCardOf(event.target,true);
-    const probe=possible?.messageId&&isPastedTextFile(possible.label)&&!nonJsonPasted.has(jsonKey(possible))&&!regularStats.has(jsonKey(possible))?possible:null;
+    const known=jsonAttachment(event.target),possible=known?null:(jsonCardOf(event.target,true,true)||jsonCards.get(event.target?.closest?.('[data-ctl-regular-attachment]')));
+    const probe=possible&&isPastedTextFile(possible.label)&&!nonJsonPasted.has(jsonKey(possible))&&!regularStats.has(jsonKey(possible))?possible:null;
     const file=known||probe;if(!file||file.surface?.dataset.ctlAttachmentReady==='false')return;
     event.preventDefault();event.stopImmediatePropagation();void openJsonInspector(file,!!probe);
   },true);
@@ -1371,10 +1453,26 @@ export function installCodeRunnerButtons(theme = {}) {
     if(text.includes('\0'))throw new Error('Binary file: raw text excerpt is unavailable');
     return text;
   };
-  const draftFileFor=file=>{
-    const local=draftFileBytes.get(file.label)||jsonDrafts.get(file.label);
-    if(!local||!uniqueJsonDraft(file.label))throw new Error('Draft bytes unavailable or ambiguous. Reattach the original file.');
-    return local;
+    const draftFileFor=async file=>{
+    syncJsonDraft();resolveNativeDraftFiles();resolvePendingJsonPaste();
+    if(!uniqueJsonDraft(file.label))throw new Error('Draft attachment is ambiguous or has been removed.');
+    let local=draftFileBytes.get(file.label)||jsonDrafts.get(file.label);
+    if(local)return local;
+    // A native file input can still contain the original File after the
+    // watcher was installed. Only inspect inputs inside the current composer.
+    const inputs=[...(draftScope()?.querySelectorAll('input[type="file"]')||[])];
+    const matches=inputs.flatMap(input=>Array.from(input.files||[])).filter(value=>value.name===file.label);
+    if(matches.length===1){rememberJsonFiles(matches,true);local=draftFileBytes.get(file.label);if(local)return local;}
+    // An explicit native blob download on this very card is another exact
+    // byte source, not a reconstruction from the truncated card preview.
+    const url=location.href,card=collectJsonCards(true,true).find(value=>!value.messageId&&value.label===file.label);
+    const links=[...(card?.card?.querySelectorAll('a[download][href^="blob:"]')||[])].filter(link=>link.getAttribute('download')===file.label);
+    if(links.length===1){
+      const response=await fetch(links[0].href);if(!response.ok)throw new Error('Native draft download failed');
+      const blob=await response.blob();if(location.href!==url||!uniqueJsonDraft(file.label))throw new Error('Draft attachment changed');
+      local=new NativeAttachmentFile([blob],file.label,{type:blob.type});rememberJsonFiles([local],true);return local;
+    }
+    throw new Error('Original draft bytes were not captured. Remove this attachment and paste or attach the original again. No message needs to be sent.');
   };
   const readFileExcerpt=async(file,url,mode)=>{
     const captured=file.messageId?sentFileBytes.get(sentCacheKey(file)):null;
@@ -1392,7 +1490,7 @@ export function installCodeRunnerButtons(theme = {}) {
       }
       return result.text;
     }
-    const local=draftFileFor(file),start=mode==='tail'?Math.max(0,local.size-excerptLimit):0;
+    const local=await draftFileFor(file),start=mode==='tail'?Math.max(0,local.size-excerptLimit):0;
     return decodeFileExcerpt(await local.slice(start,mode==='head'?excerptLimit:local.size).arrayBuffer(),mode,local.size>excerptLimit);
   };
   const shareFileAttachment=async(file,url)=>{
@@ -1414,7 +1512,7 @@ export function installCodeRunnerButtons(theme = {}) {
     if(!uniqueJsonDraft(file.label))throw new Error('Draft attachment is ambiguous');
     const resolve=async()=>{await Promise.all([...driveCaptures].filter(job=>job.url===url&&job.name===file.label).map(job=>job.pending));if(location.href!==url)throw new Error('Conversation changed');const result=await w.__chatgptCtlDriveDraftLinks({pageUrl:url,names:[file.label]});return result.links?.find(link=>link.name===file.label);};
     let result=await resolve();
-    if(!result){captureDriveFiles([draftFileFor(file)],true);result=await resolve();}
+    if(!result){captureDriveFiles([await draftFileFor(file)],true);result=await resolve();}
     if(!result)throw new Error('Drive link unavailable; check gshare configuration');
     return result;
   };
