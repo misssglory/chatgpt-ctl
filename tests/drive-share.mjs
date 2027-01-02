@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import {tmpdir} from 'node:os';
+import {mkdtemp, mkdir, writeFile, readFile, rm} from 'node:fs/promises';
+import {createDriveShare,driveShareConfig,parseGshare,driveLeaf,driveDraftResults} from '../src/drive-share.mjs';
+
+const cfg=driveShareConfig(undefined,'/etc/ctl/config.toml','/home/user');
+assert.equal(cfg.enabled,false);
+assert.equal(cfg.directory,'/home/user/GoogleDrive');
+assert.equal(driveShareConfig({directory:'relative'},'/etc/ctl/config.toml','/home/user').directory,'/etc/ctl/relative');
+assert.throws(()=>driveShareConfig({enabled:'true'},'/etc/ctl/config.toml'),/boolean/);
+const url='https://drive.google.com/file/d/13qHFsMhKAESgMwE-xIj6CU5uwOloiOTr/view?usp=drivesdk';
+const sample='Public read-only access until 2027-01-02T01:28:11.291126+03:00\n'+url+'\n';
+assert.deepEqual(parseGshare(sample,Date.parse('2027-01-01T22:00:00Z')),{url,expiresAt:Date.parse('2027-01-02T01:28:11.291126+03:00')});
+assert.throws(()=>parseGshare(sample,Date.parse('2027-01-03T00:00:00Z')),/expired/);
+assert.throws(()=>parseGshare('https://drive.google.com.evil.test/file/d/x/view'),/exactly one/);
+assert.throws(()=>parseGshare(url+'\nhttps://drive.google.com/file/d/other/view'),/exactly one/);
+assert.equal(driveLeaf('../../name.txt'),'name.txt');
+assert.throws(()=>driveLeaf('..'),/Invalid/);
+assert.deepEqual(driveDraftResults(['a.txt','b.txt','b.txt'],[{name:'a.txt'},{name:'b.txt'},{name:'removed.txt'}]),[{name:'a.txt'}]);
+
+const root=await mkdtemp(path.join(tmpdir(),'ctl-drive-test-'));
+try{
+  const directory=path.join(root,'mount');await mkdir(directory);
+  const local1=path.join(root,'one'),local2=path.join(root,'two');await mkdir(local1);await mkdir(local2);
+  const file1=path.join(local1,'a.txt'),file2=path.join(local2,'a.txt');await writeFile(file1,'first');await writeFile(file2,'second');
+  let active=0,peak=0;const calls=[];
+  const invoke=async argv=>{
+    assert.equal(argv.length,2);assert.equal(argv[0],'gshare');assert.ok(argv[1].startsWith(directory+'/chatgpt-ctl/'));
+    active++;peak=Math.max(peak,active);calls.push(argv);
+    await new Promise(r=>setTimeout(r,10));active--;
+    return {code:0,stdout:'Public read-only access until '+new Date(Date.now()+3600000).toISOString()+'\n'+url};
+  };
+  const enabled={...cfg,directory,enabled:true};
+  const service=createDriveShare(enabled,invoke);
+  const first=service.shareFile('chat','one',file1);
+  const again=service.shareFile('chat','one',file1);
+  assert.equal(first,again,'coalesce in-flight jobs');
+  assert.equal((await first).url,url);
+  await service.shareFile('chat','one',file1);assert.equal(calls.length,1,'reuse valid URL');
+  await service.shareFile('chat','two',file2);
+  assert.notEqual(calls[0][1],calls[1][1],'same names never overwrite');
+  assert.equal(await readFile(calls[0][1],'utf8'),'first');
+  assert.equal(await readFile(calls[1][1],'utf8'),'second');
+  await Promise.all(Array.from({length:9},(_,i)=>service.share('chat','parallel'+i,'file.txt',dest=>writeFile(dest,String(i)))));
+  assert.ok(peak<=3&&peak>1,'bounded parallelism');
+  await assert.rejects(createDriveShare({...enabled,enabled:false},invoke).shareFile('chat','x',file1),/disabled/);
+  await assert.rejects(createDriveShare({...enabled,directory:path.join(root,'unmounted')},invoke).shareFile('chat','x',file1));
+  assert.equal(calls.length,11);
+}finally{await rm(root,{recursive:true,force:true});}
+const index=await readFile(new URL('../src/index.ts',import.meta.url),'utf8');
+const browser=await readFile(new URL('../src/browser-code-runner.mjs',import.meta.url),'utf8');
+assert.match(index,/driveService\.shareFile\(chatId,"build:"\+logFile,logFile\)/);
+assert.match(index,/shareRunOutput\(run,variant\)/);
+assert.match(index,/await attachComposerFiles\(page,files,false\)/);
+assert.match(index,/retrieveFileFromControl\(page,file,dir,true\)/);
+assert.match(index,/await \(window as any\).__ctlDriveFlushDraftLinks\?\.\(\)/);
+assert.match(browser,/if\(!theme\.drive_share_enabled\|\|w\.__ctlDriveNativeTransfer/);
+assert.match(browser,/const links=.*current\.filter\(name=>name===link\.name\)\.length===1/);
+assert.match(browser,/await flushPending\(\);await w\.__ctlDriveFlushDraftLinks/);
+console.log('Drive config, gshare output, bounded queue, copy isolation and integration checks passed');

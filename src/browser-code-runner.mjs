@@ -465,6 +465,91 @@ export function installCodeRunnerButtons(theme = {}) {
   const canonicalFile=n=>n.replace(/\(\d+(?:-\d+)?\)(?=\.txt$)/, "");
   const draftScope=()=>composer()?.closest('[data-chatgpt-composer],[data-codex-composer-root],form');
   const draftFiles=()=>[...(draftScope()?.querySelectorAll('button[aria-label^="Remove "]')||[])].map(e=>e.getAttribute('aria-label').slice(7));
+  // Capture the same File objects selected for native uploads, in small chunks.
+  // Never delay the drop/change/paste event, and never accept a local path.
+  const driveCaptures=new Set();
+  const driveSeen=new WeakSet();
+  const driveName=name=>filePattern.test(name)?canonicalFile(name):name;
+  const captureDriveFiles=files=>{
+    if(!theme.drive_share_enabled||w.__ctlDriveNativeTransfer||typeof w.__chatgptCtlDriveCapture!=='function')return;
+    const url=location.href;
+    for(const file of files){
+      if(driveSeen.has(file))continue;driveSeen.add(file);
+      if(file.size>theme.drive_share_max_bytes){console.warn('[ctl drive] browser file exceeds configured limit:',file.name);continue;}
+      const token=crypto.randomUUID();
+      const send=(action,extra={})=>w.__chatgptCtlDriveCapture({action,pageUrl:url,token,...extra});
+      const job={url,name:file.name,pending:null};
+      job.pending=(async()=>{
+        try{
+          await send('begin',{name:file.name,size:file.size});
+          for(let offset=0;offset<file.size;offset+=192*1024){
+            if(location.href!==url)throw new Error('Conversation changed');
+            const data=new Uint8Array(await file.slice(offset,offset+192*1024).arrayBuffer());
+            let raw='';for(let i=0;i<data.length;i+=8192)raw+=String.fromCharCode(...data.subarray(i,i+8192));
+            await send('chunk',{offset,data:btoa(raw)});
+          }
+          await send('finish');
+        }catch(error){console.warn('[ctl drive] capture failed:',file.name,String(error));await send('abort').catch(()=>{});}
+      })().finally(()=>driveCaptures.delete(job));
+      driveCaptures.add(job);
+    }
+  };
+  if(theme.drive_share_enabled){
+    let attachIntent=0;
+    document.addEventListener('click',event=>{if(event.isTrusted&&event.target?.closest?.('button[aria-label*="Attach" i],button[data-testid*="attach" i],button[data-testid*="upload" i]')&&composer())attachIntent=Date.now();},true);
+    document.addEventListener('change',event=>{
+      const input=event.target;
+      if(event.isTrusted&&input?.matches?.('input[type="file"]')&&(draftScope()?.contains(input)||(input.matches('input[aria-label="Attach files" i]')||Date.now()-attachIntent<120000)&&composer()))
+        captureDriveFiles(Array.from(input.files||[]));
+    },true);
+    for(const type of ['drop','paste'])document.addEventListener(type,event=>{
+      if(!event.isTrusted||!draftScope()?.contains(event.target))return;
+      captureDriveFiles(Array.from((event.dataTransfer||event.clipboardData)?.files||[]));
+    },true);
+    document.addEventListener('click',event=>{
+      const button=event.target?.closest?.('button[aria-label^="Remove "]');
+      if(!button||!draftScope()?.contains(button)||typeof w.__chatgptCtlDriveForgetFiles!=='function')return;
+      void w.__chatgptCtlDriveForgetFiles({pageUrl:location.href,names:[driveName(button.getAttribute('aria-label').slice(7))]}).catch(()=>{});
+    },true);
+  }
+  let driveFlush=null,driveFlushUrl='';
+  w.__ctlDriveFlushDraftLinks=async()=>{
+    if(!theme.drive_share_enabled||typeof w.__chatgptCtlDriveDraftLinks!=='function')return;
+    const url=location.href;
+    if(driveFlush&&driveFlushUrl===url)return driveFlush;
+    driveFlushUrl=url;
+    const task=(async()=>{
+      let timer;
+      try{
+        await Promise.race([Promise.all([...driveCaptures].filter(job=>job.url===url).map(job=>job.pending)),new Promise(r=>{timer=setTimeout(r,theme.drive_share_wait_ms??45000);})]);
+        if(location.href!==url)return;
+        const names=draftFiles().map(driveName);
+        if(!names.length)return;
+        const result=await w.__chatgptCtlDriveDraftLinks({pageUrl:url,names});
+        if(location.href!==url)return;
+        // Recheck the still-attached names; an upload may have been removed
+        // while gshare was waiting. Never include a duplicate/ambiguous name.
+        const current=draftFiles().map(driveName),existing=composer()?.textContent||'';
+        const links=(result.links||[]).filter(link=>current.filter(name=>name===link.name).length===1&&!existing.includes(link.url));
+        if(links.length)appendToComposer('Google Drive (temporary public read-only links):\n'+links.map(link=>'- '+link.name+': '+link.url+(link.expiresAt?' (expires '+new Date(link.expiresAt).toISOString()+')':'')).join('\n'));
+        if(result.errors?.length){console.warn('[ctl drive] links unavailable; native files kept:',result.errors);showRestoreProgress('Drive links unavailable; files kept',0,0,true);}
+      }catch(error){console.warn('[ctl drive] sharing failed; native files kept:',String(error));showRestoreProgress('Drive sharing failed; files kept',0,0,true);}
+      finally{clearTimeout(timer);}
+    })().finally(()=>{if(driveFlush===task)driveFlush=null;});
+    driveFlush=task;return task;
+  };
+  const forgetDriveAfterSend=(url,names,initial)=>{
+    if(!theme.drive_share_enabled||!names.length||typeof w.__chatgptCtlDriveForgetFiles!=='function')return;
+    void (async()=>{
+      for(let i=0;i<120&&location.href===url;i++){
+        await new Promise(r=>setTimeout(r,250));
+        if([...userIds()].some(id=>!initial.has(id))){
+          const present=draftFiles().map(driveName);
+          await w.__chatgptCtlDriveForgetFiles({pageUrl:url,names:names.filter(name=>!present.includes(name))});return;
+        }
+      }
+    })().catch(()=>{});
+  };
   const selectedRows=rows=>rows.map(r=>({runId:r.runId,stdout:!!r.includeStdout,stderr:!!r.includeStderr})).filter(r=>r.stdout||r.stderr);
   const expectedFiles=rows=>rows.flatMap(r=>{const streams=['stdout','stderr'].filter(k=>r[k==='stdout'?'includeStdout':'includeStderr']&&r[k]?.bytes>0);return streams.length&&(theme.always_attach_files!==false||streams.reduce((n,k)=>n+r[k].bytes,0)>12000)?[`${r.runId}-${streams.length===2?'output':streams[0]}.txt`]:[];});
   const readyDraftFiles=()=>[...(draftScope()?.querySelectorAll('button[aria-label^="Remove "]')||[])].filter(b=>!b.parentElement?.querySelector('[role="progressbar"]')).map(b=>canonicalFile(b.getAttribute('aria-label').slice(7)));
@@ -609,7 +694,7 @@ export function installCodeRunnerButtons(theme = {}) {
   async function submitWithOutputs(deferredItem=null){
     if(sending)return;sending=true;const backendSend=!!w.__ctlBackendSend;
     try{
-      await flushPending();const prepared=preparedSelection;preparedSelection=null;
+      await flushPending();await w.__ctlDriveFlushDraftLinks?.();const prepared=preparedSelection;preparedSelection=null;
       const url=location.href;
       const deadline=Date.now()+45000;
       let button;
@@ -617,7 +702,7 @@ export function installCodeRunnerButtons(theme = {}) {
       if(!button||location.href!==url)throw new Error('Send button unavailable');
       if(prepared&&prepared.revision!==draftRevision)throw new Error('Output selection changed; press Send again');
       const retries=backendSend?0:zipRetries;const forceRetries=zipForceRetries;
-      const zip= retries>0 && typeof w.__chatgptCtlBrowserZip==='function' ? await w.__chatgptCtlBrowserZip({action:'prepare'}) : null;
+      const zip= retries>0 && /\/(?:c|local)\/[0-9a-f-]{36}/i.test(location.pathname) && typeof w.__chatgptCtlBrowserZip==='function' ? await w.__chatgptCtlBrowserZip({action:'prepare'}) : null;
       if(location.href!==url)throw new Error('Conversation changed before send');
       if(deferredItem){
         if(delayed!==deferredItem||deferredItem.suspended||deferredItem.blocked||w.__ctlBackendSend)return;
@@ -627,14 +712,14 @@ export function installCodeRunnerButtons(theme = {}) {
         if(!button)return;
         delayed=null;idleSince=0;readySince=0;
       }
-      const initial=userIds();replaying=true;button.click();replaying=false;
+      const initial=userIds(),driveNames=draftFiles().map(driveName);replaying=true;button.click();replaying=false;forgetDriveAfterSend(url,driveNames,initial);
       if(zip){zipStatusRevision++;zipStatusPending=false;zipBusy=true;zipRemaining=retries;zipActiveForce=forceRetries;setZipValue(0);await w.__chatgptCtlBrowserZip({action:'start',previous:zip.previous,retries,forceRetries});zipPollAt=0;}
       // Acknowledge only after a new user turn is observed and native draft files disappear.
       if(prepared?.selection.length){for(let i=0;i<120&&location.href===url;i++){await new Promise(r=>setTimeout(r,250));if([...userIds()].some(id=>!initial.has(id))&&!draftFiles().some(n=>filePattern.test(n))){await Promise.all([...selectionSaves.values()]);if(prepared.revision!==draftRevision)break;await w.__chatgptCtlConsumeCodeOutputs(prepared);invalidateHistory();for(const item of prepared.selection){const view=runViews.get(item.runId);if(view)for(const stream of ['stdout','stderr'])setShareSelected(view[stream].share,false,stream);}break;}}}
     }catch(error){console.error('[ctl outputs] send failed',error);showRestoreProgress('Output attachment/send failed',0,0,true);}finally{replaying=false;sending=false;draftSignature='';scheduleDraft();}
   }
-  document.addEventListener('click',event=>{const button=event.target?.closest?.(sendSelector);if(!button||replaying||!draftScope()?.contains(button)||typeof w.__chatgptCtlPrepareCodeOutputs!=='function'||!/\/(?:c|local)\/[0-9a-f-]{36}/i.test(location.pathname))return;event.preventDefault();event.stopImmediatePropagation();void submitWithOutputs();},true);
-  document.addEventListener('keydown',event=>{if(event.key!=='Enter'||event.shiftKey||event.ctrlKey||event.altKey||event.metaKey||event.isComposing||replaying||typeof w.__chatgptCtlPrepareCodeOutputs!=='function'||!composer()?.contains(event.target)||!/\/(?:c|local)\/[0-9a-f-]{36}/i.test(location.pathname))return;event.preventDefault();event.stopImmediatePropagation();void submitWithOutputs();},true);
+  document.addEventListener('click',event=>{const button=event.target?.closest?.(sendSelector);if(!button||replaying||!draftScope()?.contains(button)||typeof w.__chatgptCtlPrepareCodeOutputs!=='function'||(!theme.drive_share_enabled&&!/\/(?:c|local)\/[0-9a-f-]{36}/i.test(location.pathname)))return;event.preventDefault();event.stopImmediatePropagation();void submitWithOutputs();},true);
+  document.addEventListener('keydown',event=>{if(event.key!=='Enter'||event.shiftKey||event.ctrlKey||event.altKey||event.metaKey||event.isComposing||replaying||typeof w.__chatgptCtlPrepareCodeOutputs!=='function'||!composer()?.contains(event.target)||(!theme.drive_share_enabled&&!/\/(?:c|local)\/[0-9a-f-]{36}/i.test(location.pathname)))return;event.preventDefault();event.stopImmediatePropagation();void submitWithOutputs();},true);
   let jumpRevision=0;
   async function jumpOutput(run,stream){
     const token=++jumpRevision,url=location.href;
@@ -651,7 +736,8 @@ export function installCodeRunnerButtons(theme = {}) {
       showRestoreProgress('Source code block not found',0,0,true);
     }finally{if(token===jumpRevision)w.__ctlOutputNavigationSearching=false;}
   }
-  const attachmentInfo=button=>{const label=button.getAttribute('aria-label')||'';const m=filePattern.exec(label.replace(/^(Remove |Uploading |Open preview of )/,''));if(!m||metadataUrl!==location.href)return null;const run=metadataCache?.find(r=>r.runId===m[1]);return run?{run,stream:m[2],remove:label.startsWith('Remove ')}:null;};
+  const attachmentLabel=el=>{const raw=el.getAttribute('download')||el.getAttribute('aria-label')||el.getAttribute('title')||el.textContent||'';return raw.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Preview |Download |Open )/i,'').trim();};
+  const attachmentInfo=button=>{const label=button.getAttribute('aria-label')||'';const m=filePattern.exec(attachmentLabel(button));if(!m||metadataUrl!==location.href)return null;const run=metadataCache?.find(r=>r.runId===m[1]);return run?{run,stream:m[2],remove:label.startsWith('Remove ')}:null;};
 
   // Retrieve exact text on demand; 160 KB preview APIs are intentionally NOT used for copy/insert.
   const outputStatsCache=new Map(),outputStatsPending=new Map();
@@ -724,12 +810,21 @@ export function installCodeRunnerButtons(theme = {}) {
       ['Insert attachment as SQL','sql',stream],
       ['Insert attachment as Python','python',stream],
     ];
+    if(typeof w.__chatgptCtlShareCodeOutput==='function')actions.push(['Copy Google Drive link','drive-copy',stream],['Insert Google Drive link','drive-insert',stream]);
     for(const [name,mode,channel] of actions){
       const button=document.createElement('button');button.type='button';button.setAttribute('role','menuitem');button.textContent=name;outputMenu.append(button);
       button.addEventListener('click',async e=>{
         e.preventDefault();e.stopPropagation();
         if(actionPending||!current())return;actionPending=true;button.disabled=true;button.textContent='Reading exact output…';
         try{
+          if(mode.startsWith('drive-')){
+            button.textContent='Creating Drive link…';
+            const result=await w.__chatgptCtlShareCodeOutput(runId,channel);
+            if(!current())return;
+            if(mode==='drive-copy')await navigator.clipboard.writeText(result.url);
+            else insertExactOutput(result.name+': '+result.url,'');
+            hideOutputMenu();return;
+          }
           const text=await exactOutput(runId,channel);
           if(!current())return;
           if(mode==='copy')await navigator.clipboard.writeText(text);
@@ -744,13 +839,57 @@ export function installCodeRunnerButtons(theme = {}) {
     outputMenu.style.left=Math.max(6,Math.min(event.clientX,innerWidth-rect.width-6))+'px';
     outputMenu.style.top=Math.max(6,Math.min(event.clientY,innerHeight-rect.height-6))+'px';
   };
+  // Sent attachments are not composer cards. Use the actual message-owned
+  // controls, leaving ordinary text, URLs and native menus untouched.
+  const sentAttachment=target=>{
+    if(!target?.closest||target.closest('[data-chatgpt-ctl-local-ui],pre,code,[inert],[hidden]'))return null;
+    const control=target.closest('button[aria-label],a[href],[role="link"],[data-testid*="file"][role="button"]')||
+      target.closest('[data-testid*="attachment"],[data-testid*="file"]')?.querySelector('button[aria-label],a[href],[role="link"]');
+    if(!control||draftScope()?.contains(control))return null;
+    let messageId='';
+    for(let node=control;node&&!messageId;node=node.parentElement){
+      const raw=node.getAttribute('data-chatgpt-search-message-ids')||node.getAttribute('data-dil-message-id')||node.getAttribute('data-dil-source-message-id')||node.getAttribute('data-chatgpt-selection-message-id')||node.getAttribute('data-message-id')||'';
+      messageId=raw.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i)?.[0]||'';
+    }
+    const label=attachmentLabel(control);
+    const aria=control.getAttribute('aria-label')||'';
+    const explicit=/^(?:Open\s+(?:preview of|Download|file|attachment)|Preview|Download)\s+/i.test(aria)||control.hasAttribute('download')||/file|attachment|resource/i.test(control.getAttribute('data-testid')||'');
+    if(!messageId||!label||(!explicit&&!filePattern.test(label))||/^(?:file|download|preview)$/i.test(label))return null;
+    return {control,messageId,label};
+  };
+  const showSentFileMenu=(event,file)=>{
+    hideOutputMenu();
+    if(!outputMenu){outputMenu=document.createElement('div');outputMenu.id='ctl-output-context-menu';outputMenu.dataset.chatgptCtlLocalUi='';outputMenu.setAttribute('role','menu');document.body.append(outputMenu);}
+    const url=location.href,revision=outputMenuRevision;
+    const current=()=>url===location.href&&revision===outputMenuRevision;
+    outputMenu.replaceChildren();
+    const label=document.createElement('div');label.className='ctl-output-context-count';label.textContent=file.label;outputMenu.append(label);
+    let pending=false;
+    for(const [title,copy] of [['Copy Google Drive link',true],['Insert Google Drive link',false]]){
+      const button=document.createElement('button');button.type='button';button.setAttribute('role','menuitem');button.textContent=title;outputMenu.append(button);
+      button.addEventListener('click',async e=>{
+        e.preventDefault();e.stopPropagation();if(pending||!current())return;pending=true;button.disabled=true;button.textContent='Retrieving file and creating Drive link…';
+        try{
+          const result=await w.__chatgptCtlShareSentFile({pageUrl:url,messageId:file.messageId,label:file.label});
+          if(!current())return;
+          if(copy)await navigator.clipboard.writeText(result.url);else insertExactOutput(file.label+': '+result.url,'');
+          hideOutputMenu();
+        }catch(error){if(current())button.textContent=String(error?.message||error).slice(0,190);}
+        finally{pending=false;button.disabled=false;}
+      });
+    }
+    outputMenu.hidden=false;const rect=outputMenu.getBoundingClientRect();
+    outputMenu.style.left=Math.max(6,Math.min(event.clientX,innerWidth-rect.width-6))+'px';outputMenu.style.top=Math.max(6,Math.min(event.clientY,innerHeight-rect.height-6))+'px';
+  };
   window.addEventListener('contextmenu',event=>{
     const surface=event.target?.closest?.('[data-ctl-output-attachment="true"]');
-    if(!surface||surface.dataset.ctlAttachmentReady!=='true')return;
-    const button=[...surface.querySelectorAll('button[aria-label]')].find(el=>attachmentInfo(el)&&!attachmentInfo(el).remove);
+    const sent=sentAttachment(event.target);
+    if(surface&&surface.dataset.ctlAttachmentReady!=='true')return;
+    const button=surface?[...surface.querySelectorAll('button[aria-label]')].find(el=>attachmentInfo(el)&&!attachmentInfo(el).remove):sent?.control;
     const info=button&&attachmentInfo(button);
-    if(!info)return;
-    event.preventDefault();event.stopImmediatePropagation();showOutputMenu(event,info);
+    if(!info&&(!sent||typeof w.__chatgptCtlShareSentFile!=='function'))return;
+    event.preventDefault();event.stopImmediatePropagation();
+    if(info)showOutputMenu(event,info);else showSentFileMenu(event,sent);
   },true);
   window.addEventListener('pointerdown',event=>{if(outputMenu&&!outputMenu.contains(event.target))hideOutputMenu();},true);
   window.addEventListener('keydown',event=>{if(event.key==='Escape')hideOutputMenu();},true);
@@ -863,6 +1002,7 @@ export function installCodeRunnerButtons(theme = {}) {
     state.pendingRender=(state.pendingRender||'')+text;
     if(!state.renderTimer)state.renderTimer=setTimeout(()=>{state.renderTimer=null;const chunk=state.pendingRender;state.pendingRender='';state.count.textContent=counters(state.raw.replace(/\x1b\[[0-9;]*m/g,''));appendAnsi(state,chunk);},100);
   };
+  w.__ctlCodeDriveLink=(runId,link)=>{const entry=runViews.get(runId);if(!entry?.driveLink||!link?.url)return;entry.driveLink.href=link.url;entry.driveLink.hidden=false;entry.driveLink.title=link.expiresAt?'Expires '+new Date(link.expiresAt).toLocaleString():link.url;};
   const makeStreamPanel = (root, restored = false) => {
     let history = histories.get(root);
     if (!history || !history.host.isConnected) {
@@ -886,6 +1026,9 @@ export function installCodeRunnerButtons(theme = {}) {
     const include = document.createElement('button'); include.type='button'; include.className='stream-tab'; include.textContent='Put run'; include.disabled=true;
     tabs.append(include); panel.ctlIncludeButton=include;
     const copyOutput=document.createElement('button');copyOutput.type='button';copyOutput.className='stream-tab';copyOutput.textContent='⧉';copyOutput.title='Copy exact selected stdout/stderr';copyOutput.setAttribute('aria-label','Copy selected output');tabs.append(copyOutput);
+    const driveButton=document.createElement('button');driveButton.type='button';driveButton.className='stream-tab';driveButton.textContent='Drive link';driveButton.disabled=true;driveButton.title='Copy a temporary Google Drive link for this run';
+    const driveLink=document.createElement('a');driveLink.hidden=true;driveLink.textContent='Open Drive file';driveLink.target='_blank';driveLink.rel='noopener noreferrer';
+    if(typeof w.__chatgptCtlShareCodeOutput==='function')tabs.append(driveButton,driveLink);
     const states = {};
     const selectTab = (name) => {
       for (const stream of ['stdout', 'stderr']) {
@@ -930,7 +1073,8 @@ export function installCodeRunnerButtons(theme = {}) {
     }
     selectTab('stdout');
     history.host.append(panel); panel.ctlHistoryTab = historyTab;
-    const entry = {root,panel,summary,historyTab,include,...states}; history.items.push(entry);
+    const entry = {root,panel,summary,historyTab,include,driveButton,driveLink,...states}; history.items.push(entry);
+    driveButton.addEventListener('click',async e=>{e.preventDefault();e.stopPropagation();if(!entry.runId||driveButton.disabled)return;const url=location.href;driveButton.disabled=true;driveButton.textContent='Sharing…';try{const result=await w.__chatgptCtlShareCodeOutput(entry.runId,'output');if(url!==location.href)return;await navigator.clipboard.writeText(result.url);driveButton.textContent='Copied ✓';driveButton.title=result.url;driveLink.href=result.url;driveLink.hidden=false;}catch(error){driveButton.textContent='Drive link';driveButton.title=String(error);}finally{driveButton.disabled=false;}});
     copyOutput.addEventListener('click',async e=>{e.preventDefault();e.stopPropagation();const stream=states.stderr.pre.hidden?'stdout':'stderr';try{const text=entry.runId&&!activeRuns.has(entry.runId)?await exactOutput(entry.runId,stream):states[stream].raw;await navigator.clipboard.writeText(text);copyOutput.textContent='✓';setTimeout(()=>{if(copyOutput.isConnected)copyOutput.textContent='⧉';},900);}catch(error){copyOutput.title=String(error);console.error('[ctl copy output]',error);}});
     const activate = () => {const old=history.active;if(old&&old!==entry){old.panel.hidden=true;old.historyTab.setAttribute('aria-selected','false');}history.active=entry;entry.panel.hidden=false;entry.historyTab.setAttribute('aria-selected','true');};
     entry.reveal=()=>{history.manual=true;activate();panel.open=true;entry.requestPreview?.();};
@@ -941,7 +1085,7 @@ export function installCodeRunnerButtons(theme = {}) {
     return entry;
   };
   const bindRunSelection = (runId, live, stdout, stderr) => {
-    live.include.disabled=false;
+    live.include.disabled=false;if(live.driveButton)live.driveButton.disabled=false;
     for (const stream of ['stdout','stderr']) {
       const button=live[stream].share;
       button.disabled=false;

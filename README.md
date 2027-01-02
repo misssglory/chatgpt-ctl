@@ -1999,3 +1999,42 @@ If the hook is added, removed, or its execution directory/Nix mode changes, the 
 ### Pull request cards
 
 The watcher indexes both normal GitHub PR links and rendered ChatGPT pull-request cards (the PR icon, `PR #number`, repository caption, and Open/View pull request button). It uses the same GitHub verification, deduplication, queue and Play controls for both formats. It does not click the card or trust its displayed status. Historical answers are indexed for manual Play; merely reopening one does not automatically run a hook.
+
+
+### Temporary Google Drive links for attachments
+
+Enable this explicitly in the watcher configuration, then restart the watcher:
+
+```toml
+[drive_share]
+enabled = true
+directory = "~/GoogleDrive"
+max_browser_file_bytes = 134217728
+send_wait_ms = 45000
+```
+
+The mount must already exist and `gshare` must be on the watcher's PATH. CTL
+saves uniquely named copies under `GoogleDrive/chatgpt-ctl/<chat-or-draft-id>/<artifact-id>/`
+and invokes `gshare "$PATH"` using an argument vector, with no shell interpolation.
+Access duration is controlled by gshare (e.g. its one-hour default). These are
+**public read-only links** until gshare revokes the permission; enabling this
+includes captured code output and build logs, which may contain secrets. Only
+enable it when this is appropriate. No automatic deletion of your Drive copies.
+
+Files attached by ctl or chosen/dropped/pasted into the active Chromium composer,
+selected code outputs, and failed-build log files are shared asynchronously in a
+bounded queue. Finished code runs also prepare their captured output independently
+of submitting a question. Before sending, currently attached files get a
+Google Drive link list appended to the question; native ChatGPT attachments stay
+intact. Sharing timeouts/failures do not stop the native submission. Browser
+capture has the configured byte limit and supports the native composer file events;
+files attached by another mechanism may not expose browser File objects.
+Unidentifiable/duplicate filenames are not guessed. Link creation is not a
+guarantee that the assistant will be able to access the link after expiration.
+
+Right-click previously sent run output files for the exact stdout/stderr stats,
+copy/insert raw outputs and full WCC transcript, or copy/insert the temporary
+Drive link. For other recognized sent file controls, the Drive menu can retrieve
+the exact message-owned attachment on explicit request. Already sent messages
+are never edited and historical files are not automatically republished.
+Run history also provides a Drive link copy button when sharing is enabled.
