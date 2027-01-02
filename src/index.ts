@@ -6,9 +6,11 @@ import { postgresSafeJson, postgresSafeText } from "./postgres-safe-json.mjs";
 import { recoverHookProgress } from "./hook-state-recovery.mjs";
 import { GENERATION_SCHEMA, generationEvidence, generationTransition, idleGenerationSample } from "./answer-generation.mjs";
 import { createStreamRetryTracker, terminalStreamErrorEvidence } from "./stream-error-retry.mjs";
+import { createDriveShare, driveShareConfig, driveLeaf, driveDraftResults, type DriveShareSettings, type DriveResult, type DriveShareConfig } from "./drive-share.mjs";
 import { PersistentShell } from "./persistent-shell.mjs";
 import { waitForShellHook } from "./shell-hook-gate.mjs";
 import { codeExecution, sqlSessionCommand, wccOutputTranscript } from "./code-execution.mjs";
+import { checkedExecutionTarget, shellMatchesExecutionTarget, type ExecutionTarget } from "./execution-target.mjs";
 import { parseWccConnections, wccConnectionChoice, wccSqlCommand, createWccConnectionQueue, type WccConnection } from "./wcc-connections.mjs";
 /**
  * chatgpt-history-watcher
@@ -35,7 +37,7 @@ import { zipTargetsAfterCursor, zipTargetIsAfterCursor } from "./zip-cursor.mjs"
 import { shouldMarkZipHandled } from "./historical-zip-eligibility.mjs";
 import { autoZipCandidates } from "./auto-zip-candidates.mjs";
 import { nextZipAutoRetry, pendingZipCandidates } from "./auto-zip-retry.mjs";
-import { buildAndMerge, pullLinks, failedPrRevision, changedPrRevision, type PrRevision } from "./pr-hook.mjs";
+import { buildAndMerge, pullLinks, failedPrRevision, changedPrRevision, prTurnEligibility, selectOpenPr, type PrRevision, type PrTurnEligibility } from "./pr-hook.mjs";
 import { freshZipCandidates } from "./fresh-zip-candidates.mjs";
 import { rememberCompletedAssistantZipMessages, eligibleLateZipMessageIds } from "./late-zip-eligibility.mjs";
 import { conversationLengthLimitPattern } from "./conversation-length-limit.mjs";
@@ -99,6 +101,7 @@ interface Config {
   downloads?: { directory?: string };
   outputs?: { always_attach_files?: boolean; prepare_on_selection?: boolean; open_previews?: boolean };
   snapshots?: { hotkey?: string; directory?: string };
+  drive_share?: DriveShareSettings;
   hooks?: { default_build_command?: string; failure_report_max_chars?: number };
 }
 
@@ -251,6 +254,7 @@ async function loadConfig(configPath: string): Promise<Config> {
   }
   normalizedNavigation(cfg.appearance?.navigation, cfg.snapshots?.hotkey);
   for (const key of ["always_attach_files", "prepare_on_selection", "open_previews"] as const) if (cfg.outputs?.[key] !== undefined && typeof cfg.outputs[key] !== "boolean") throw new Error(`outputs.${key} must be boolean`);
+  driveShareConfig(cfg.drive_share, configPath);
   normalizeSounds(cfg.sounds, configPath);
   if (cfg.favicon?.animate !== undefined && typeof cfg.favicon.animate !== "boolean") throw new Error("favicon.animate must be boolean");
   if (cfg.favicon?.interval_ms !== undefined && (!Number.isInteger(cfg.favicon.interval_ms) || cfg.favicon.interval_ms < 150 || cfg.favicon.interval_ms > 2000)) throw new Error("favicon.interval_ms must be 150..2000");
@@ -1582,6 +1586,37 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
          Boolean(activeTranscript?.contains(node)));
     });
 
+    // ChatGPT sometimes returns a rendered PR card instead of an <a href>.
+    // Read only the card's explicit repo/number metadata; never click its
+    // action or infer a PR from prose or a status badge. GitHub verifies state.
+    const collectPullLinks = (node: Element) => {
+      const excluded = 'pre,code,[data-chatgpt-ctl-local-ui]';
+      const links = Array.from(node.querySelectorAll<HTMLAnchorElement>('a[href*="/pull/"]'))
+        .filter(a => !a.closest(excluded)).map(a => a.href);
+      const cardSelector = '[data-d-component="card"]';
+      const cardExcluded = excluded + ',blockquote,[data-code-block="true"],[inert],[hidden],[aria-hidden="true"]';
+      const label = (el: Element) => (el.textContent || '').replace(/\s+/g, ' ').trim();
+      for (const card of Array.from(node.querySelectorAll(cardSelector))) {
+        if (card.closest(cardExcluded) || !card.getClientRects().length ||
+            getComputedStyle(card).visibility === 'hidden') continue;
+        // Nested cards cannot contribute metadata to their parent.
+        const own = (selector: string) => Array.from(card.querySelectorAll(selector))
+          .filter(el => el.closest(cardSelector) === card && !el.closest(excluded));
+        const visibleOwn = (selector: string) => own(selector).filter(el => !el.closest(cardExcluded));
+        if (!own('svg.lucide-git-pull-request').length ||
+            !visibleOwn('button[data-d-component="button"]').some(el => /^(?:open|view) pull request$/i.test(label(el)))) continue;
+        const captions = visibleOwn('[data-d-component="caption"]').map(label);
+        const numbers = captions.map(value => /^PR #([1-9]\d*)$/i.exec(value)).filter(Boolean);
+        const repos = captions.map(value => /^([a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+)(?=\s*(?:·|$))/i.exec(value)).filter(Boolean);
+        if (numbers.length !== 1 || repos.length !== 1) continue;
+        const repo = repos[0]?.[1], number = numbers[0]?.[1];
+        if (!repo || !number) continue;
+        if (repo.endsWith('/.') || repo.endsWith('/..')) continue;
+        links.push('https://github.com/' + repo + '/pull/' + number);
+      }
+      return links;
+    };
+
     let lastParsedNode: Element | undefined;
     for (const node of messageNodes) {
       if (!node.hasAttribute("data-chatgpt-search-message-ids") && node.closest("[data-chatgpt-search-message-ids]")) continue;
@@ -1682,8 +1717,7 @@ async function scrapeCurrentChat(page: Page): Promise<ScrapedChat | null> {
         role,
         content,
         sequence: seq++,
-        pullLinks: role === "assistant" ? Array.from(node.querySelectorAll<HTMLAnchorElement>('a[href*="/pull/"]'))
-          .filter(a => !a.closest('pre,code,[data-chatgpt-ctl-local-ui]')).map(a => a.href) : [],
+        pullLinks: role === "assistant" ? collectPullLinks(node) : [],
         ...(turnMatch ? { turnOrder: Number(turnMatch[1]) } : {}),
         ...(parentMatch && role === "assistant" ? {questionId:parentMatch[1]!.toLowerCase()} : {}),
         completed: !isStreaming,
@@ -2508,39 +2542,73 @@ async function indexPullRequests(sql: Sql, chat: ScrapedChat) {
   }
   if ((prChecks.get(chat.id) ?? 0) > Date.now()) return;
   prChecks.set(chat.id, Date.now()+30000);
-  const stale = await sql`SELECT url FROM chat_pull_requests WHERE chat_id=${chat.id}
-    AND state <> 'MERGED' AND (checked_at IS NULL OR checked_at < now()-interval '30 seconds')
-    GROUP BY url ORDER BY min(checked_at) NULLS FIRST LIMIT 10`;
+  const stale = await sql`SELECT p.url FROM chat_pull_requests p
+    LEFT JOIN messages m ON m.chat_id=p.chat_id AND m.id=p.message_id
+    WHERE p.chat_id=${chat.id} AND p.state <> 'MERGED' AND (p.checked_at IS NULL OR p.checked_at < now()-interval '30 seconds')
+    GROUP BY p.url ORDER BY min(p.checked_at) NULLS FIRST,max(m.sequence) DESC NULLS LAST LIMIT 10`;
   for (const {url} of stale) void refreshPrState(sql,chat.id,url);
 }
 
-const prObservations = new Map<string,PrRevision & {state:string; checked:number}>();
-async function refreshPrState(sql:Sql, id:string, url:string) {
-  const checked = Date.now();
-  try {
-    const result = await commandOutput(["gh","pr","view",url,"--json","state,headRefOid,isDraft"],undefined,undefined,15000);
-    if (result.code) throw new Error(result.stderr || "gh pr view failed");
-    const {state,headRefOid,isDraft} = JSON.parse(result.stdout);
-    if (!["OPEN","MERGED","CLOSED"].includes(state)) throw new Error("invalid PR state");
-    if (checked < (prObservations.get(id+url)?.checked ?? 0)) return;
-    prObservations.set(id+url,{state,headRefOid,isDraft,checked});
-    await sql`UPDATE chat_pull_requests SET state=${state}, checked_at=now()
-      WHERE chat_id=${id} AND url=${url} AND state <> 'MERGED'`;
-  } catch (error) {
-    log.warn(`[hook] status unavailable for ${url}: ${formatError(error)}`);
-    await sql`UPDATE chat_pull_requests SET checked_at=now(),state='UNKNOWN'
-      WHERE chat_id=${id} AND url=${url} AND state <> 'MERGED'`.catch(()=>{});
-  }
+type PrObservation = PrRevision & {state:string; checked:number};
+const prObservations = new Map<string,PrObservation>();
+const prStatusErrors = new Map<string,string>();
+const prStatusAttempts = new Map<string,number>();
+const prRefreshes = new Map<string,Promise<PrObservation|null>>();
+const prAutoNotice = new Map<string,string>();
+async function refreshPrState(sql:Sql, id:string, url:string):Promise<PrObservation|null> {
+  const key=id+url;
+  const inflight=prRefreshes.get(key);
+  if(inflight)return inflight;
+  const checked=Date.now();
+  prStatusAttempts.set(key,checked);
+  const task=(async()=>{
+    try {
+      const result = await commandOutput(["gh","pr","view",url,"--json","state,headRefOid,isDraft"],undefined,undefined,15000);
+      if (result.code) throw new Error(result.stderr || "gh pr view failed");
+      const {state,headRefOid,isDraft} = JSON.parse(result.stdout);
+      if (!["OPEN","MERGED","CLOSED"].includes(state) ||
+          (state==="OPEN" && (!/^[0-9a-f]{40}$/.test(headRefOid) || typeof isDraft!=="boolean")))
+        throw new Error("invalid PR status response");
+      await sql`UPDATE chat_pull_requests SET state=${state}, checked_at=now()
+        WHERE chat_id=${id} AND url=${url} AND state <> 'MERGED'`;
+      const observation:PrObservation={state,headRefOid:typeof headRefOid==="string"?headRefOid:"",isDraft:isDraft===true,checked};
+      prObservations.set(key,observation);
+      prStatusErrors.delete(key);
+      return observation;
+    } catch (error) {
+      const reason=formatError(error).slice(0,1000);
+      prStatusErrors.set(key,reason);
+      log.warn(`[hook] status unavailable for ${url}: ${reason}`);
+      // A transient gh failure is not evidence that an open/closed PR changed
+      // state. Remember the error and keep the last successful DB status.
+      await sql`UPDATE chat_pull_requests SET checked_at=now()
+        WHERE chat_id=${id} AND url=${url} AND state <> 'MERGED'`.catch(()=>{});
+      return null;
+    }
+  })();
+  prRefreshes.set(key,task);
+  try{return await task;}
+  finally{if(prRefreshes.get(key)===task)prRefreshes.delete(key);}
+}
+async function autoPrObservation(sql:Sql,id:string,url:string,minChecked=0):Promise<PrObservation|null>{
+  const key=id+url,observed=prObservations.get(key);
+  if(!prStatusErrors.has(key)&&observed&&observed.checked>=minChecked&&Date.now()-observed.checked<30000)return observed;
+  const inflight=prRefreshes.get(key);if(inflight)return inflight;
+  // Retry unresolved status without expiring the live assistant's eligibility.
+  if(Date.now()-(prStatusAttempts.get(key)??0)<5000)return null;
+  return refreshPrState(sql,id,url);
 }
 
 async function latestPrForHeader(sql:Sql,id:string) {
-  const rows = await sql`SELECT p.url,p.state,p.message_id FROM chat_pull_requests p
+  const rows = await sql`SELECT p.url,p.state,p.message_id,p.checked_at FROM chat_pull_requests p
     JOIN messages m ON m.id=p.message_id AND m.chat_id=p.chat_id
     WHERE p.chat_id=${id} AND NOT EXISTS (
       SELECT 1 FROM chatgpt_watcher_files f JOIN messages z ON z.id::text=f.message_id AND z.chat_id=f.chat_id
       WHERE f.chat_id=p.chat_id AND f.role='assistant' AND f.label ILIKE '%.zip' AND z.sequence>m.sequence)
-    ORDER BY m.sequence DESC, p.url DESC LIMIT 1`;
-  return rows[0] ?? null;
+    ORDER BY m.sequence DESC, CASE WHEN p.state IN ('MERGED','CLOSED') THEN 1 ELSE 0 END,
+      substring(p.url from '/pull/([0-9]+)$')::numeric DESC NULLS LAST,p.url DESC LIMIT 1`;
+  const row=rows[0] as {url:string;state:string;message_id:string;checked_at:Date|null}|undefined;
+  return row ? {...row,status_error:prStatusErrors.get(id+row.url)??null} : null;
 }
 
 const indexedFileSignatures = new Map<string, string>();
@@ -2786,7 +2854,7 @@ async function downloadFromChatFilesPanel(page: Page, filename: string, director
   }
 }
 
-async function retrieveFileFromControl(page: Page, file: ChatFile, directory: string): Promise<string> {
+async function retrieveFileFromControl(page: Page, file: ChatFile, directory: string, exactOnly = false): Promise<string> {
   const locator = page.locator(file.selector).nth(file.index);
   const previewSelectors = '[role="dialog"], [data-radix-dialog-content], [data-testid*="file-preview"], [data-testid*="preview-panel"]';
   const dialogsBefore = await page.locator(previewSelectors).filter({ visible: true }).count();
@@ -2801,6 +2869,10 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
   const downloadsBefore = await snapshotBrowserDownloads();
   let viewer = page;
   let previewOpened = false;
+  const nativeClick=async (target:typeof locator)=>{
+    await page.evaluate(()=>{(window as any).__ctlNativeFileRetrieval=true;});
+    try{await target.click({timeout:5000});}finally{await page.evaluate(()=>{(window as any).__ctlNativeFileRetrieval=false;}).catch(()=>{});}
+  };
   try {
     // Prefer the file-specific inline download link; a separate resource card
     // may open a preview rather than download and must not be treated as a
@@ -2813,9 +2885,19 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
     const hasDirect = await directLink.count() > 0;
     if (hasDirect) {
       log.debug(`[files] trying explicit download link for '${file.label}'`);
-      await directLink.click({ timeout: 5000 }).catch(error =>
+      await nativeClick(directLink).catch(error =>
         log.debug(`[files] inline download control click failed: ${String(error)}`));
-    } else await locator.click({ timeout: 5000 });
+    } else {
+      if(exactOnly){
+        const same=await locator.evaluate((el,{id,label})=>{
+          let owner="";for(let node:Element|null=el;node&&!owner;node=node.parentElement){const raw=node.getAttribute("data-chatgpt-search-message-ids")||node.getAttribute("data-dil-message-id")||node.getAttribute("data-dil-source-message-id")||node.getAttribute("data-chatgpt-selection-message-id")||node.getAttribute("data-message-id")||"";owner=raw.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i)?.[0]||"";}
+          const name=(el.getAttribute("download")||el.getAttribute("aria-label")||el.getAttribute("title")||el.textContent||"").replace(/^(?:Open Download |Open preview of |Preview |Download |Open )/i,"").trim();
+          return owner.toLowerCase()===id&&name===label;
+        },{id:file.messageId,label:file.label}).catch(()=>false);
+        if(!same)throw new Error("Sent attachment changed before download");
+      }
+      await nativeClick(locator);
+    }
     // First check downloads generated by the initial click. Do not assume a
     // download event must arrive within 1800 ms to be legitimate.
     let download = await collector.next(1100);
@@ -2893,6 +2975,7 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
       return existsSync(dest) ? path.join(directory, `${crypto.randomUUID().slice(0, 8)}-${filename}`) : dest;
     };
     const save = async (event: Download) => {
+      if(exactOnly&&fileNameForDownload(event.suggestedFilename()).toLowerCase()!==fileNameForDownload(file.label).toLowerCase())throw new Error("Sent attachment download filename differs from selected file");
       const target = chooseTarget(event.suggestedFilename() || file.label);
       await event.saveAs(target); // Wait for completed bytes, not just click.
       const info = await stat(target);
@@ -2901,7 +2984,7 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
       return target;
     };
     if (download) return await save(download);
-    const text = await readFilePreview(viewer, isPopup ? 0 : dialogsBefore, isPopup, file.label);
+    const text = exactOnly ? null : await readFilePreview(viewer, isPopup ? 0 : dialogsBefore, isPopup, file.label);
     if (text !== null) {
       // A late download still takes precedence over a text approximation.
       download = await collector.next(350);
@@ -3583,6 +3666,45 @@ async function downloadLastZip(page: Page, directory: string, _expectedAssistant
   }
 }
 
+let driveSettings: DriveShareConfig | undefined;
+let driveService: ReturnType<typeof createDriveShare> | undefined;
+type DriveDraftEntry = { name:string; key:string; source?:string; start:()=>Promise<DriveResult> };
+const driveDrafts = new WeakMap<Page,{url:string;scope:string;entries:Map<string,DriveDraftEntry>;captures:Map<string,string>}>();
+function driveDraft(page:Page) {
+  const url=page.url();let entry=driveDrafts.get(page);
+  if(!entry||entry.url!==url){entry={url,scope:normalizeUuid(url)??randomUUID(),entries:new Map(),captures:new Map()};driveDrafts.set(page,entry);}
+  return entry;
+}
+function registerDriveDraft(page:Page,entry:DriveDraftEntry) {
+  if(!driveService)return;
+  const draft=driveDraft(page);
+  if(draft.entries.get(entry.name)?.key===entry.key)return;
+  draft.entries.set(entry.name,entry);
+  void entry.start().catch(()=>{});
+}
+function shareLocalDraftFile(page:Page,file:string) {
+  const service=driveService;if(!service)return;
+  const draft=driveDraft(page),name=path.basename(file);
+  if(draft.entries.get(name)?.source===file)return;
+  const key=name.startsWith("build-"+draft.scope+"-")&&name.endsWith(".log")?"build:"+file:"local:"+randomUUID();
+  registerDriveDraft(page,{name,key,source:file,start:()=>service.shareFile(draft.scope,key,file)});
+}
+async function resolveDriveDraft(page:Page,names:string[]) {
+  const draft=driveDraft(page),links:DriveResult[]=[],errors:string[]=[];
+  const selected=driveDraftResults(names,[...draft.entries.values()]);
+  let done=false,timer:ReturnType<typeof setTimeout>|undefined;
+  await Promise.race([
+    Promise.all(selected.map(async entry=>{
+      try{const result=await entry.start();if(!done)links.push(result);}
+      catch{if(!done)errors.push(entry.name);}
+    })),
+    new Promise<void>(resolve=>{timer=setTimeout(resolve,driveSettings?.waitMs??45000);}),
+  ]);
+  done=true;if(timer)clearTimeout(timer);
+  for(const entry of selected)if(!links.some(link=>link.name===entry.name)&&!errors.includes(entry.name))errors.push(entry.name);
+  return page.isClosed()||page.url()!==draft.url?{links:[],errors:[]}:{links,errors};
+}
+
 async function sendInPage(page: Page, text: string, chatId?: string, files: string[] = [], submit = true): Promise<"confirmed" | "unconfirmed" | "draft"> {
   // This function operates on the watcher's existing page. Do not launch a
   // second browser context: `chatgpt-ctl send` must target the visible chat.
@@ -3612,6 +3734,7 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
     await page.evaluate(async () => {
       const flush = (window as any).__chatgptCtlFlushPendingCodeOutputs;
       if (typeof flush === "function") await flush();
+      await (window as any).__ctlDriveFlushDraftLinks?.();
     });
   }
   const sendButtonSelector = 'button[data-testid="send-button"], button[aria-label="Send message" i], button[aria-label="Send" i], button[data-composer-navigation-target="send"]';
@@ -3721,7 +3844,7 @@ async function sendInPage(page: Page, text: string, chatId?: string, files: stri
 
 // Codex exposes a drop target instead of a persistent file input. Use a
 // browser-created FileList so binary files keep their MIME type and bytes.
-async function attachComposerFiles(page: Page, files: string[]) {
+async function attachComposerFiles(page: Page, files: string[], shareDrive = true) {
   const url = page.url();
   const root = page.locator('[data-codex-composer-root]:visible,form[data-chatgpt-composer]:visible')
     .filter({has:page.locator('[data-composer-markdown]:visible,#prompt-textarea:visible')}).last();
@@ -3737,8 +3860,13 @@ async function attachComposerFiles(page: Page, files: string[]) {
   const input = scoped && (codex || await local.count()) ? local.first() :
     page.locator(selector).first();
   if (page.url() !== url) throw new Error("Attachment destination changed");
+  if(shareDrive)for(const file of missing)shareLocalDraftFile(page,file);
+  await page.evaluate(()=>{(window as any).__ctlJsonNativeTransfer=true;});
+  if(driveService)await page.evaluate(()=>{(window as any).__ctlDriveNativeTransfer=true;});
+  try {
   if (await input.count()) {
     await input.setInputFiles(missing);
+    await input.evaluate(el=>(window as any).__ctlRememberJsonFiles?.(Array.from((el as HTMLInputElement).files||[]))).catch(()=>{});
   } else if (codex) {
     // A temporary input lets Playwright load the actual files without copying
     // them into a base64 string or mutating the site's own controls.
@@ -3757,6 +3885,7 @@ async function attachComposerFiles(page: Page, files: string[]) {
         if(location.href!==expectedUrl || !target?.isConnected || !target.getClientRects().length)
           throw new Error("Codex attachment target unavailable");
         const dataTransfer=new DataTransfer();
+        (window as any).__ctlRememberJsonFiles?.(Array.from(input.files||[]));
         for(const file of Array.from(input.files || [])) dataTransfer.items.add(file);
         for(const type of ["dragenter","dragover","drop"])
           target.dispatchEvent(new DragEvent(type,{bubbles:true,cancelable:true,dataTransfer}));
@@ -3772,6 +3901,7 @@ async function attachComposerFiles(page: Page, files: string[]) {
     }
   }
   if(page.url()!==url) throw new Error("Attachment destination changed");
+  } finally {if(!page.isClosed())await page.evaluate(()=>{(window as any).__ctlDriveNativeTransfer=false;(window as any).__ctlJsonNativeTransfer=false;}).catch(()=>{});}
 }
 
 async function runLinkedPr(sql: Sql, page: Page, id: string, hook: ChatHook, pr: string,
@@ -4041,12 +4171,15 @@ async function runHookPipeline(
             const stamp = new Date().toISOString().replace(/[:.]/g, "-");
             const logFile = path.join(logsDir, `build-${chatId}-${stamp}.log`);
             await writeFile(logFile, `${heading}\nCommand: ${shellCommand}\n\n${diagnostic}\n`, "utf8");
+            if(driveService){const owner=hookProgressByChat.get(chatId);void driveService.shareFile(chatId,"build:"+logFile,logFile).then(link=>{
+              if(owner&&hookProgressByChat.get(chatId)===owner)recordHookTrace(chatId,"Drive build log",link.url);
+            }).catch(()=>{});}
             return logFile;
           };
-          if (report.length > failureReportMaxChars) {
+          if (report.length > failureReportMaxChars || driveService) {
             const logFile = await saveLog();
             attachments.push(logFile);
-            report = `${heading}\nFull build output attached as ${path.basename(logFile)} (${Buffer.byteLength(diagnostic, "utf8")} bytes).`;
+            if(report.length > failureReportMaxChars)report = `${heading}\nFull build output attached as ${path.basename(logFile)} (${Buffer.byteLength(diagnostic, "utf8")} bytes).`;
             log.info(`[hook] complete build log saved chat=${chatId} path=${logFile} bytes=${Buffer.byteLength(diagnostic, "utf8")}`);
           }
           log.info(`[hook] sending build diagnostic chat=${chatId} inline_chars=${report.length} attachments=${attachments.length}`);
@@ -4361,6 +4494,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   if (hotkeyEnabled && (!/^[a-z0-9]$/.test(hotkeyKey) || keys.slice(0, -1).some(key => !allowedModifiers.has(key)))) {
     throw new Error(`Invalid snapshots.hotkey '${snapshotShortcut}' (example: Alt+Shift+H)`);
   }
+  const resolveExecutionTarget = async (chatId:string) => checkedExecutionTarget(await loadChatHook(sql,chatId),configPath);
   const shells = new Map<string, PersistentShell>();
   const shellQueues = new WeakMap<PersistentShell, Promise<unknown>>();
   const shellCounts = new WeakMap<PersistentShell, number>();
@@ -4396,19 +4530,19 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   let shellContextClosed = false;
   runtime.context.once("close",()=>{shellContextClosed=true;});
   const ensureShell = async (chatId: string): Promise<PersistentShell> => {
-    const existing = shells.get(chatId);
-    if(existing?.alive) return existing;
     const pending = shellStarting.get(chatId);
     if(pending) return pending;
     const startup = (async()=>{
-      const hook = await loadChatHook(sql,chatId);
-      if(!hook) throw new Error("No hook configured");
-      const nix=hook.stages.find(stage=>stage.type==="build")?.nix_flake ?? hook.nix_flake ?? false;
-      const project=path.resolve(resolveFromConfig(configPath,hook.folder)), cwd=path.resolve(project,hook.child_folder||".");
-      const relative=path.relative(project,cwd);
-      if(relative.startsWith("..")||path.isAbsolute(relative)||!(await stat(cwd)).isDirectory())throw new Error("Invalid hook directory");
+      const target=await resolveExecutionTarget(chatId);
       if(shellContextClosed)throw new Error("Browser context closed");
-      const shell=new PersistentShell(cwd,nix);shells.set(chatId,shell);
+      const existing=shells.get(chatId);
+      if(existing?.alive){
+        if(shellMatchesExecutionTarget(existing,target)){shellErrors.delete(chatId);return existing;}
+        // Preserve busy sessions; rotate only an idle changed target.
+        if((shellCounts.get(existing)??0)>0)throw new Error("Execution directory changed; wait for the existing shell queue to finish or stop the shell");
+        existing.close();shells.delete(chatId);
+      }
+      const shell=new PersistentShell(target.cwd,target.nix);shells.set(chatId,shell);
       shellErrors.delete(chatId);
       void shell.ready.catch(error=>{if(shells.get(chatId)===shell){shellErrors.set(chatId,String(error));shellRetryAfter.set(chatId,Date.now()+15000);}});
       return shell;
@@ -4432,22 +4566,32 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if(!chatId || page.isClosed() || source.frame!==page.mainFrame() || new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin) throw new Error("Invalid shell target");
     if(shellPollChat.get(page)!==chatId){shellManualStops.delete(page);shellPollChat.set(page,chatId);}
     const hook=await loadChatHook(sql,chatId);
-    const nix=hook?.stages.find(stage=>stage.type==="build")?.nix_flake ?? hook?.nix_flake ?? false;
+    let target:ExecutionTarget|undefined,targetError="";
+    try{target=await checkedExecutionTarget(hook,configPath);}catch(error){targetError=String(error);}
+    if(page.isClosed()||normalizeUuid(page.url())!==chatId)throw new Error("Shell target changed");
     if(action==="toggle") {
       const existing=shells.get(chatId);
-      if(existing?.alive || shellStarting.has(chatId)){
+      const startup=shellStarting.get(chatId);
+      if(existing?.alive || startup){
         shellManualStops.set(page,chatId);
-        const shell=existing??await shellStarting.get(chatId);
-        shell?.close();shells.delete(chatId);
+        const pendingShell=await startup?.catch(()=>undefined);
+        pendingShell?.close();if(existing!==pendingShell)existing?.close();shells.delete(chatId);
       } else {
+        if(!target)throw new Error(targetError||"Execution directory unavailable");
         shellManualStops.delete(page);shellRetryAfter.delete(chatId);
         await ensureShell(chatId);
       }
-    } else if(action==="status" && hook && !shells.get(chatId)?.alive && shellManualStops.get(page)!==chatId && Date.now()>=(shellRetryAfter.get(chatId)??0)) {
+    } else if(action==="status" && hook && target && !shells.get(chatId)?.alive && shellManualStops.get(page)!==chatId && Date.now()>=(shellRetryAfter.get(chatId)??0)) {
+      // Keep project auto-start unchanged. Home sessions start on explicit
+      // shell/terminal/Session Run requests, not just opening a random chat.
       void ensureShell(chatId).catch(()=>undefined);
     }
     const shell=shells.get(chatId);
-    return {active:!!shell?.alive && shell.initialized,starting:shellStarting.has(chatId)||!!shell?.alive&&!shell.initialized,nix:shell?.alive?shell.nix:nix,pending:shell? shellCounts.get(shell)??0 : 0,configured:!!hook,error:shellErrors.get(chatId)??'',runs:[...codeStops.entries()].filter(([,r])=>r.chatId===chatId&&r.page===page).map(([id,r])=>({id,startedMs:r.startedMs,reason:r.reason}))};
+    return {active:!!shell?.alive && shell.initialized,starting:shellStarting.has(chatId)||!!shell?.alive&&!shell.initialized,
+      nix:shell?.alive?shell.nix:target?.nix??false,pending:shell? shellCounts.get(shell)??0 : 0,
+      configured:!!hook,available:!!target,fallback:target?.source==="home",cwd:shell?.alive?shell.cwd:target?.cwd??null,targetCwd:target?.cwd??null,targetNix:target?.nix??false,
+      targetChanged:!!shell?.alive&&!!target&&!shellMatchesExecutionTarget(shell,target),
+      error:targetError||shellErrors.get(chatId)||'',runs:[...codeStops.entries()].filter(([,r])=>r.chatId===chatId&&r.page===page).map(([id,r])=>({id,startedMs:r.startedMs,reason:r.reason}))};
   });
   // Explicit terminal submissions share the code-block FIFO and shell environment.
   await runtime.context.exposeBinding("__chatgptCtlShellCommand", async (source, request: {pageUrl:string;code:string}) => {
@@ -4460,6 +4604,9 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const task=(shellQueues.get(shell)??Promise.resolve()).then(async()=>{
       if(!shell.alive || page.isClosed() || page.url()!==request.pageUrl) throw new Error("Terminal target changed before execution");
       await waitShellReady(page,chatId,request.pageUrl,shell);
+      const target=await resolveExecutionTarget(chatId);
+      if(!shellMatchesExecutionTarget(shell,target))throw new Error("Execution directory changed while queued; start a new shell");
+      if(!shell.alive||page.isClosed()||page.url()!==request.pageUrl)throw new Error("Terminal target changed before execution");
       const result=await shell.run(request.code);
       const preview=(data:Buffer)=>data.subarray(0,160000).toString("utf8")+(data.length>160000?"\n[terminal preview truncated]":"");
       return {code:result.code,cwd:result.cwd,stdout:preview(result.stdout),stderr:preview(result.stderr)};
@@ -4509,6 +4656,120 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       }
     }
   });
+
+  // JSON inspection is independent of Drive sharing. Retrieve only a
+  // message-owned attachment with exact bytes; never use preview text.
+  await runtime.context.exposeBinding("__chatgptCtlReadJsonFile",async(source,request:{pageUrl:string;messageId:string;label:string})=>{
+    const page=source.page,chatId=normalizeUuid(page.url());
+    const validate=()=>{if(!chatId||page.isClosed()||source.frame!==page.mainFrame()||page.url()!==request.pageUrl||new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin)throw new Error("JSON attachment target changed");};
+    validate();
+    if(!normalizeUuid(request.messageId)||typeof request.label!=="string"||request.label.length>300||!/\.json$/i.test(request.label))throw new Error("Invalid JSON attachment");
+    if(pagesReadingAttachmentHistory.has(page))throw new Error("Another attachment is being retrieved");
+    pagesReadingAttachmentHistory.add(page);
+    try{
+      const chat=await scrapeCurrentChat(page);validate();
+      if(chat?.id!==chatId)throw new Error("JSON attachment chat changed");
+      const matches=(await findChatFiles(page,chat.messages)).filter(file=>file.messageId===request.messageId.toLowerCase()&&file.label===request.label);
+      if(matches.length!==1)throw new Error("Could not uniquely identify JSON attachment");
+      validate();
+      const dir=await mkdtemp(path.join(os.tmpdir(),"ctl-json-"));
+      try{
+        const saved=await retrieveFileFromControl(page,matches[0]!,dir,true);validate();
+        if((await stat(saved)).size>8*1024*1024)throw new Error("JSON exceeds 8 MiB inspector limit");
+        return new TextDecoder("utf-8",{fatal:true}).decode(await readFile(saved));
+      }finally{await rm(dir,{recursive:true,force:true}).catch(()=>{});}
+    }finally{pagesReadingAttachmentHistory.delete(page);}
+  });
+
+  // Local opt-in: capture browser-selected File bytes, not arbitrary paths.
+  if(driveService&&driveSettings){
+    const settings=driveSettings,service=driveService;
+    type Capture={url:string;name:string;size:number;received:number;dir:string;file:string;busy:boolean;timer:ReturnType<typeof setTimeout>};
+    const captures=new Map<Page,Map<string,Capture>>();
+    const cleanup=async(page:Page,token:string)=>{
+      const map=captures.get(page),entry=map?.get(token);if(!entry)return;
+      map!.delete(token);clearTimeout(entry.timer);
+      if(!map!.size)captures.delete(page);
+      await rm(entry.dir,{recursive:true,force:true}).catch(()=>{});
+    };
+    runtime.context.once("close",()=>{for(const [page,map] of captures)for(const token of map.keys())void cleanup(page,token);});
+    const validate=(source:{page:Page;frame:import("playwright-core").Frame},url:string)=>{
+      if(source.page.isClosed()||source.frame!==source.page.mainFrame()||source.page.url()!==url||new URL(url).origin!==new URL(cfg.chatgpt.url).origin)throw new Error("Drive attachment target changed");
+      return source.page;
+    };
+    await runtime.context.exposeBinding("__chatgptCtlDriveCapture",async(source,request:{action:string;pageUrl:string;token:string;name?:string;size?:number;offset?:number;data?:string})=>{
+      const page=validate(source,request.pageUrl),token=request.token;
+      if(!/^[a-zA-Z0-9_-]{1,100}$/.test(token))throw new Error("Invalid Drive capture token");
+      if(request.action==="begin"){
+        const name=request.name??"",leaf=driveLeaf(name),size=request.size;
+        if(!Number.isSafeInteger(size)||size!<0||size!>settings.maxBytes)throw new Error("File exceeds Drive browser capture limit");
+        let map=captures.get(page);
+        if(!map){map=new Map();captures.set(page,map);page.once("close",()=>{for(const id of captures.get(page)?.keys()??[])void cleanup(page,id);});}
+        if(map.has(token)||map.size>=16)throw new Error("Too many active Drive captures");
+        const draft=driveDraft(page);draft.captures.set(name,token);draft.entries.delete(name);
+        const dir=await mkdtemp(path.join(os.tmpdir(),"ctl-drive-")),file=path.join(dir,leaf);
+        try{
+          await writeFile(file,"",{mode:0o600,flag:"wx"});validate(source,request.pageUrl);
+          if(captures.get(page)!==map||map.has(token)||map.size>=16)throw new Error("Drive capture changed");
+          map.set(token,{url:request.pageUrl,name,size:size!,received:0,dir,file,busy:false,timer:setTimeout(()=>void cleanup(page,token),180000)});
+        }catch(error){await rm(dir,{recursive:true,force:true});throw error;}
+        return true;
+      }
+      const entry=captures.get(page)?.get(token);
+      if(!entry||entry.url!==request.pageUrl||entry.busy)throw new Error("Drive capture unavailable");
+      if(request.action==="abort"){await cleanup(page,token);return true;}
+      if(request.action==="chunk"){
+        const data=request.data;
+        if(typeof data!=="string"||data.length>350000||!(/^[A-Za-z0-9+/]*={0,2}$/).test(data)||request.offset!==entry.received)throw new Error("Invalid Drive capture chunk");
+        const bytes=Buffer.from(data,"base64");
+        if(!bytes.length||entry.received+bytes.length>entry.size)throw new Error("Drive chunk exceeds declared file size");
+        entry.busy=true;
+        try{await writeFile(entry.file,bytes,{flag:"a"});entry.received+=bytes.length;}finally{entry.busy=false;}
+        return true;
+      }
+      if(request.action==="finish"){
+        if(entry.received!==entry.size)throw new Error("Incomplete Drive file");
+        const map=captures.get(page)!;map.delete(token);clearTimeout(entry.timer);if(!map.size)captures.delete(page);
+        const draft=driveDraft(page),key="browser:"+token;
+        if(draft.captures.get(entry.name)!==token){await rm(entry.dir,{recursive:true,force:true});return false;}
+        draft.captures.delete(entry.name);
+        const start=()=>service.shareFile(draft.scope,key,entry.file).then(result=>({...result,name:entry.name}));
+        registerDriveDraft(page,{name:entry.name,key,start});
+        void start().catch(()=>{}).finally(()=>rm(entry.dir,{recursive:true,force:true}).catch(()=>{}));
+        return true;
+      }
+      throw new Error("Unknown Drive capture action");
+    });
+    await runtime.context.exposeBinding("__chatgptCtlDriveDraftLinks",async(source,request:{pageUrl:string;names:string[]})=>{
+      const page=validate(source,request.pageUrl);
+      if(!Array.isArray(request.names)||request.names.length>100||request.names.some(name=>typeof name!=="string"||name.length>300))throw new Error("Invalid Drive draft files");
+      return resolveDriveDraft(page,request.names);
+    });
+    await runtime.context.exposeBinding("__chatgptCtlDriveForgetFiles",(source,request:{pageUrl:string;names:string[]})=>{
+      const page=validate(source,request.pageUrl);
+      if(!Array.isArray(request.names)||request.names.length>100)return;
+      const draft=driveDraft(page);for(const name of request.names){draft.entries.delete(name);draft.captures.delete(name);}
+    });
+    const sharingHistory=new WeakSet<Page>();
+    await runtime.context.exposeBinding("__chatgptCtlShareSentFile",async(source,request:{pageUrl:string;messageId:string;label:string})=>{
+      const page=validate(source,request.pageUrl),chatId=normalizeUuid(page.url());
+      if(!chatId||!normalizeUuid(request.messageId)||typeof request.label!=="string"||request.label.length>300)throw new Error("Invalid sent attachment");
+      if(sharingHistory.has(page)||pagesReadingAttachmentHistory.has(page))throw new Error("Another attachment is being retrieved");
+      sharingHistory.add(page);pagesReadingAttachmentHistory.add(page);
+      try{
+        const chat=await scrapeCurrentChat(page);
+        if(chat?.id!==chatId)throw new Error("Attachment chat changed");
+        const matches=(await findChatFiles(page,chat.messages)).filter(file=>file.messageId===request.messageId.toLowerCase()&&file.label===request.label);
+        if(matches.length!==1)throw new Error("Could not uniquely identify the sent attachment");
+        validate(source,request.pageUrl);
+        const file=matches[0]!,dir=await mkdtemp(path.join(os.tmpdir(),"ctl-drive-sent-"));
+        try{
+          const saved=await retrieveFileFromControl(page,file,dir,true);validate(source,request.pageUrl);
+          return await service.shareFile(chatId,"sent:"+file.identity,saved);
+        }finally{await rm(dir,{recursive:true,force:true}).catch(()=>{});}
+      }finally{sharingHistory.delete(page);pagesReadingAttachmentHistory.delete(page);}
+    });
+  }
 
   type CodeStreamRecord = { bytes: number; captured: number; truncated: boolean; data?: Buffer };
   type SavedCodeRun = {
@@ -4591,6 +4852,30 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         stderr: { bytes: record.stderr.bytes, truncated: record.stderr.truncated } }));
   });
 
+  const codeOutputAttachment=async(run:SavedCodeRun,streams:("stdout"|"stderr")[])=>{
+    const chunks:Buffer[]=[Buffer.from(run.language.toUpperCase()+" "+streams.join(" + ")+" (run "+run.finishedAt+", exit "+run.exitCode+", cwd "+run.cwd+"):\nCommand:\n"+run.code+"\n")];
+    for(const stream of streams){
+      chunks.push(Buffer.from("\n--- "+stream+" ---\n"),await readCodeStream(run.chatId,run.runId,stream));
+      if(run[stream].truncated)chunks.push(Buffer.from("\n[output truncated by capture limit]\n"));
+    }
+    chunks.push(Buffer.from("\nexit ["+run.exitCode+"]\n"));return Buffer.concat(chunks);
+  };
+  const shareRunOutput=(run:SavedCodeRun,variant:"stdout"|"stderr"|"output")=>{
+    const service=driveService;if(!service)return Promise.reject(new Error("Drive sharing disabled"));
+    const streams:("stdout"|"stderr")[]=variant==="output"?(["stdout","stderr"] as const).filter(stream=>run[stream].bytes>0):[variant];
+    const name=run.runId+"-"+variant+".txt";
+    return service.share(run.chatId,"run:"+name,name,async destination=>{
+      await writeFile(destination,await codeOutputAttachment(run,streams),{mode:0o600,flag:"wx"});
+    });
+  };
+  if(driveService)await runtime.context.exposeBinding("__chatgptCtlShareCodeOutput",async(source,runId:string,variant:"stdout"|"stderr"|"output")=>{
+    const page=source.page,chatId=normalizeUuid(page.url());
+    if(!chatId||page.isClosed()||source.frame!==page.mainFrame()||new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin||
+        !/^[a-zA-Z0-9_-]{1,100}$/.test(runId)||!["stdout","stderr","output"].includes(variant))throw new Error("Invalid code output share");
+    const run=await loadCodeRun(chatId,runId);if(!run||run.chatId!==chatId)throw new Error("Unknown code output");
+    return shareRunOutput(run,variant);
+  });
+
   // Full captured output (never the 160 KB preview). Validate ownership before reading.
   const codeOutputText=async(chatId:string,runId:string,stream:string):Promise<string>=>{
     if(!/^[a-zA-Z0-9_-]{1,100}$/.test(runId)||!['stdout','stderr','output','wcc'].includes(stream))
@@ -4656,6 +4941,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const alwaysFiles = cfg.outputs?.always_attach_files ?? true;
     const desired = new Map<string,{run:SavedCodeRun;streams:("stdout"|"stderr")[]}>();
     const inline: string[] = [];
+    const inlineDrive: Promise<DriveResult|null>[]=[];
     const runs = await Promise.all(request.selection.map(async selection => {
       if (!/^[a-zA-Z0-9_-]{1,100}$/.test(selection.runId)) throw new Error("Invalid run ID");
       const run = await loadCodeRun(chatId, selection.runId);
@@ -4667,6 +4953,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       if (alwaysFiles || streams.reduce((n,k)=>n+run[k].bytes,0)>12000) {
         desired.set(`${run.runId}-${streams.length===2?"output":streams[0]}.txt`,{run,streams});
       } else if (!request.draftOnly) for(const stream of streams) {
+        if(driveService)inlineDrive.push(shareRunOutput(run,stream).catch(()=>null));
         inline.push(`${run.language.toUpperCase()} ${stream} (run ${run.finishedAt}, exit ${run.exitCode}, cwd ${run.cwd}):\n${run.code}\n${(await readCodeStream(chatId,run.runId,stream)).toString("utf8").replace(/\x1b\[[0-9;]*m/g, "")}`);
       }
     }
@@ -4695,6 +4982,10 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         button?.click();
       },`Remove ${name}`);
     }
+    if(driveService)for(const [name,{run,streams}] of desired){
+      const variant=streams.length===2?"output":streams[0]!;
+      registerDriveDraft(page,{name,key:"run:"+name,start:()=>shareRunOutput(run,variant)});
+    }
     const missing = [...desired].filter(([name]) => !retained.has(name));
     if (missing.length) {
       const dir = await mkdtemp(path.join(os.tmpdir(),"ctl-output-"));
@@ -4706,24 +4997,24 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         files.push(...await Promise.all(missing.slice(i,i+4).map(async ([name,{run,streams}])=>{
           assertRoute();
           const file=path.join(dir,name);
-          const chunks:Buffer[]=[Buffer.from(`${run.language.toUpperCase()} ${streams.join(" + ")} (run ${run.finishedAt}, exit ${run.exitCode}, cwd ${run.cwd}):\nCommand:\n${run.code}\n`)];
-          for(const stream of streams){
-            chunks.push(Buffer.from(`\n--- ${stream} ---\n`),await readCodeStream(chatId,run.runId,stream));
-            if(run[stream].truncated)chunks.push(Buffer.from("\n[output truncated by capture limit]\n"));
-          }
-          chunks.push(Buffer.from(`\nexit [${run.exitCode}]\n`));
-          await writeFile(file,Buffer.concat(chunks),{mode:0o600});
+          await writeFile(file,await codeOutputAttachment(run,streams),{mode:0o600});
           return file;
         })));
       }
       assertRoute();
-      await attachComposerFiles(page,files);
+      await attachComposerFiles(page,files,false);
       await page.waitForFunction((names)=>{
         const editor=[...document.querySelectorAll<HTMLElement>('#prompt-textarea,[data-composer-markdown][contenteditable="true"]')].find(e=>e.getClientRects().length&&!e.closest('[inert],[data-app-shell-active-page="false"]'));
         const scope=editor?.closest('[data-chatgpt-composer],[data-codex-composer-root],form');
         const labels=[...(scope?.querySelectorAll('button[aria-label^="Remove "]')||[])].map(e=>(e.getAttribute('aria-label')||'').slice(7).replace(/\(\d+(?:-\d+)?\)(?=\.txt$)/,""));
         return names.every(name=>labels.includes(name));
       },missing.map(([name])=>name),{timeout:45000});
+    }
+    if(inlineDrive.length){
+      const links:DriveResult[]=[];let timer:ReturnType<typeof setTimeout>|undefined,done=false;
+      await Promise.race([Promise.all(inlineDrive.map(job=>job.then(link=>{if(!done&&link)links.push(link);}).catch(()=>{}))),new Promise<void>(resolve=>{timer=setTimeout(resolve,driveSettings?.waitMs??45000);})]);
+      done=true;if(timer)clearTimeout(timer);
+      if(links.length)inline.push("Google Drive (temporary public read-only links):\n"+links.map(link=>"- "+link.name+": "+link.url).join("\n"));
     }
     assertRoute();
     return {text:inline.join("\n\n"),attachments:[...desired.keys()]};
@@ -4740,7 +5031,7 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     });
   });
 
-  // The SQL selector and both runners use the same validated hook directory.
+  // The SQL selector and both runners use the same validated execution target (hook or home).
   const queueWccSql = createWccConnectionQueue();
   const invokeWccConnection = async (cwd:string,nix:boolean|undefined,args:string[],signal?:AbortSignal) => {
     if(signal?.aborted)throw new Error("SQL connection operation cancelled");
@@ -4776,14 +5067,15 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     log.debug(`[sql-connections] request chat=${chatId??"unknown"} operation=${request?.selection===undefined?"list":"set"} main_frame=${source.frame===page.mainFrame()} route_matches=${request?.pageUrl===page.url()}`);
     try {
     if(!chatId||page.isClosed()||source.frame!==page.mainFrame()||!page.url().startsWith("https://chatgpt.com/")||request?.pageUrl!==page.url())throw new Error("SQL connections require an active conversation");
-    const hook=await loadChatHook(sql,chatId);if(!hook)throw new Error("No chat hook configured");
-    const project=path.resolve(resolveFromConfig(configPath,hook.folder)), cwd=path.resolve(project,hook.child_folder||".");
-    const relative=path.relative(project,cwd);if(relative.startsWith("..")||path.isAbsolute(relative)||!(await stat(cwd)).isDirectory())throw new Error("Invalid hook directory");
-    const nix=hook.stages.find(stage=>stage.type==="build")?.nix_flake??hook.nix_flake;
-    log.debug(`[sql-connections] hook chat=${chatId} project=${project} cwd=${cwd} hook_nix=${!!nix} discovery_nix=false`);
+    const target=await resolveExecutionTarget(chatId);
+    const {cwd,nix,projectDir}=target;
+    log.debug(`[sql-connections] target=${target.source} chat=${chatId} project=${projectDir} cwd=${cwd} hook_nix=${!!nix} discovery_nix=false`);
+    if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed");
     if(request.selection===undefined)return await listWccConnections(cwd);
     return await queueWccSql(async()=>{
       if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed");
+      const latest=await resolveExecutionTarget(chatId);
+      if(latest.cwd!==cwd||latest.nix!==nix)throw new Error("Execution directory changed; refresh the SQL connection selector");
       const choice=wccConnectionChoice(await listWccConnections(cwd),request.selection);
       if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed");
       await invokeWccConnection(cwd,nix,["set",choice.user,choice.database]);
@@ -4823,25 +5115,21 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     const executeUnlocked = async () => {
     if(abort.signal.aborted)throw new Error("Queued execution cancelled");
     if(page.isClosed()||page.url()!==request.pageUrl)throw new Error("Conversation changed before queued execution");
-    const hook = await loadChatHook(sql, chatId);
-    if (!hook) throw new Error(`No chat hook configured for ${chatId}`);
-    const projectDir = path.resolve(resolveFromConfig(configPath, hook.folder));
-    let cwd = path.resolve(projectDir, hook.child_folder || ".");
-    const relative = path.relative(projectDir, cwd);
-    if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("Hook child_folder escapes project folder");
-    if (!(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error(`Hook working directory not found: ${cwd}`);
-    const buildStage = hook.stages.find(stage => stage.type === "build");
-    const useNixFlake = buildStage?.nix_flake ?? hook.nix_flake;
+    const target=await resolveExecutionTarget(chatId);
+    let cwd=target.cwd;
+    const useNixFlake=target.nix;
+    if(selectedShell&&!shellMatchesExecutionTarget(selectedShell,target))
+      throw new Error("Execution directory changed while queued; start a new shell");
     const execution = codeExecution(request.language, request.code);
     let choice:WccConnection|undefined;
     if(request.language==="sql"){
       const listed=await listWccConnections(cwd,abort.signal);
-      if(request.sqlFolder!==listed.folder)throw new Error("Hook SQL folder changed; refresh the connection selector");
+      if(request.sqlFolder!==listed.folder)throw new Error("Execution SQL folder changed; refresh the connection selector");
       choice=wccConnectionChoice(listed,request.sqlConnection);
     }
     const command = choice?wccSqlCommand(choice):["wcc", "-t", execution.language, "-o", "--stream"];
     const args = useNixFlake ? ["nix", "develop", cwd, "-c", ...command] : command;
-    log.info(`[code-runner] START chat=${chatId} lang=${request.language} cwd=${cwd} nix_flake=${useNixFlake} bytes=${Buffer.byteLength(request.code)}`);
+    log.info(`[code-runner] START chat=${chatId} lang=${request.language} target=${target.source} cwd=${cwd} nix_flake=${useNixFlake} bytes=${Buffer.byteLength(request.code)}`);
     if (typeof request.blockKey !== "string" || request.blockKey.length > 512 || !request.blockKey) throw new Error("Invalid block key");
     if (activeCodeRunIds.has(request.runId) || await loadCodeRun(chatId, request.runId)) throw new Error("Duplicate code-run identifier");
     if(abort.signal.aborted)throw new Error("Execution cancelled before start");
@@ -4937,6 +5225,13 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
         await tx`INSERT INTO chat_code_runs(run_id,chat_id,block_key,finished_at,metadata,stdout,stderr)
           VALUES(${request.runId},${chatId}::uuid,${request.blockKey},${finishedAt}::timestamptz,${tx.json(postgresSafeJson(metadata))},${outData!},${errData!})`;
       });
+      if(driveService){
+        const nonempty=(["stdout","stderr"] as const).filter(stream=>metadata[stream].bytes>0);
+        const variant=nonempty.length===1?nonempty[0]!:"output";
+        void loadCodeRun(chatId,request.runId).then(run=>run?shareRunOutput(run,variant):undefined).then(link=>{
+          if(link&&!page.isClosed()&&page.url()===request.pageUrl)void page.evaluate(({runId,link})=>(window as any).__ctlCodeDriveLink?.(runId,link),{runId:request.runId,link}).catch(()=>{});
+        }).catch(()=>{});
+      }
       if (!abort.signal.aborted) playNotification(code === 0 ? "code_complete" : "code_failed");
       log.info(`[code-runner] FINISHED chat=${chatId} lang=${request.language} exit=${code} stdout_bytes=${out.bytes} stderr_bytes=${err.bytes}`);
       return { exit_code: code, cancelled:abort.signal.aborted, cwd, nix_flake: selectedShell?.nix ?? useNixFlake, streams: {stdout: {bytes:out.bytes,truncated:out.truncated},stderr:{bytes:err.bytes,truncated:err.truncated}} };
@@ -5017,9 +5312,10 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
   await runtime.context.addInitScript(installChatNavigation, navigation);
   const uiTheme = normalizedChatTheme(cfg.appearance);
   const headerTheme = {...uiTheme.hook, animate:cfg.favicon?.animate ?? true, interval_ms:cfg.favicon?.interval_ms ?? 200};
-  const codeTheme = {...uiTheme.code, font_family:uiTheme.font_family, always_attach_files:cfg.outputs?.always_attach_files ?? true, prepare_on_selection:cfg.outputs?.prepare_on_selection ?? true, open_previews:cfg.outputs?.open_previews ?? false};
+  const codeTheme = {...uiTheme.code, font_family:uiTheme.font_family, always_attach_files:cfg.outputs?.always_attach_files ?? true, prepare_on_selection:cfg.outputs?.prepare_on_selection ?? true, open_previews:cfg.outputs?.open_previews ?? false,drive_share_enabled:!!driveService,drive_share_max_bytes:driveSettings?.maxBytes??0,drive_share_wait_ms:driveSettings?.waitMs??45000};
   let monacoScript: string | undefined;
-  if (uiTheme.code.monaco || uiTheme.code.monaco_other) {
+  // JSON attachments use Monaco even if code-block rendering is disabled.
+  {
     try { monacoScript = await monacoBrowserScript(); await runtime.context.addInitScript({content:monacoScript}); log.info(`[monaco] local browser bundle ready (${monacoScript.length} characters)`); }
     catch (error) {
       const message = String(error);
@@ -5518,12 +5814,12 @@ function startControlServer(
             opened.some(item => item.chatId === chatId) &&
             Date.now() - +new Date(savedGeneration.last_streaming_at) < 10_000} : null;
         const stream_retry = sendGate.streamRetries.status(chatId);
-        if (!hook) return Response.json({ latest_pr, generation, stream_retry, chat_id: chatId, configured: false, queue: hookQueues.get(chatId) ?? [], progress: hookProgressByChat.get(chatId) ?? null,
+        if (!hook) return Response.json({ latest_pr, generation, stream_retry, pr_auto:prAutoNotice.get(chatId)??null, chat_id: chatId, configured: false, queue: hookQueues.get(chatId) ?? [], progress: hookProgressByChat.get(chatId) ?? null,
           latest_zip: hookArchiveByChat.get(chatId) ?? null, events: hookTraceByChat.get(chatId) ?? [],
           stats: hookTraceStats(hookTraceByChat.get(chatId) ?? []) });
         const directory = path.resolve(resolveFromConfig(configPath, hook.folder), ".chatgpt-ctl-downloads");
         const latest = await latestHookArchive(directory, chatId);
-        return Response.json({ latest_pr, generation, stream_retry, pr_enabled:hook.enabled && Boolean(hook.prStages?.length), chat_id: chatId, configured: true, enabled: hook.enabled,
+        return Response.json({ latest_pr, generation, stream_retry, pr_auto:prAutoNotice.get(chatId)??null, pr_enabled:hook.enabled && Boolean(hook.prStages?.length), chat_id: chatId, configured: true, enabled: hook.enabled,
           latest_zip: latest,
           queue: hookQueues.get(chatId) ?? [], progress: hookProgressByChat.get(chatId) ?? null,
           events: hookTraceByChat.get(chatId) ?? [],
@@ -6114,22 +6410,37 @@ function startControlServer(
             return Response.json({error:"PR must be linked in this chat and its PR hook enabled"}, {status:409});
           const execution=await acquireHook(chatId,linked?.url??"manual-zip",linked?.url??"Latest ZIP",sendGate.runningHooks,sendGate.activeHooks);
           if(!execution)return Response.json({ok:true,queued:true});
-          startHookProgress(chatId,linked?.message_id,linked?.url);
           let archive: string;
+          let started=false;
           try {
             if (linked) {
+              // The header can legitimately show UNKNOWN after a failed status
+              // query. Verify the exact linked target before claiming/executing.
+              if(page.isClosed()||normalizeUuid(page.url())!==chatId)
+                return Response.json({error:"PR hook destination changed while queued"},{status:409});
+              const current=await loadChatHook(sql,chatId);
+              if(!current?.enabled||!current.prStages?.length||JSON.stringify(current)!==JSON.stringify(hook))
+                return Response.json({error:"PR hook configuration changed while queued"},{status:409});
+              const observation=await refreshPrState(sql,chatId,linked.url);
+              if(!observation)return Response.json({error:"Unable to verify linked PR: "+(prStatusErrors.get(chatId+linked.url)??"GitHub status unavailable")},{status:503});
+              if(observation.state!=="OPEN")return Response.json({error:"PR is "+observation.state+"; no hook run"},{status:409});
+              assertHookActive(execution.controller.signal);
+              if(page.isClosed()||normalizeUuid(page.url())!==chatId)
+                return Response.json({error:"PR hook destination changed during verification"},{status:409});
               await sql`UPDATE chat_pull_requests SET claimed=true WHERE chat_id=${chatId} AND url=${linked.url}`;
+              startHookProgress(chatId,linked.message_id,linked.url);started=true;prAutoNotice.delete(chatId);
               await runLinkedPr(sql,page,chatId,hook,linked.url,configPath,execution.controller.signal);
               return Response.json({ok:true,chat_id:chatId,pr:linked.url});
             }
+            startHookProgress(chatId);started=true;
             archive = await runHookWithLastZip(page, chatId, hook, cfg, configPath, execution.controller.signal);
             finishHookProgress(chatId, "completed");
           } catch (error) {
-            finishHookProgress(chatId, execution.controller.signal.aborted ? "aborted" : "failed", error);
+            if(started)finishHookProgress(chatId, execution.controller.signal.aborted ? "aborted" : "failed", error);
             throw error;
           }
           finally {
-            if (linked) void refreshPrState(sql,chatId,linked.url);
+            if (linked && started) void refreshPrState(sql,chatId,linked.url);
             await hookStateWrites.get(chatId);
             if (sendGate.runningHooks.get(chatId) === execution) {
               sendGate.runningHooks.delete(chatId);
@@ -6284,6 +6595,8 @@ async function hasConversationLengthLimit(page: Page): Promise<boolean> {
 }
 
 async function watch(cfg: Config, configPath: string) {
+  driveSettings=driveShareConfig(cfg.drive_share,configPath);
+  driveService=driveSettings.enabled?createDriveShare(driveSettings,args=>commandOutput(args,undefined,undefined,60000),(name,error)=>log.warn(`[drive-share] ${name}: ${formatError(error)}`)):undefined;
   const sql = openDb(cfg);
   await ensureHookSchema(sql);
   await restoreHookStates(sql);
@@ -6449,60 +6762,115 @@ async function watch(cfg: Config, configPath: string) {
   const pendingHookMessages = new Map<string, Map<string, number>>();
   // Multiple open panes can show the same conversation. Never run its hook twice concurrently.
   const activeHookChats = new Set<string>();
-  async function pollPullRequest(page: Page, chat: ScrapedChat, hook: ChatHook) {
-    const id = chat.id;
-    const assistant = chat.messages.filter(m=>m.role==="assistant").at(-1);
-    if (!hook.prStages?.length || !assistant?.completed ||
-        rescanHookQuarantine.has(id) || pagesReadingAttachmentHistory.has(page)) return;
-    const links = pullLinks(assistant);
-    if (links.length !== 1) return;
-    const pr = links[0]!;
-    const previous = hookProgressByChat.get(id);
-    const eligible = pendingHookMessages.get(id)?.get(assistant.id);
-    const fresh = eligible !== undefined && Date.now()-eligible <= 60000;
-    const observed = prObservations.get(id+pr);
-    const failed = previous?.pr === pr && previous.status === "failed";
-    if (failed) {
-      // Only a new head or a draft becoming ready can re-arm a failed PR.
-      // Status checks run independently of the short new-message window.
-      if (!observed || observed.checked < Date.parse(previous.completed_at ?? previous.started_at) ||
-          Date.now()-observed.checked > 60000 || !previous.assistant_id) return;
-      const revision = failedPrRevision(previous,hookTraceByChat.get(id) ?? []);
-      if (!changedPrRevision(revision,observed)) return;
-      const key = observed.headRefOid + (observed.isDraft ? ":draft" : ":ready");
-      const claimed = await sql`UPDATE chat_pull_requests SET retry_key=${key}
-        WHERE chat_id=${id} AND message_id=${previous.assistant_id} AND url=${pr}
-          AND state='OPEN' AND retry_key IS DISTINCT FROM ${key} RETURNING url`;
-      if (!claimed.length) return;
-    } else {
-      if (!fresh) return;
-      const claimed = await sql`UPDATE chat_pull_requests SET claimed=true
-        WHERE chat_id=${id} AND message_id=${assistant.id} AND url=${pr} AND NOT claimed
-        AND state NOT IN ('MERGED','CLOSED') AND NOT EXISTS
-          (SELECT 1 FROM chat_pull_requests WHERE chat_id=${id} AND url=${pr} AND claimed)
-        RETURNING url`;
-      if (!claimed.length) return;
+  // Independent of ZIP retention, which can expire or be consumed by an
+  // attachment on the very same answer. Only verified live/new tail turns arm PRs.
+  const prTurns = new Map<string,PrTurnEligibility>();
+  const prScheduling = new Set<string>();
+  function rememberPrTurn(chat:ScrapedChat, initialized:boolean, completedIds:ReadonlySet<string> = new Set()) {
+    if(rescanHookQuarantine.has(chat.id))return;
+    const evidence=generationEvidence(chat);
+    const assistant=evidence.assistantId?chat.messages.find(m=>m.id===evidence.assistantId):undefined;
+    const before=prTurns.get(chat.id);
+    const next=prTurnEligibility(before,evidence,assistant?.completed===true,
+      initialized&&!!assistant&&completedIds.has(assistant.id));
+    if(next){
+      if(before?.questionId!==next.questionId||before?.assistantId!==next.assistantId)prAutoNotice.delete(chat.id);
+      prTurns.set(chat.id,next);
     }
-    if (normalizeUuid(page.url()) !== id ||
-        rescanHookQuarantine.has(id) || pagesReadingAttachmentHistory.has(page)) return;
-    const execution=await acquireHook(id,pr,pr,runningHooks,activeHookChats);
-    if(!execution)return;
-    const signal = execution.controller.signal;
+  }
+  async function pollPullRequest(page: Page, chat: ScrapedChat, hook: ChatHook) {
+    const id=chat.id,evidence=generationEvidence(chat);
+    const assistant=evidence.assistantId?chat.messages.find(m=>m.id===evidence.assistantId):undefined;
+    if(!hook.prStages?.length||!evidence.tail||evidence.streaming||!assistant?.completed||
+        rescanHookQuarantine.has(id)||pagesReadingAttachmentHistory.has(page))return;
+    const links=pullLinks(assistant);
+    if(!links.length)return;
+    const previous=hookProgressByChat.get(id);
+    const fresh=prTurns.get(id)?.assistantId===assistant.id.toLowerCase();
+    const failed=previous?.status==="failed"&&!!previous.pr&&links.includes(previous.pr);
+    if(!fresh&&!failed)return;
+    const schedulingKey=id+":"+assistant.id;
+    if(prScheduling.has(schedulingKey))return;
+    prScheduling.add(schedulingKey);
+    let execution:RunningHook|null=null;
+    let started=false;
+    let pr:string|undefined;
+    let retry=false;
+    const routeValid=()=>!page.isClosed()&&normalizeUuid(page.url())===id&&
+      !rescanHookQuarantine.has(id)&&!pagesReadingAttachmentHistory.has(page);
+    const notice=(reason:string)=>{
+      if(prAutoNotice.get(id)!==reason){prAutoNotice.set(id,reason);log.info(`[hook] PR chat=${id}: ${reason}`);}
+    };
     try {
-      answerSounds.transition(id, assistant.id);
-      startHookProgress(id, assistant.id, pr);
-      await runLinkedPr(sql,page,id,hook,pr,configPath,signal);
+      if(!routeValid())return;
+      if(fresh){
+        const rows=await sql`SELECT p.url,p.state,EXISTS(
+          SELECT 1 FROM chat_pull_requests q WHERE q.chat_id=p.chat_id AND q.url=p.url AND q.claimed
+        ) AS claimed FROM chat_pull_requests p WHERE p.chat_id=${id} AND p.message_id=${assistant.id}`;
+        // Every candidate must be from this exact completed answer. Older
+        // merged/closed or already claimed links cannot block its new PR.
+        const candidates=rows.filter(r=>links.includes(r.url)&&!r.claimed&&!["MERGED","CLOSED"].includes(r.state));
+        if(candidates.length){
+          const statuses=await Promise.all(candidates.map(async r=>({
+            url:r.url,state:(await autoPrObservation(sql,id,r.url))?.state??"UNKNOWN"
+          })));
+          const selected=selectOpenPr(statuses);
+          if(!selected.url){notice(selected.reason??"No unclaimed open PR");return;}
+          pr=selected.url;
+        }
+      }
+      if(!pr&&failed){
+        // A failed build stays claimed until a new head or a draft-to-ready
+        // transition is positively verified, as before.
+        const oldPr=previous!.pr!;
+        const observed=await autoPrObservation(sql,id,oldPr,Date.parse(previous!.completed_at??previous!.started_at));
+        if(!observed||!previous!.assistant_id)return;
+        if(!changedPrRevision(failedPrRevision(previous,hookTraceByChat.get(id)??[]),observed))return;
+        pr=oldPr;retry=true;
+      }
+      if(!pr){prAutoNotice.delete(id);return;}
+      if(!routeValid())return;
+      // Do not claim before acquiring the queue slot and revalidating. A
+      // transient status error, navigation or duplicate pane otherwise loses
+      // the PR permanently without ever running its hook.
+      execution=await acquireHook(id,pr,pr,runningHooks,activeHookChats);
+      if(!execution||!routeValid())return;
+      const currentHook=await loadChatHook(sql,id);
+      if(!currentHook?.enabled||!currentHook.prStages?.length||JSON.stringify(currentHook)!==JSON.stringify(hook))return;
+      const observation=await refreshPrState(sql,id,pr);
+      if(!observation){notice("Waiting for GitHub PR status verification: "+pr);return;}
+      if(observation.state!=="OPEN"){prAutoNotice.delete(id);return;}
+      if(!routeValid()||execution.controller.signal.aborted)return;
+      if(retry){
+        if(hookProgressByChat.get(id)!==previous||!changedPrRevision(failedPrRevision(previous,hookTraceByChat.get(id)??[]),observation))return;
+        const key=observation.headRefOid+(observation.isDraft?":draft":":ready");
+        const claimed=await sql`UPDATE chat_pull_requests SET retry_key=${key}
+          WHERE chat_id=${id} AND message_id=${previous!.assistant_id} AND url=${pr}
+          AND state='OPEN' AND retry_key IS DISTINCT FROM ${key} RETURNING url`;
+        if(!claimed.length)return;
+      }else{
+        const claimed=await sql`UPDATE chat_pull_requests SET claimed=true
+          WHERE chat_id=${id} AND message_id=${assistant.id} AND url=${pr} AND NOT claimed
+          AND state='OPEN' AND NOT EXISTS
+            (SELECT 1 FROM chat_pull_requests WHERE chat_id=${id} AND url=${pr} AND claimed)
+          RETURNING url`;
+        if(!claimed.length)return;
+      }
+      prAutoNotice.delete(id);
+      answerSounds.transition(id,assistant.id);
+      startHookProgress(id,assistant.id,pr);started=true;
+      await runLinkedPr(sql,page,id,hook,pr,configPath,execution.controller.signal);
     } catch (error) {
-      finishHookProgress(id, signal.aborted ? "aborted" : "failed", error);
+      if(started)finishHookProgress(id,execution?.controller.signal.aborted?"aborted":"failed",error);
       log.error(`[hook] PR pipeline failed chat=${id}: ${formatError(error)}`);
     } finally {
-      void refreshPrState(sql,id,pr);
-      await hookStateWrites.get(id);
-      if (runningHooks.get(id) === execution) {
-        runningHooks.delete(id);
-        activeHookChats.delete(id);
+      if(started&&pr)void refreshPrState(sql,id,pr);
+      if(execution){
+        await hookStateWrites.get(id);
+        if(runningHooks.get(id)===execution){runningHooks.delete(id);activeHookChats.delete(id);}
+        execution.finish();
       }
-      execution.finish();
+      prScheduling.delete(schedulingKey);
     }
   }
   const runningHooks = new Map<string, RunningHook>();
@@ -6805,6 +7173,8 @@ async function watch(cfg: Config, configPath: string) {
             const streamError = await terminalStreamErrorPanel(page, chat.id);
             if (normalizeUuid(page.url()) !== chat.id) return;
             const tail = generationEvidence(chat);
+            // Observe live generation even before the initial history baseline.
+            if(chat.isStreaming)rememberPrTurn(chat,false);
             // The error panel can be the latest turn before its failed assistant
             // text enters the scraped message list. Prefer its native question
             // ID; otherwise never replace a known ID with an unmounted one.
@@ -6894,10 +7264,16 @@ async function watch(cfg: Config, configPath: string) {
                 for (const target of assistantZipTargets(initialTargets, readySnapshot.messages)) handledHookDownloads.add(`${chat.id}:${target.identity}`);
                 initializedHookChats.add(chat.id);
                 pendingHookMessages.delete(chat.id);
-                log.info(`[hook] ready baseline chat=${chat.id}; ${readySnapshot.messages.length} messages, ${initialTargets.length} ZIP controls; no hook run`);
+                log.info(`[hook] ready baseline chat=${chat.id}; ${readySnapshot.messages.length} messages, ${initialTargets.length} ZIP controls; no historical hook run`);
+                // An answer observed generating during hydration may finish
+                // before this baseline is ready. It is not historical.
+                rememberPrTurn(readySnapshot,false);
+                if(initialHook.prStages?.length&&prTurns.get(chat.id)?.assistantId)
+                  void pollPullRequest(page,readySnapshot,initialHook).catch(error=>log.error(`[hook] PR scheduling failed: ${formatError(error)}`));
               } else {
                 initializedHookChats.delete(chat.id);
                 pendingHookMessages.delete(chat.id);
+                prTurns.delete(chat.id);prAutoNotice.delete(chat.id);
               }
               if (lastAssistant?.completed && !readySnapshot.isStreaming)
                 hookCheckedAssistantByChat.set(chat.id, lastAssistant.id);
@@ -6944,12 +7320,15 @@ async function watch(cfg: Config, configPath: string) {
               baselineAssistantTurnByChat.set(chat.id,
                 latestAssistantFromMessages(chat.messages)?.turnOrder ?? null);
               pendingHookMessages.delete(chat.id);
+              prTurns.delete(chat.id);prAutoNotice.delete(chat.id);
               initializedHookChats.add(chat.id);
               rescanHookQuarantine.delete(chat.id);
               log.info(`[hook] rescan quarantine released on new user turn chat=${chat.id}; ZIP baseline refreshed`);
               return;
             }
             const newAssistantMessages = await persistChat(sql, chat, settleMs, prevIncomplete, runtime.name);
+            if(hook?.enabled&&hook.prStages?.length)rememberPrTurn(chat,hookWasInitialized,newAssistantMessages);
+            else {prTurns.delete(chat.id);prAutoNotice.delete(chat.id);}
             const soundAssistant = latestAssistantFromMessages(chat.messages);
             if (chat.tailMounted && !chat.isStreaming && soundAssistant?.completed && newAssistantMessages.has(soundAssistant.id)) {
               answerSounds.observe(chat.id, soundAssistant.id, Boolean(hook?.enabled));
@@ -7017,7 +7396,7 @@ async function watch(cfg: Config, configPath: string) {
             }
 
             if (hook && hook.enabled) {
-              if (hookWasInitialized && chat.tailMounted && !chat.isStreaming) void pollPullRequest(page, chat, hook).catch(error=>log.error(`[hook] PR scheduling failed: ${formatError(error)}`));
+              if (chat.tailMounted && !chat.isStreaming) void pollPullRequest(page, chat, hook).catch(error=>log.error(`[hook] PR scheduling failed: ${formatError(error)}`));
               const targets = await findZipTargets(page);
               // File browsing traverses older messages while the polling loop is
               // active. Record what appeared, but never auto-run a hook for it.

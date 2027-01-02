@@ -854,9 +854,14 @@ merged. Stages before `merge` remain pre-merge checks.
 
 **Enabling the default PR hook allows unattended builds and squash merges.**
 Only enable it for trusted projects. A newly completed assistant answer with
-one distinct PR link triggers the pipeline. Repository-wide polling is removed.
-Multiple links require an explicit choice. Use the header run button for the
-latest open PR or pass its canonical URL to `hook run --pr`. Plain `hook run`
+one unclaimed, verified OPEN PR triggers the pipeline. An answer observed generating
+before the initial baseline is also eligible; opening a historical reply alone is not.
+PR eligibility is independent of late ZIP controls and stays pending within the running
+watcher until a newer verified turn supersedes it. The watcher skips already claimed or
+terminal PR links; multiple remaining OPEN PRs require an explicit choice. Repository-wide
+polling is removed. Use the header run button for the latest linked PR or pass its canonical
+URL to `hook run --pr`. A cached UNKNOWN status no longer disables Play; the backend checks
+GitHub before claiming or running any PR. CLOSED and MERGED targets remain disabled. Plain `hook run`
 still targets ZIP files. Use `ctl hook run --pr latest` for the latest indexed PR
 in the virtual-focus chat, or `ctl hook run "My project chat" --pr latest` for
 an explicit chat. The selector matches the header Play button, including indexed answers whose
@@ -1974,6 +1979,71 @@ Right-click a recognized run output attachment in the composer. The custom menu 
 - **Copy exact output** and the Bash/SQL/Python wrapping options continue to act on the clicked attachment stream.
 
 Insertion never sends the message, removes an attachment, or re-executes the command. Existing capture and 1,000,000-character inline insertion limits remain; larger captured output can still be copied or attached. No database migration or wcc upgrade is required. Regression: `node tests/output-attachment-menu.mjs`.
+
+
+### PR hook status and delayed arrivals
+
+GitHub status lookup failures now leave previously verified states intact, display the lookup error in the hook popup, and retry live unclaimed candidates without the ZIP's former 60-second eligibility deadline. The latest answer's non-terminal PR takes precedence over terminal links in the same answer; numerical PR IDs are used instead of lexical URL ordering. The popup explains why Play is unavailable, including disabled PR-hook configuration and terminal PR states.
+
+A manual or automatic PR is freshly verified after gaining its queue slot and before setting the claim. A transient lookup failure or route change before this point cannot consume its automatic claim. Previously claimed PRs are not automatically replayed after an upgrade; use `ctl hook run --pr latest` or the explicit linked PR URL to recover one intentionally. Read-only history rescans still never arm hooks. In-memory live-turn eligibility survives tab remount but not a watcher restart. Existing verified build/merge and changed-revision retry checks remain in place. No database migration or new dependencies. Regression: `node tests/pr-hook-scheduling.mjs`.
+
+
+### Code execution and shells without a chat hook
+
+A controlled conversation with no configured chat hook uses the watcher process user's home directory (`~`, resolved via `os.homedir()`) as its execution root. Independent Bash/Python/SQL Run, persistent Session Run, the header Terminal, and wcc SQL connection discovery/selection use that same target. Home execution uses host wcc/Bash/Python and never wraps commands in `nix develop`. SQL still requires a saved wcc connection for that directory; use the SQL selector/refresh or configure a wcc connection from `~`. No synthetic hook is created, and ZIP/PR Play and automatic hooks remain unconfigured.
+
+The shell toggle and Session Run are available in hookless chats. To avoid launching shells just by opening unrelated chats, home sessions start on explicit use; configured project sessions retain their existing automatic startup. Ctrl+Enter uses the independent runner in a hookless chat until a persistent session is active/starting. The popup shows the home fallback path. A configured hook (even if its automatic hook execution is disabled) retains its configured folder/child folder and build-stage Nix override. Invalid configured directories report errors rather than silently falling back to home.
+
+If the hook is added, removed, or its execution directory/Nix mode changes, the next explicit session execution replaces an idle shell with one rooted at the new target. Busy sessions are not killed automatically; finish/stop the queue before requesting a new session. Queued work refuses to execute in a stale shell environment. A deliberate `cd` within an unchanged persistent Bash session still persists, and SQL remains rooted in the resolved execution directory. Existing explicit execution, FIFO, cancellation and output-history behavior is preserved. No new configuration, dependencies or database migrations. Regression: `node tests/execution-target.mjs`.
+
+### Pull request cards
+
+The watcher indexes both normal GitHub PR links and rendered ChatGPT pull-request cards (the PR icon, `PR #number`, repository caption, and Open/View pull request button). It uses the same GitHub verification, deduplication, queue and Play controls for both formats. It does not click the card or trust its displayed status. Historical answers are indexed for manual Play; merely reopening one does not automatically run a hook.
+
+
+### Temporary Google Drive links for attachments
+
+Enable this explicitly in the watcher configuration, then restart the watcher:
+
+```toml
+[drive_share]
+enabled = true
+directory = "~/GoogleDrive"
+max_browser_file_bytes = 134217728
+send_wait_ms = 45000
+```
+
+The mount must already exist and `gshare` must be on the watcher's PATH. CTL
+saves uniquely named copies under `GoogleDrive/chatgpt-ctl/<chat-or-draft-id>/<artifact-id>/`
+and invokes `gshare "$PATH"` using an argument vector, with no shell interpolation.
+Access duration is controlled by gshare (e.g. its one-hour default). These are
+**public read-only links** until gshare revokes the permission; enabling this
+includes captured code output and build logs, which may contain secrets. Only
+enable it when this is appropriate. No automatic deletion of your Drive copies.
+
+Files attached by ctl or chosen/dropped/pasted into the active Chromium composer,
+selected code outputs, and failed-build log files are shared asynchronously in a
+bounded queue. Finished code runs also prepare their captured output independently
+of submitting a question. Before sending, currently attached files get a
+Google Drive link list appended to the question; native ChatGPT attachments stay
+intact. Sharing timeouts/failures do not stop the native submission. Browser
+capture has the configured byte limit and supports the native composer file events;
+files attached by another mechanism may not expose browser File objects.
+Unidentifiable/duplicate filenames are not guessed. Link creation is not a
+guarantee that the assistant will be able to access the link after expiration.
+
+Right-click previously sent run output files for the exact stdout/stderr stats,
+copy/insert raw outputs and full WCC transcript, or copy/insert the temporary
+Drive link. For other recognized sent file controls, the Drive menu can retrieve
+the exact message-owned attachment on explicit request. Already sent messages
+are never edited and historical files are not automatically republished.
+Run history also provides a Drive link copy button when sharing is enabled.
+
+## JSON attachment inspector and shared opacity
+
+Click an attached `.json` file (draft or sent) or right-click → **Inspect JSON tree**. Alt-click retains the native file preview. The Monaco overlay displays original subtree sizes as left-gutter bars; click a branch arrow or bar to collapse/expand, or use Alt+Enter on the branch line. **Insert raw** inserts the displayed JSON (no code fence) and shows its exact byte/character/word/line counts. Folded branches are replaced with explicit JSON strings describing the omitted subtree, not silently deleted. Expand all restores the original values and numeric lexemes with pretty formatting. Sent-file counts are calculated on demand, not by downloading every attachment; draft files are captured locally on attachment. Reattach a draft if its bytes are unavailable after reload. The inspector accepts UTF-8 JSON up to 8 MiB, 100,000 values and 180 nesting levels; insert is limited to 1,000,000 characters.
+
+Set `[appearance] opacity = 0.3` (30% opaque surface background) to control the shared UI appearance. Existing composer and hook-log overrides remain supported for compatibility; the supplied config comments them out so both inherit the global default. Text and controls remain fully legible.
 
 
 ### Resize the question composer

@@ -27,21 +27,22 @@ export function normalizedChatTheme(raw = {}) {
     font_family: chat.font_family ?? raw.font_family ?? 'JetBrainsMono Nerd Font',
     full_width: layout.full_width ?? raw.full_width ?? true,
     edge_margin: layout.edge_margin ?? raw.edge_margin ?? 8,
-    composer_opacity: composer.opacity ?? raw.composer_opacity ?? 0.78,
+    opacity: raw.opacity ?? 0.3,
+    composer_opacity: composer.opacity ?? raw.composer_opacity ?? raw.opacity ?? 0.3,
     composer_blur: composer.blur ?? raw.composer_blur ?? 18,
   };
   theme.composer_background = composer.background ?? '#000000';
   theme.composer_border = composer.border ?? theme.question_border;
   theme.composer_border_width = composer.border_width ?? theme.question_border_width;
-  theme.code = { background: code.background ?? '#000000', bash_border: code.bash?.border ?? '#56d48b', sql_border: code.sql?.border ?? '#b78cff', python_border: code.python?.border ?? '#e5c34b', border_width: code.border_width ?? 1, output_background: code.output?.background ?? '#000000', selected: code.output?.selected ?? '#56d48b', active: code.output?.active ?? '#84bfff', stderr: code.output?.stderr ?? '#ff9b9b' };
+  theme.code = { opacity: theme.opacity, background: code.background ?? '#000000', bash_border: code.bash?.border ?? '#56d48b', sql_border: code.sql?.border ?? '#b78cff', python_border: code.python?.border ?? '#e5c34b', border_width: code.border_width ?? 1, output_background: code.output?.background ?? '#000000', selected: code.output?.selected ?? '#56d48b', active: code.output?.active ?? '#84bfff', stderr: code.output?.stderr ?? '#ff9b9b' };
   theme.code.monaco = code.monaco ?? true;
   theme.code.monaco_other = code.other?.monaco ?? true;
   theme.code.other_border = code.other?.border ?? '#666666';
   if(typeof theme.code.monaco_other !== 'boolean')throw new Error('appearance.code.other.monaco must be boolean');
   if (typeof theme.code.monaco !== 'boolean') throw new Error('appearance.code.monaco must be boolean');
-  theme.hook = { background: hook.header?.background ?? '#000000', log_background: log.background ?? '#000000', opacity: log.opacity ?? 0.78, blur: log.blur ?? 18, border_width: log.border_width ?? 1, idle: hook.status?.idle ?? '#73b5e0', running: hook.status?.running ?? '#c49c47', completed: hook.status?.completed ?? '#56d48b', failed: hook.status?.failed ?? '#b7545e', aborted: hook.status?.aborted ?? '#b78cff' };
+  theme.hook = { background: hook.header?.background ?? '#000000', log_background: log.background ?? '#000000', opacity: log.opacity ?? theme.opacity, blur: log.blur ?? 18, border_width: log.border_width ?? 1, idle: hook.status?.idle ?? '#73b5e0', running: hook.status?.running ?? '#c49c47', completed: hook.status?.completed ?? '#56d48b', failed: hook.status?.failed ?? '#b7545e', aborted: hook.status?.aborted ?? '#b78cff' };
   const checkColor = (name, value) => { if (typeof value !== 'string' || !HEX.test(value)) throw new Error(`appearance.${name} must be a #RRGGBB color`); };
-  for (const [k,v] of Object.entries(theme.code)) if (!['border_width','monaco','monaco_other'].includes(k)) checkColor(`code.${k}`,v);
+  for (const [k,v] of Object.entries(theme.code)) if (!['opacity','border_width','monaco','monaco_other'].includes(k)) checkColor(`code.${k}`,v);
   for (const [k,v] of Object.entries(theme.hook)) if (!['opacity','blur','border_width'].includes(k)) checkColor(`hook.${k}`,v);
   for (const k of ['composer_background','composer_border']) checkColor(k,theme[k]);
   for (const [name,value,max] of [['composer.border_width',theme.composer_border_width,8],['code.border_width',theme.code.border_width,8],['hook.log.border_width',theme.hook.border_width,8],['hook.log.opacity',theme.hook.opacity,1],['hook.log.blur',theme.hook.blur,64]]) {
@@ -71,7 +72,7 @@ export function normalizedChatTheme(raw = {}) {
   if (typeof theme.font_family !== 'string' || theme.font_family.length > 120 || !/^[\p{L}\p{N}\s._+\-]+$/u.test(theme.font_family))
     throw new Error('appearance.font_family must be a font family name');
   if (typeof theme.full_width !== 'boolean') throw new Error('appearance.full_width must be boolean');
-  for (const [key, max] of [['edge_margin', 64], ['composer_blur', 64], ['composer_opacity', 1]]) {
+  for (const [key, max] of [['edge_margin', 64], ['composer_blur', 64], ['composer_opacity', 1], ['opacity', 1]]) {
     if (typeof theme[key] !== 'number' || !Number.isFinite(theme[key]) || theme[key] < 0 || theme[key] > max) throw new Error(`appearance.${key} must be 0..${max}`);
   }
   return theme;
@@ -92,7 +93,7 @@ main[data-app-shell-main-surface] .transcriptContent-l_FOQD {
 }
 main[data-app-shell-main-surface] [data-user-message-bubble="true"],
 main[data-app-shell-main-surface] .bubble-vBnidZ {
-  background: ${options.question_background} !important;
+  background: color-mix(in srgb, ${options.question_background} ${options.opacity*100}%, transparent) !important;
   border: ${options.question_border_width}px solid ${options.question_border} !important;
   box-sizing: border-box !important;
   ${options.question_text_accent ? `color: ${options.question_border} !important;` : ""}

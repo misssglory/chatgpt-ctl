@@ -37,6 +37,8 @@ selector_timeout_ms = 20000
 # Colors use #RRGGBB. Font family must be installed locally (fc-list | rg JetBrains).
 [appearance]
 enabled = true
+# Default background opacity for all CTL surfaces (0 = transparent, 1 = opaque).
+opacity = 0.3
 # Subtle mouse-following highlight on chat surfaces.
 cursor_glow = true
 global_cursor_glow = true
@@ -66,7 +68,7 @@ border_width = 1
 [appearance.composer]
 background = "#000000"
 # Omit border and border_width to inherit user_message settings.
-opacity = 0.78
+# opacity = 0.78 # Optional individual override; inherit appearance.opacity by default.
 blur = 18
 
 [appearance.code]
@@ -99,7 +101,7 @@ background = "#000000"
 
 [appearance.hook.log]
 background = "#000000"
-opacity = 0.78
+# opacity = 0.78 # Optional individual override; inherit appearance.opacity by default.
 blur = 18
 border_width = 1
 
@@ -159,6 +161,14 @@ failure_report_max_chars = 6500
 always_attach_files = true
 prepare_on_selection = true
 open_previews = false
+
+# Optional temporary PUBLIC read-only links via the watcher host gshare.
+# Mount the directory first; keep this disabled for sensitive outputs.
+[drive_share]
+enabled = false
+directory = "~/GoogleDrive"
+max_browser_file_bytes = 134217728
+send_wait_ms = 45000
 
 # Local notification playback; paplay must be on the watcher host PATH.
 [sounds]

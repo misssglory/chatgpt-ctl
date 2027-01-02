@@ -73,7 +73,7 @@ export function installBrowserHookHeader(theme = {}) {
     const state=terminalFor(chat), panel=document.createElement('div');panel.className='ctl-terminal';
     const output=document.createElement('div');output.className='ctl-terminal-output';output.setAttribute('role','log');
     for(const entry of state.lines){const line=document.createElement('pre');line.className=entry.kind;line.textContent=entry.text;output.append(line);}
-    if(!state.lines.length)output.textContent='Persistent '+(shell.nix?'Nix':'Bash')+' session ready.';
+    if(!state.lines.length)output.textContent='Persistent '+(shell.nix?'Nix':'Bash')+' session ready'+(shell.cwd?' · '+shell.cwd:'')+'.';
     const form=document.createElement('form');const input=document.createElement('textarea');input.className='ctl-terminal-input';input.rows=2;input.placeholder='Shell command (Enter to run; Shift+Enter for newline)';input.setAttribute('aria-label','Terminal command');input.value=state.draft;
     input.oninput=()=>{state.draft=input.value;};
     const submit=document.createElement('button');submit.type='submit';submit.className='ctl-hook-icon';submit.textContent='▶';submit.setAttribute('aria-label','Run terminal command');submit.disabled=typeof g.__chatgptCtlShellCommand!=='function';
@@ -204,21 +204,21 @@ export function installBrowserHookHeader(theme = {}) {
   style.textContent = `
     #chatgpt-ctl-hook-header { display:flex; align-items:center; gap:7px; flex:0 1 auto; min-width:0; max-width:min(65vw,950px); pointer-events:auto; position:relative; font:11px/1.35 ui-monospace,SFMono-Regular,Consolas,monospace; color:#b8c4ce; }
     #chatgpt-ctl-hook-header[data-fallback="true"] { position:fixed; top:48px; right:12px; z-index:2147483639; max-width:calc(100vw - 24px); }
-    #chatgpt-ctl-hook-header .ctl-hook-summary { background:${theme.background ?? "#000000"}; border:1px solid #38404a; border-radius:6px; padding:4px 7px; cursor:pointer; display:flex; align-items:center; gap:6px; min-width:0; max-width:100%; }
+    #chatgpt-ctl-hook-header .ctl-hook-summary { background:color-mix(in srgb, ${theme.background ?? "#000000"} ${(theme.opacity??.3)*100}%, transparent); border:1px solid #38404a; border-radius:6px; padding:4px 7px; cursor:pointer; display:flex; align-items:center; gap:6px; min-width:0; max-width:100%; }
     #chatgpt-ctl-hook-header .ctl-hook-summary:focus-visible { outline:2px solid ${theme.idle ?? "#73b5e0"}; }
     #chatgpt-ctl-hook-header .ctl-hook-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     #chatgpt-ctl-hook-header[data-status="running"] .ctl-hook-summary { border-color:${theme.running ?? "#c49c47"}; color:#f1d08c; }
     #chatgpt-ctl-hook-header[data-status="failed"] .ctl-hook-summary { border-color:${theme.failed ?? "#b7545e"}; color:#ff9ea9; }
     #chatgpt-ctl-hook-header[data-status="completed"] .ctl-hook-summary { border-color:${theme.completed ?? "#56d48b"}; color:#8dd8b1; }
-    #chatgpt-ctl-hook-log { position:fixed; z-index:2147483640; width:min(80vw,780px); max-height:50vh; overflow:auto; background:linear-gradient(155deg,#ffffff0d,transparent 55%),color-mix(in srgb, ${theme.log_background ?? "#000000"} ${(theme.opacity ?? .78)*100}%, transparent); backdrop-filter:blur(${theme.blur ?? 18}px) saturate(135%); color:#cfd7df; border:${theme.border_width ?? 1}px solid var(--ctl-log-border,${theme.idle ?? "#73b5e0"}); border-radius:8px; padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; box-shadow:inset 0 1px 0 #ffffff17,0 12px 35px #000b; font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; }
-    #chatgpt-ctl-hook-log .ctl-hook-log-head { position:sticky; top:-10px; background:color-mix(in srgb, ${theme.log_background ?? "#000000"} 88%, transparent); backdrop-filter:blur(${theme.blur ?? 18}px); padding:0 0 7px; border-bottom:1px solid var(--ctl-log-border,${theme.idle ?? "#73b5e0"}); margin-bottom:8px; color:#93acc3; }
+    #chatgpt-ctl-hook-log { position:fixed; z-index:2147483640; width:min(80vw,780px); max-height:50vh; overflow:auto; background:linear-gradient(155deg,#ffffff0d,transparent 55%),color-mix(in srgb, ${theme.log_background ?? "#000000"} ${(theme.opacity ?? .3)*100}%, transparent); backdrop-filter:blur(${theme.blur ?? 18}px) saturate(135%); color:#cfd7df; border:${theme.border_width ?? 1}px solid var(--ctl-log-border,${theme.idle ?? "#73b5e0"}); border-radius:8px; padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; box-shadow:inset 0 1px 0 #ffffff17,0 12px 35px #000b; font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace; }
+    #chatgpt-ctl-hook-log .ctl-hook-log-head { position:sticky; top:-10px; background:color-mix(in srgb, ${theme.log_background ?? "#000000"} ${(theme.opacity??.3)*100}%, transparent); backdrop-filter:blur(${theme.blur ?? 18}px); padding:0 0 7px; border-bottom:1px solid var(--ctl-log-border,${theme.idle ?? "#73b5e0"}); margin-bottom:8px; color:#93acc3; }
     #chatgpt-ctl-hook-log[data-status="running"] { --ctl-log-border:${theme.running ?? "#c49c47"}; }
     #chatgpt-ctl-hook-log[data-status="failed"] { --ctl-log-border:${theme.failed ?? "#b7545e"}; }
     #chatgpt-ctl-hook-log[data-status="completed"] { --ctl-log-border:${theme.completed ?? "#56d48b"}; }
     #chatgpt-ctl-hook-log[data-status="aborted"] { --ctl-log-border:${theme.aborted ?? "#b78cff"}; }
     #chatgpt-ctl-hook-header[data-status="aborted"] .ctl-hook-summary { border-color:${theme.aborted ?? "#b78cff"}; color:#cbaaff; }
     #chatgpt-ctl-hook-log .ctl-hook-actions { display:flex; align-items:center; gap:8px; justify-content:space-between; flex-wrap:wrap; }
-    #chatgpt-ctl-hook-log button { border:1px solid #555; border-radius:5px; background:#0009; color:inherit; padding:4px 8px; cursor:pointer; font:inherit; }
+    #chatgpt-ctl-hook-log button { border:1px solid #555; border-radius:5px; background:transparent; color:inherit; padding:4px 8px; cursor:pointer; font:inherit; }
     #chatgpt-ctl-hook-log button.ctl-hook-icon {border:0;background:transparent;color:#aaa;font-size:17px;padding:3px 7px;transition:color .18s ease;}
     #chatgpt-ctl-hook-log button.ctl-hook-icon:hover:not(:disabled) {color:#56d48b;}
     #chatgpt-ctl-hook-log button.ctl-hook-icon[data-active="true"] {color:#56d48b;}
@@ -227,13 +227,13 @@ export function installBrowserHookHeader(theme = {}) {
     #chatgpt-ctl-hook-log button[aria-selected="true"] { border-color:var(--ctl-log-border); color:#fff; background:#ffffff12; }
     #chatgpt-ctl-hook-log .ctl-hook-tabs { display:flex; gap:5px; flex-wrap:wrap; padding:8px 0 2px; }
     #chatgpt-ctl-hook-log pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:4px 0 9px; font:inherit; }
-    #chatgpt-ctl-hook-log .ctl-hook-command { color:#b9d8fc; border:1px solid #414a55; padding:7px; border-radius:5px; background:#0008; }
+    #chatgpt-ctl-hook-log .ctl-hook-command { color:#b9d8fc; border:1px solid #414a55; padding:7px; border-radius:5px; background:transparent; }
     #chatgpt-ctl-hook-log .ctl-hook-stderr { color:#ff9b9b; }
     #chatgpt-ctl-hook-log .ctl-hook-log-line { margin:2px 0; }
-    #chatgpt-ctl-hook-log .ctl-terminal {font:12px/1.45 "JetBrainsMono Nerd Font","JetBrains Mono",monospace;background:#000;}
+    #chatgpt-ctl-hook-log .ctl-terminal {font:12px/1.45 "JetBrainsMono Nerd Font","JetBrains Mono",monospace;background:transparent;}
     #chatgpt-ctl-hook-log .ctl-terminal-output {min-height:80px;max-height:28vh;overflow:auto;padding:6px;white-space:pre-wrap;overflow-wrap:anywhere;}
     #chatgpt-ctl-hook-log .ctl-terminal form {display:flex;align-items:center;gap:6px;padding:6px;border-top:1px solid #444;}
-    #chatgpt-ctl-hook-log .ctl-terminal-input {flex:1;min-width:0;background:#000;color:#ddd;border:1px solid #555;border-radius:4px;padding:6px;font:inherit;resize:vertical;}
+    #chatgpt-ctl-hook-log .ctl-terminal-input {flex:1;min-width:0;background:transparent;color:#ddd;border:1px solid #555;border-radius:4px;padding:6px;font:inherit;resize:vertical;}
     #chatgpt-ctl-hook-log .ctl-terminal-success {color:#56d48b;}
     #chatgpt-ctl-hook-log .ctl-hook-log-time { color:#81909b; }
   `;
@@ -381,21 +381,33 @@ export function installBrowserHookHeader(theme = {}) {
     const heading=document.createElement('span'); heading.textContent=`Hook logs · ${snapshot?.stats?.lines ?? 0} L · ${snapshot?.stats?.words ?? 0} W`;
     const runButton=document.createElement('button'); runButton.type='button';
     runButton.className='ctl-hook-icon';runButton.textContent=pending?'◌':'▶';runButton.setAttribute('aria-label','Run hook');
-    runButton.disabled=pending || !!(pr && (!snapshot.pr_enabled || pr.state!=='OPEN')) || !snapshot?.configured || typeof g.__chatgptCtlRunHook!=='function';
-    runButton.title=pr ? (snapshot.pr_enabled ? 'Run the configured PR hook for '+pr.url : 'Enable the PR hook first') : snapshot?.configured?'Run the configured hook on the latest assistant ZIP':'No hook configured for this chat';
+    // The target of Play is the latest linked PR, even while a ZIP hook is
+    // running. UNKNOWN is a verification problem, not a terminal PR state.
+    const playPr=linked;
+    const playReason=!snapshot?.configured?'No hook configured for this chat':
+      playPr&&!snapshot.pr_enabled?'Enable the PR hook first':
+      playPr&&['MERGED','CLOSED'].includes(playPr.state)?'PR is '+playPr.state:
+      typeof g.__chatgptCtlRunHook!=='function'?'Hook control unavailable':
+      pending?'Hook request pending':'';
+    runButton.disabled=Boolean(playReason);
+    runButton.title=playReason || (playPr?'Verify and run the configured PR hook for '+playPr.url:'Run the configured hook on the latest assistant ZIP');
     runButton.addEventListener('click',async()=>{
       if(activeChat()!==chat || manualPending.has(chat) || runButton.disabled)return;
       manualPending.add(chat);manualErrors.delete(chat);render();
-      try { await g.__chatgptCtlRunHook(chat,linked?.url); }
+      try { await g.__chatgptCtlRunHook(chat,playPr?.url); }
       catch(error){manualErrors.set(chat,String(error));}
       finally {manualPending.delete(chat);render();}
     });
-    const session=document.createElement('button');session.type='button';session.className='ctl-hook-icon';session.dataset.active=String(!!shell?.active);session.textContent=shellPending||shell?.starting?'◌':shell?.nix?'❄':'$_';session.disabled=shellPending||!shell?.configured;session.title=shell?.starting?'Persistent shell initializing (click to stop)':shell?.active?`Stop ${shell.nix?'Nix':'Bash'} session (${shell.pending} queued/running)`:`Start persistent ${shell?.nix?'Nix':'Bash'} session`;session.setAttribute('aria-label',session.title);
+    const session=document.createElement('button');session.type='button';session.className='ctl-hook-icon';session.dataset.active=String(!!shell?.active);session.textContent=shellPending||shell?.starting?'◌':shell?.nix?'❄':'$_';session.disabled=shellPending||!((shell?.available??shell?.configured)||shell?.active||shell?.starting);session.title=shell?.starting?'Persistent shell initializing (click to stop)':shell?.active?`Stop ${shell.nix?'Nix':'Bash'} session (${shell.pending} queued/running)${shell.targetChanged?' · execution directory changed':''}`:`Start persistent ${shell?.nix?'Nix':'Bash'} session${shell?.targetCwd?' in '+shell.targetCwd:''}`;session.setAttribute('aria-label',session.title);
     session.onclick=async()=>{if(shellPending)return;const url=location.href;shellPending=true;shellError='';render();try{const state=await g.__chatgptCtlShell('toggle');if(location.href===url){g.__ctlShellState={...state,url};if(state.active){terminals.delete(chat);selectedStage='terminal';}}}catch(e){shellError=String(e);}finally{shellPending=false;render();}};
     const stop=document.createElement('button');stop.type='button';stop.className='ctl-hook-icon';stop.textContent='■';stop.title='Stop active hook and advance queue';stop.setAttribute('aria-label',stop.title);stop.disabled=snapshot?.progress?.status!=='running';
     stop.onclick=async()=>{if(activeChat()!==chat||stop.disabled)return;stop.disabled=true;try{await g.__chatgptCtlStopHook(chat);}catch(error){manualErrors.set(chat,String(error));}finally{render();}};
     const buttons=document.createElement('span');buttons.append(runButton,stop,session);actions.append(heading,buttons);h.append(actions);
     if(snapshot?.queue?.length){const queue=document.createElement('div');queue.textContent='Hook queue ('+snapshot.queue.length+')';for(const [i,item] of snapshot.queue.entries()){const row=document.createElement('div');row.textContent=(i+1)+'. '+item.label+' · waiting';queue.append(row);}h.append(queue);}
+    if(playReason&&!pending){const reason=document.createElement('div');reason.textContent='Play unavailable: '+playReason;h.append(reason);}
+    if(snapshot?.pr_auto||linked?.status_error){const info=document.createElement('div');info.className='ctl-hook-stderr';info.textContent=[snapshot?.pr_auto,linked?.status_error?'GitHub status: '+linked.status_error:''].filter(Boolean).join('\n');h.append(info);}
+    if(shell?.fallback&&shell.targetCwd){const home=document.createElement('div');home.textContent='Code / shell directory: '+shell.targetCwd+' (~, no chat hook)';h.append(home);}
+    if(shell?.targetChanged){const hint=document.createElement('div');hint.textContent='Shell started in '+shell.cwd+'; next execution target is '+shell.targetCwd+'. An idle shell will restart on the next run.';h.append(hint);}
     if(shellError||shell?.error){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=shellError||shell.error;h.append(err);}
     if(manualErrors.has(chat)){const err=document.createElement('div');err.className='ctl-hook-stderr';err.textContent=manualErrors.get(chat);h.append(err);}
     const tabs=document.createElement('div');tabs.className='ctl-hook-tabs';tabs.setAttribute('role','tablist');

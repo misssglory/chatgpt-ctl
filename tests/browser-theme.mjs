@@ -35,3 +35,11 @@ assert.equal(normalizedChatTheme().question_border,'#ffffff');
 assert.equal(normalizedChatTheme().question_text_accent,false);
 assert.equal(normalizedChatTheme({user_message:{text_accent:true}}).question_text_accent,true);
 assert.throws(()=>normalizedChatTheme({user_message:{text_accent:'yes'}}));
+
+assert.equal(normalizedChatTheme().opacity,.3);
+assert.equal(normalizedChatTheme().composer_opacity,.3);
+assert.equal(normalizedChatTheme().code.opacity,.3);
+assert.equal(normalizedChatTheme().hook.opacity,.3);
+assert.equal(normalizedChatTheme({opacity:.42}).hook.opacity,.42);
+assert.equal(normalizedChatTheme({opacity:.42,composer:{opacity:.5}}).composer_opacity,.5);
+assert.throws(()=>normalizedChatTheme({opacity:1.1}));
