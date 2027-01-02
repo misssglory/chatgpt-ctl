@@ -165,10 +165,10 @@ open_previews = false
 # Optional temporary PUBLIC read-only links via the watcher host gshare.
 # Mount the directory first; keep this disabled for sensitive outputs.
 [drive_share]
-enabled = false
+enabled = true
 directory = "~/GoogleDrive"
-max_browser_file_bytes = 134217728
-send_wait_ms = 45000
+max_browser_file_bytes = 334217728
+send_wait_ms = 120000
 
 # Local notification playback; paplay must be on the watcher host PATH.
 [sounds]
