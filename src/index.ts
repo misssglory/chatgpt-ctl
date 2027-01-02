@@ -2642,6 +2642,44 @@ async function indexChatFiles(sql: Sql, page: Page, chat: ScrapedChat): Promise<
 /** Identify a file preview opened by this request. Never search the entire chat
  * for an unqualified "Download file" button: attachment cards have their own
  * controls and overlays which intercept clicks on unrelated buttons. */
+/** Resolve the native attachment itself, without scraping a message whose
+ * presentation is currently being replaced by ctl. Reject duplicate cards. */
+async function findExactSentAttachment(page:Page,messageId:string,label:string):Promise<ChatFile>{
+  const selector='button[aria-label],button[title],button:has([title]),button[data-testid*="file"],button[data-testid*="attachment"],a[download],a[href],[role="link"],[role="button"][aria-label],[role="button"][title],[role="button"]:has([title]),[data-ctl-file-primary]';
+  const indexes=await page.locator(selector).evaluateAll((elements,{messageId,label})=>{
+    const uuid=/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i;
+    const normalize=(value:string)=>value.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,'').trim();
+    const cardSelector='.group\\/composer-attachment,.group\\/resource-card,[data-testid*="attachment-card"],[data-testid*="file-card"],[data-ctl-file-card]';
+    const nativeText=(node:Element):string=>Array.from(node.childNodes).filter(child=>!(child instanceof Element&&child.matches('[data-chatgpt-ctl-local-ui]'))).map(child=>child instanceof Element?nativeText(child):child.textContent||'').join('');
+    const groups=new Map<Element,{index:number;priority:number}>();
+    for(const [index,el] of elements.entries()){
+      if(el.closest('[data-chatgpt-ctl-local-ui],[inert],[hidden]')||!el.getClientRects().length)continue;
+      const aria=el.getAttribute('aria-label')||'';if(/^(?:Remove|Uploading)\s/i.test(aria))continue;
+      let owner='';for(let node:Element|null=el;node&&!owner;node=node.parentElement){
+        const raw=node.getAttribute('data-chatgpt-search-message-ids')||node.getAttribute('data-dil-message-id')||node.getAttribute('data-dil-source-message-id')||node.getAttribute('data-chatgpt-selection-message-id')||node.getAttribute('data-message-id')||'';
+        owner=raw.match(uuid)?.[0]?.toLowerCase()||'';
+      }
+      if(owner!==messageId)continue;
+      const titles=Array.from(el.querySelectorAll('[title]')).filter(node=>!node.closest('[data-chatgpt-ctl-local-ui]')).map(node=>node.getAttribute('title')||'');
+      const names=[el.getAttribute('download')||'',el.getAttribute('title')||'',aria,...titles,nativeText(el)].map(normalize);
+      if(!names.includes(label))continue;
+      const card=el.closest(cardSelector);
+      if(!card&&!/^(?:Open Download |Open preview of |Open file |Open attachment |Download |Preview )/i.test(aria)&&!el.hasAttribute('download'))continue;
+      const group=card||el;const priority=/^Open Download /i.test(aria)||el.hasAttribute('download')?5:/^Open preview of /i.test(aria)?4:el.hasAttribute('data-ctl-file-primary')?3:2;
+      if((groups.get(group)?.priority||0)<priority)groups.set(group,{index,priority});
+    }
+    const cards=[...groups].filter(([el])=>el.matches(cardSelector));
+    if(cards.length>1)return [];
+    const direct=[...groups.values()].filter(item=>item.priority===5);
+    if(direct.length===1)return [direct[0]!.index];
+    if(cards.length===1)return [cards[0]![1].index];
+    return groups.size===1?[...groups.values()].map(item=>item.index):[];
+  },{messageId,label});
+  if(indexes.length!==1)throw new Error('Could not uniquely identify native attachment: '+label);
+  const index=indexes[0]!;
+  return {identity:messageId+'|'+label+'|0',label,role:'user',messageId,messageOrder:null,position:index,selector,index,userExcerpt:''};
+}
+
 async function openedFilePreviewRoot(viewer: Page, previousDialogs: number, isPopup: boolean, filename?: string) {
   // ChatGPT's newer file viewer opens a *right-hand tab panel*, not a dialog.
   // Match the exact filename to avoid downloading an unrelated open file tab.
@@ -2719,7 +2757,7 @@ function watchAttachmentDownloads(page: Page) {
       p.on('download', onDownload);
     }
   };
-  for (const p of context.pages()) watch(p);
+  watch(page);
   context.on('page', watch);
   return {
     async next(timeoutMs: number): Promise<Download | null> {
@@ -2876,7 +2914,7 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
   let previewOpened = false;
   const nativeClick=async (target:typeof locator)=>{
     await page.evaluate(()=>{(window as any).__ctlNativeFileRetrieval=true;});
-    try{await target.click({timeout:5000});}finally{await page.evaluate(()=>{(window as any).__ctlNativeFileRetrieval=false;}).catch(()=>{});}
+    try{await target.click({timeout:1500}).catch(()=>target.evaluate(el=>(el as HTMLElement).click()));}finally{await page.evaluate(()=>{(window as any).__ctlNativeFileRetrieval=false;}).catch(()=>{});}
   };
   try {
     // Prefer the file-specific inline download link; a separate resource card
@@ -2887,7 +2925,7 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
     const directLink = messageRegion.getByRole('link', {
       name: `Open Download ${file.label}`, exact: true,
     }).first();
-    const hasDirect = await directLink.count() > 0;
+    const hasDirect = !exactOnly && await directLink.count() > 0;
     if (hasDirect) {
       log.debug(`[files] trying explicit download link for '${file.label}'`);
       await nativeClick(directLink).catch(error =>
@@ -2897,11 +2935,25 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
         const same=await locator.evaluate((el,{id,label})=>{
           let owner="";for(let node:Element|null=el;node&&!owner;node=node.parentElement){const raw=node.getAttribute("data-chatgpt-search-message-ids")||node.getAttribute("data-dil-message-id")||node.getAttribute("data-dil-source-message-id")||node.getAttribute("data-chatgpt-selection-message-id")||node.getAttribute("data-message-id")||"";owner=raw.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i)?.[0]||"";}
           const normalize=(value:string)=>value.replace(/^(?:Remove |Uploading |Open Download |Open preview of |Open file |Open attachment |Preview |Download |Open )/i,"").trim();
-          const name=/(?:\.(?:json|jsonl|ndjson)$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(label)?[el.getAttribute("download"),el.getAttribute("title"),el.getAttribute("aria-label"),el.querySelector('[title$=".json" i],[title$=".jsonl" i],[title$=".ndjson" i],[title*="pasted text" i]')?.getAttribute("title"),el.textContent].map(value=>normalize(value||"")).find(value=>/(?:\.(?:json|jsonl|ndjson)$|^pasted[ _-]+text(?:\s*\([^()]*\))*\s*(?:\.txt)?$)/i.test(value)):([el.getAttribute("download"),el.getAttribute("title"),el.getAttribute("aria-label"),el.querySelector('[title]')?.getAttribute("title"),el.textContent].map(value=>normalize(value||"")).find(value=>/\.[\w-]{1,16}$/i.test(value))||normalize(el.getAttribute("download")||el.getAttribute("aria-label")||el.getAttribute("title")||el.textContent||""));
-          return owner.toLowerCase()===id&&name===label;
+          const nativeText=(node:Element):string=>Array.from(node.childNodes).filter(child=>!(child instanceof Element&&child.matches('[data-chatgpt-ctl-local-ui]'))).map(child=>child instanceof Element?nativeText(child):child.textContent||'').join('');
+          const titles=Array.from(el.querySelectorAll('[title]')).filter(node=>!node.closest('[data-chatgpt-ctl-local-ui]')).map(node=>node.getAttribute('title'));
+          const names=[el.getAttribute('download'),el.getAttribute('title'),el.getAttribute('aria-label'),...titles,nativeText(el)].map(value=>normalize(value||''));
+          return owner.toLowerCase()===id&&names.includes(label);
         },{id:file.messageId,label:file.label}).catch(()=>false);
         if(!same)throw new Error("Sent attachment changed before download");
       }
+      // A file card can expose a sibling download icon even when its native
+      // preview cannot be opened. Use only a unique download control in this card.
+      const cardDownload=exactOnly&&await locator.evaluate(el=>{
+        const card=el.closest('[data-ctl-file-card],[data-testid*="file-card"],[data-testid*="attachment-card"],.group\\/resource-card,.group\\/composer-attachment');
+        if(!card)return false;
+        const buttons=Array.from(card.querySelectorAll<HTMLElement>('button[aria-label="Download file" i],button[aria-label="Download" i],button[title="Download" i],a[download]')).filter(button=>button!==el&&!button.closest('[data-chatgpt-ctl-local-ui]')&&!button.matches(':disabled'));
+        if(buttons.length!==1)return false;(window as any).__ctlNativeFileRetrieval=true;try{buttons[0]!.click();return true;}finally{(window as any).__ctlNativeFileRetrieval=false;}
+      }).catch(()=>false);
+      if(cardDownload){const direct=await collector.next(2500);if(direct){
+        if(fileNameForDownload(direct.suggestedFilename()).toLowerCase()!==fileNameForDownload(file.label).toLowerCase())throw new Error('Sent attachment download filename differs from selected file');
+        await mkdir(directory,{recursive:true});const target=path.join(directory,fileNameForDownload(direct.suggestedFilename()));await direct.saveAs(target);return target;
+      }}
       await nativeClick(locator);
     }
     // First check downloads generated by the initial click. Do not assume a
@@ -2933,11 +2985,10 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
     if (!download && previewRoot) {
       // In the right-side viewer the icon-only Download button belongs to
       // [data-testid="viewer-header"], not the message attachment card.
-      const headerAction = previewRoot.locator('[data-testid="viewer-header"]')
-        .getByRole('button', { name: 'Download', exact: true }).first();
+      const headerAction = previewRoot.locator('[data-testid="viewer-header"]').locator('button[aria-label="Download" i],button[title="Download" i],button[data-testid*="download"],a[download]').first();
       const action = await headerAction.isVisible().catch(() => false) ? headerAction :
         previewRoot.getByRole('button', { name: /^download(?: file)?$/i }).first();
-      const link = previewRoot.getByRole('link', { name: /^download(?: file)?$/i }).first();
+      const link = previewRoot.locator('a[download],button[title="Download" i],button[data-testid*="download"]').first().or(previewRoot.getByRole('link', { name: /^download(?: file)?$/i }).first()).first();
       const target = await action.isVisible().catch(() => false) ? action : link;
       if (await target.isVisible().catch(() => false)) {
         try {
@@ -2966,8 +3017,7 @@ async function retrieveFileFromControl(page: Page, file: ChatFile, directory: st
         const row = preview?.parentElement;
         const target = row?.querySelector<HTMLButtonElement>('button[aria-label="Download file"]');
         if (!target || target.disabled || !target.getClientRects().length) return false;
-        target.click();
-        return true;
+        (window as any).__ctlNativeFileRetrieval=true;try{target.click();return true;}finally{(window as any).__ctlNativeFileRetrieval=false;}
       }, { name: file.label, messageId: file.messageId }).catch(() => false);
       if (cardWasClicked) {
         log.debug(`[files] invoked owner-scoped resource-card Download for '${file.label}'`);
@@ -4673,39 +4723,40 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
     if(pagesReadingAttachmentHistory.has(page))throw new Error("Another attachment is being retrieved");
     pagesReadingAttachmentHistory.add(page);
     try{
-      const chat=await scrapeCurrentChat(page);validate();
-      if(chat?.id!==chatId)throw new Error("JSON attachment chat changed");
-      const matches=(await findChatFiles(page,chat.messages)).filter(file=>file.messageId===request.messageId.toLowerCase()&&file.label===request.label);
-      if(matches.length!==1)throw new Error("Could not uniquely identify JSON attachment");
-      validate();
+      const file=await findExactSentAttachment(page,request.messageId.toLowerCase(),request.label);validate();
       const dir=await mkdtemp(path.join(os.tmpdir(),"ctl-json-"));
       try{
-        const saved=await retrieveFileFromControl(page,matches[0]!,dir,true);validate();
+        const saved=await retrieveFileFromControl(page,file,dir,true);validate();
         if((await stat(saved)).size>8*1024*1024)throw new Error("JSON exceeds 8 MiB inspector limit");
         const text=new TextDecoder("utf-8",{fatal:true}).decode(await readFile(saved));
-        if(!jsonTextFormat(text,!/\.(?:json|jsonl|ndjson)$/i.test(request.label)))throw new Error("File is not valid JSON or JSONL");
-        return text;
+        return text; // The browser validates the complete JSON/JSONL before rendering.
       }finally{await rm(dir,{recursive:true,force:true}).catch(()=>{});}
     }finally{pagesReadingAttachmentHistory.delete(page);}
   });
 
   // Bounded raw excerpts of exact message-owned native files, independent of Drive.
-  await runtime.context.exposeBinding("__chatgptCtlReadSentFileExcerpt",async(source,request:{pageUrl:string;messageId:string;label:string;mode:"head"|"tail";includeMetadata?:boolean})=>{
+  await runtime.context.exposeBinding("__chatgptCtlReadSentFileExcerpt",async(source,request:{pageUrl:string;messageId:string;label:string;mode:"head"|"tail"|"metadata";includeMetadata?:boolean})=>{
     const page=source.page,chatId=normalizeUuid(page.url());
     const validate=()=>{if(!chatId||page.isClosed()||source.frame!==page.mainFrame()||page.url()!==request.pageUrl||new URL(page.url()).origin!==new URL(cfg.chatgpt.url).origin)throw new Error("Attachment target changed");};
     validate();
-    if(!normalizeUuid(request.messageId)||typeof request.label!=="string"||!request.label||request.label.length>300||!["head","tail"].includes(request.mode))throw new Error("Invalid attachment excerpt request");
+    if(!normalizeUuid(request.messageId)||typeof request.label!=="string"||!request.label||request.label.length>300||!["head","tail","metadata"].includes(request.mode))throw new Error("Invalid attachment excerpt request");
     if(pagesReadingAttachmentHistory.has(page))throw new Error("Another attachment is being retrieved");
     pagesReadingAttachmentHistory.add(page);
     try{
-      const chat=await scrapeCurrentChat(page);validate();
-      if(chat?.id!==chatId)throw new Error("Attachment chat changed");
-      const matches=(await findChatFiles(page,chat.messages)).filter(file=>file.messageId===request.messageId.toLowerCase()&&file.label===request.label);
-      if(matches.length!==1)throw new Error("Could not uniquely identify attachment");
+      const file=await findExactSentAttachment(page,request.messageId.toLowerCase(),request.label);validate();
       const dir=await mkdtemp(path.join(os.tmpdir(),"ctl-file-excerpt-"));
       try{
-        const saved=await retrieveFileFromControl(page,matches[0]!,dir,true);validate();
+        const saved=await retrieveFileFromControl(page,file,dir,true);validate();
         const size=(await stat(saved)).size,limit=8192,offset=request.mode==="tail"?Math.max(0,size-limit):0;
+        if(request.mode==="metadata"){
+          const complete=size<=8*1024*1024,handle=await open(saved,"r");
+          try{
+            const data=complete?await readFile(saved):Buffer.alloc(Math.min(size,limit));const bytesRead=complete?data.length:(await handle.read(data,0,data.length,0)).bytesRead;
+            const base64=complete&&bytesRead===size?data.toString("base64"):undefined;
+            let text:string;try{text=new TextDecoder("utf-8",{fatal:true}).decode(data.subarray(0,bytesRead),{stream:!complete});if(text.includes("\0"))throw new Error("binary");}catch{validate();return {size,text:"",format:null,base64};}
+            validate();return {size,base64,text:text.slice(0,4096),format:complete?jsonTextFormat(text,true):null,...(complete?{characters:text.length,words:(text.match(/\S+/g)||[]).length,lines:text.split("\n").length}:{})};
+          }finally{await handle.close();}
+        }
         const handle=await open(saved,"r");
         try{
           const buffer=Buffer.alloc(Math.min(limit,size)),{bytesRead}=await handle.read(buffer,0,buffer.length,offset);
@@ -4788,6 +4839,17 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       if(!Array.isArray(request.names)||request.names.length>100)return;
       const draft=driveDraft(page);for(const name of request.names){draft.entries.delete(name);draft.captures.delete(name);}
     });
+    // Explicit sharing of the exact File captured at paste/upload time, even
+    // when the native viewer can no longer download that sent attachment.
+    await runtime.context.exposeBinding("__chatgptCtlShareCapturedSentFile",async(source,request:{pageUrl:string;messageId:string;label:string;data:string})=>{
+      const page=validate(source,request.pageUrl),chatId=normalizeUuid(page.url()),id=normalizeUuid(request.messageId);
+      if(!chatId||!id||typeof request.label!=="string"||!request.label||request.label.length>300||typeof request.data!=="string"||request.data.length>Math.ceil(8*1024*1024/3)*4||!/^[A-Za-z0-9+/]*={0,2}$/.test(request.data))throw new Error("Invalid captured attachment");
+      const data=Buffer.from(request.data,"base64");if(data.length>8*1024*1024)throw new Error("Captured attachment exceeds limit");
+      const file=await findExactSentAttachment(page,id,request.label);validate(source,request.pageUrl);
+      const dir=await mkdtemp(path.join(os.tmpdir(),"ctl-drive-captured-"));
+      try{const saved=path.join(dir,fileNameForDownload(file.label));await writeFile(saved,data);return await service.shareFile(chatId,"sent:"+file.identity,saved);}
+      finally{await rm(dir,{recursive:true,force:true}).catch(()=>{});}
+    });
     const sharingHistory=new WeakSet<Page>();
     await runtime.context.exposeBinding("__chatgptCtlShareSentFile",async(source,request:{pageUrl:string;messageId:string;label:string})=>{
       const page=validate(source,request.pageUrl),chatId=normalizeUuid(page.url());
@@ -4795,12 +4857,8 @@ async function installFocusTracking(runtime: BrowserRuntime, focus: VirtualFocus
       if(sharingHistory.has(page)||pagesReadingAttachmentHistory.has(page))throw new Error("Another attachment is being retrieved");
       sharingHistory.add(page);pagesReadingAttachmentHistory.add(page);
       try{
-        const chat=await scrapeCurrentChat(page);
-        if(chat?.id!==chatId)throw new Error("Attachment chat changed");
-        const matches=(await findChatFiles(page,chat.messages)).filter(file=>file.messageId===request.messageId.toLowerCase()&&file.label===request.label);
-        if(matches.length!==1)throw new Error("Could not uniquely identify the sent attachment");
-        validate(source,request.pageUrl);
-        const file=matches[0]!,dir=await mkdtemp(path.join(os.tmpdir(),"ctl-drive-sent-"));
+        const file=await findExactSentAttachment(page,request.messageId.toLowerCase(),request.label);validate(source,request.pageUrl);
+        const dir=await mkdtemp(path.join(os.tmpdir(),"ctl-drive-sent-"));
         try{
           const saved=await retrieveFileFromControl(page,file,dir,true);validate(source,request.pageUrl);
           return await service.shareFile(chatId,"sent:"+file.identity,saved);
